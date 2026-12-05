@@ -24,7 +24,7 @@ import os
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
@@ -44,7 +44,7 @@ from telegram.ext import (
     filters,
 )
 
-from auth import operator_only
+from auth import is_authorized, operator_only
 from config import config
 from database import db
 
@@ -137,9 +137,7 @@ async def _extract_mcqs_with_gemini(
     contents: List[Any],
     system_instruction: str,
 ) -> List[Dict[str, Any]]:
-    """
-    Call Gemini 2.5 Flash asynchronously with strict JSON schema output.
-    """
+    """Call Gemini 2.5 Flash asynchronously with strict JSON schema output."""
     client = _get_gemini_client()
     gen_config = types.GenerateContentConfig(
         system_instruction=system_instruction,
@@ -199,7 +197,6 @@ async def _download_gdrive_pdf_streamed(gdrive_url: str, dest_path: str = TEMP_P
     if not file_id:
         raise ValueError("Invalid Google Drive link. Could not extract File ID.")
 
-    # Primary direct-download endpoint for large files (bypasses virus scan interstitial)
     primary_url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
     fallback_url = f"https://drive.google.com/uc?export=download&confirm=t&id={file_id}"
 
@@ -221,7 +218,6 @@ async def _download_gdrive_pdf_streamed(gdrive_url: str, dest_path: str = TEMP_P
                     continue
 
                 content_type = resp.headers.get("Content-Type", "").lower()
-                # If Google returned an HTML warning page instead of binary stream, extract confirm token
                 if "text/html" in content_type:
                     html_snippet = await resp.text(encoding="utf-8", errors="ignore")
                     confirm_match = re.search(r'name="confirm"\s+value="([^"]+)"', html_snippet)
@@ -255,7 +251,6 @@ async def _stream_response_to_disk(resp: aiohttp.ClientResponse, dest_path: str)
                 f.write(chunk)
                 total_bytes += len(chunk)
 
-    # Verify PDF magic header
     with open(dest_path, "rb") as f:
         magic = f.read(5)
     if magic != b"%PDF-":
@@ -275,10 +270,7 @@ async def _process_pdf_in_batches(
 ) -> List[Dict[str, Any]]:
     """
     Process a PDF of any size (100+ pages) in strict batches of 5 pages.
-    - Extracts embedded text if present.
-    - If a page has minimal text (scanned book/image page) or embedded images,
-      renders a lightweight 150-DPI JPEG for Gemini Vision OCR + MCQ parsing.
-    - Explicitly closes page objects and calls gc.collect() after EVERY 5-page batch.
+    Closes page objects and calls gc.collect() after EVERY 5-page batch.
     """
     all_questions: List[Dict[str, Any]] = []
     system_prompt = (
@@ -317,9 +309,7 @@ async def _process_pdf_in_batches(
                     page_text = page.get_text("text").strip()
                     has_images = len(page.get_images(full=False)) > 0
 
-                    # If scanned page (<80 chars) OR mixed text+image page, render compressed JPEG
                     if len(page_text) < 80 or has_images:
-                        # 144 DPI (~2.0 zoom) is sharp for Hindi/English text while keeping RAM low
                         pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=False)
                         img_bytes = pix.tobytes("jpeg", jpg_quality=80)
                         del pix
@@ -331,7 +321,6 @@ async def _process_pdf_in_batches(
                     else:
                         batch_text_chunks.append(f"--- Page {page_num + 1} ---\n{page_text}")
                 finally:
-                    # Release PyMuPDF page C-memory immediately
                     page = None
 
             if batch_text_chunks:
@@ -343,12 +332,10 @@ async def _process_pdf_in_batches(
             except Exception as exc:
                 logger.error("Error extracting batch %s: %s", page_range_label, exc)
             finally:
-                # Clear batch payloads and force garbage collection to keep Render 512MB RAM flat
                 batch_contents.clear()
                 batch_text_chunks.clear()
                 gc.collect()
 
-            # Gentle yield to event loop
             await asyncio.sleep(0.2)
     finally:
         doc.close()
@@ -361,7 +348,6 @@ async def _process_pdf_in_batches(
 # CSV & Excel (.xlsx) Deterministic Parser
 # -----------------------------------------------------------------------------
 def _parse_answer_to_index(raw_ans: Any, options: List[str]) -> int:
-    """Convert 'A'/'B'/'C'/'D', '1'-'4', '0'-'3', or exact option text into 0..3 index."""
     val = str(raw_ans or "").strip()
     if not val:
         return 0
@@ -377,7 +363,6 @@ def _parse_answer_to_index(raw_ans: Any, options: List[str]) -> int:
     if upper in {"0", "1", "2", "3"}:
         return int(upper)
 
-    # Match against option text
     for idx, opt in enumerate(options):
         if val.lower() == opt.strip().lower():
             return idx
@@ -386,15 +371,9 @@ def _parse_answer_to_index(raw_ans: Any, options: List[str]) -> int:
 
 
 def _parse_spreadsheet_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
-    """
-    Parse rows from CSV or Excel.
-    Supports header-based columns (Question, Option A..D, Answer, Explanation)
-    or positional columns [Question, OptA, OptB, OptC, OptD, Answer, Explanation].
-    """
     if not rows:
         return []
 
-    # Detect header row
     first_row_lower = [str(cell or "").strip().lower() for cell in rows[0]]
     has_header = any(
         kw in " ".join(first_row_lower)
@@ -486,7 +465,7 @@ def _source_selection_keyboard() -> InlineKeyboardMarkup:
 
 @operator_only
 async def create_quiz_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Entry point for `/create_quiz`."""
+    """Entry point for `/create` and `/create_quiz` commands."""
     context.user_data["quiz_draft"] = {}
     message = update.effective_message
     if not message:
@@ -502,14 +481,48 @@ async def create_quiz_start(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     return STATE_SOURCE_SELECT
 
 
+async def create_quiz_from_dashboard_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """
+    Entry point when the user taps `➕ Create Quiz` (`callback_data="dash:create_quiz"`)
+    from the `/start` menu so the ConversationHandler transitions cleanly into STATE_SOURCE_SELECT.
+    """
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not user:
+        return ConversationHandler.END
+
+    if not await is_authorized(user.id):
+        await query.answer("⛔ आपको इस बॉट को ऑपरेट करने की अनुमति नहीं है।", show_alert=True)
+        return ConversationHandler.END
+
+    await query.answer()
+    context.user_data["quiz_draft"] = {}
+
+    if query.message:
+        await query.message.reply_text(
+            "🛠️ *Create New Quiz — Step 1: Choose Input Source*\n\n"
+            "आप किस माध्यम से प्रश्न (MCQs) जोड़ना चाहते हैं? नीचे से एक विकल्प चुनें:\n"
+            "_(Use /cancel anytime to abort)_",
+            parse_mode="Markdown",
+            reply_markup=_source_selection_keyboard(),
+        )
+    return STATE_SOURCE_SELECT
+
+
 async def handle_source_selection(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     if not query:
         return ConversationHandler.END
+
+    # Acknowledge callback immediately so Telegram removes the loading spinner
     await query.answer()
 
-    choice = query.data
+    choice = (query.data or "").strip()
     if choice == "quiz_create_cancel":
+        context.user_data.pop("quiz_draft", None)
+        context.user_data.pop("ai_params", None)
         await query.edit_message_text("❌ Quiz creation cancelled.")
         return ConversationHandler.END
 
@@ -586,7 +599,6 @@ async def handle_raw_text_input(update: Update, context: ContextTypes.DEFAULT_TY
     )
 
     try:
-        # Chunk very long pasted messages (>12,000 chars) safely
         chunk_size = 12000
         all_mcqs: List[Dict[str, Any]] = []
         for i in range(0, len(raw_text), chunk_size):
@@ -600,7 +612,7 @@ async def handle_raw_text_input(update: Update, context: ContextTypes.DEFAULT_TY
             )
             return STATE_AWAIT_RAW_TEXT
 
-        context.user_data["quiz_draft"]["questions"] = all_mcqs
+        context.user_data.setdefault("quiz_draft", {})["questions"] = all_mcqs
         await status_msg.edit_text(
             f"✅ सफलतापूर्वक *{len(all_mcqs)}* प्रश्न निकाल लिए गए हैं!",
             parse_mode="Markdown",
@@ -650,7 +662,7 @@ async def handle_spreadsheet_input(update: Update, context: ContextTypes.DEFAULT
             )
             return STATE_AWAIT_SPREADSHEET
 
-        context.user_data["quiz_draft"]["questions"] = questions
+        context.user_data.setdefault("quiz_draft", {})["questions"] = questions
         await status_msg.edit_text(
             f"✅ स्प्रेडशीट से *{len(questions)}* प्रश्न लोड हो गए हैं!",
             parse_mode="Markdown",
@@ -674,11 +686,9 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
     status_msg = await message.reply_text("⏳ Initializing PDF pipeline...")
 
     try:
-        # Ensure clean slate in /tmp
         if os.path.exists(TEMP_PDF_PATH):
             os.remove(TEMP_PDF_PATH)
 
-        # Case A: Direct PDF upload (<20MB)
         if message.document:
             doc = message.document
             mime = (doc.mime_type or "").lower()
@@ -698,7 +708,6 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
             tg_file = await doc.get_file()
             await tg_file.download_to_drive(custom_path=TEMP_PDF_PATH)
 
-        # Case B: Google Drive public share link (50MB - 200MB+)
         elif message.text and ("drive.google.com" in message.text or "docs.google.com" in message.text):
             gdrive_url = message.text.strip()
             await status_msg.edit_text("🌐 Streaming large PDF from Google Drive in chunks...")
@@ -714,7 +723,6 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
             )
             return STATE_AWAIT_PDF_OR_LINK
 
-        # Process PDF in 5-page memory-safe batches
         questions = await _process_pdf_in_batches(TEMP_PDF_PATH, status_msg)
 
         if not questions:
@@ -723,7 +731,7 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
             )
             return STATE_AWAIT_PDF_OR_LINK
 
-        context.user_data["quiz_draft"]["questions"] = questions
+        context.user_data.setdefault("quiz_draft", {})["questions"] = questions
         await status_msg.edit_text(
             f"✅ PDF प्रोसेसिंग पूर्ण! कुल *{len(questions)}* प्रश्न निकाले गए।",
             parse_mode="Markdown",
@@ -736,7 +744,6 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
         return ConversationHandler.END
 
     finally:
-        # Strict cleanup of /tmp/temp_quiz.pdf and RAM
         if os.path.exists(TEMP_PDF_PATH):
             try:
                 os.remove(TEMP_PDF_PATH)
@@ -757,7 +764,7 @@ async def handle_image_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     status_msg = await message.reply_text("⏳ Analyzing image with Gemini Vision...")
     try:
         if message.photo:
-            photo_obj = message.photo[-1]  # Highest resolution
+            photo_obj = message.photo[-1]
             tg_file = await photo_obj.get_file()
             mime_type = "image/jpeg"
         elif message.document and (message.document.mime_type or "").startswith("image/"):
@@ -789,7 +796,7 @@ async def handle_image_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
             return STATE_AWAIT_IMAGE
 
-        context.user_data["quiz_draft"]["questions"] = questions
+        context.user_data.setdefault("quiz_draft", {})["questions"] = questions
         await status_msg.edit_text(
             f"✅ इमेज से *{len(questions)}* प्रश्न सफलतापूर्वक निकाले गए!",
             parse_mode="Markdown",
@@ -822,7 +829,7 @@ async def handle_ai_subject(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not text:
         return STATE_AI_SUBJECT
     context.user_data["ai_params"]["subject"] = text
-    context.user_data["quiz_draft"]["subject"] = text
+    context.user_data.setdefault("quiz_draft", {})["subject"] = text
     await update.effective_message.reply_text(
         "🎯 *Step 3/6:* टॉपिक (Topic) दर्ज करें:\nउदाहरण: `Fundamental Rights`, `Mughal Empire`, `Optics`",
         parse_mode="Markdown",
@@ -835,7 +842,7 @@ async def handle_ai_topic(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not text:
         return STATE_AI_TOPIC
     context.user_data["ai_params"]["topic"] = text
-    context.user_data["quiz_draft"]["topic"] = text
+    context.user_data.setdefault("quiz_draft", {})["topic"] = text
 
     kb = InlineKeyboardMarkup(
         [
@@ -856,8 +863,10 @@ async def handle_ai_topic(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 async def handle_ai_difficulty(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
+    if not query:
+        return STATE_AI_DIFFICULTY
     await query.answer()
-    diff = query.data.replace("diff_", "")
+    diff = (query.data or "").replace("diff_", "")
     context.user_data["ai_params"]["difficulty"] = diff
 
     kb = InlineKeyboardMarkup(
@@ -879,8 +888,10 @@ async def handle_ai_difficulty(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def handle_ai_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
+    if not query:
+        return STATE_AI_LANGUAGE
     await query.answer()
-    lang = query.data.replace("lang_", "")
+    lang = (query.data or "").replace("lang_", "")
     context.user_data["ai_params"]["language"] = lang
 
     await query.edit_message_text(
@@ -899,7 +910,10 @@ async def handle_ai_count_and_generate(update: Update, context: ContextTypes.DEF
         if count < 1 or count > 50:
             raise ValueError
     except ValueError:
-        await message.reply_text("⚠️ कृपया 1 से 50 के बीच एक वैध संख्या दर्ज करें (जैसे `15` या `25`)।", parse_mode="Markdown")
+        await message.reply_text(
+            "⚠️ कृपया 1 से 50 के बीच एक वैध संख्या दर्ज करें (जैसे `15` या `25`)।",
+            parse_mode="Markdown",
+        )
         return STATE_AI_COUNT
 
     params = context.user_data["ai_params"]
@@ -931,10 +945,9 @@ async def handle_ai_count_and_generate(update: Update, context: ContextTypes.DEF
             await status_msg.edit_text("❌ AI प्रश्न जनरेट करने में विफल रहा। कृपया पुनः प्रयास करें।")
             return ConversationHandler.END
 
-        context.user_data["quiz_draft"]["questions"] = questions
-        context.user_data["quiz_draft"].setdefault(
-            "title", f"{params['exam_name']} - {params['topic']}"
-        )
+        draft = context.user_data.setdefault("quiz_draft", {})
+        draft["questions"] = questions
+        draft.setdefault("title", f"{params['exam_name']} - {params['topic']}")
         await status_msg.edit_text(
             f"✅ AI द्वारा *{len(questions)}* उच्च-गुणवत्ता वाले प्रश्न तैयार किए गए हैं!",
             parse_mode="Markdown",
@@ -975,7 +988,6 @@ async def handle_custom_quiz_id(update: Update, context: ContextTypes.DEFAULT_TY
             return STATE_CUSTOM_QUIZ_ID
         quiz_id = raw_id
 
-    # Verify uniqueness in MongoDB
     existing = await db.get_quiz(quiz_id)
     if existing is not None:
         await message.reply_text(
@@ -985,7 +997,7 @@ async def handle_custom_quiz_id(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return STATE_CUSTOM_QUIZ_ID
 
-    context.user_data["quiz_draft"]["quiz_id"] = quiz_id
+    context.user_data.setdefault("quiz_draft", {})["quiz_id"] = quiz_id
     await message.reply_text(
         f"✅ Quiz ID set: `{quiz_id}`\n\n"
         "🏷️ *Step 2/7: Quiz Name / Title*\n"
@@ -999,9 +1011,10 @@ async def handle_custom_title(update: Update, context: ContextTypes.DEFAULT_TYPE
     title = (update.effective_message.text or "").strip()
     if not title:
         return STATE_CUSTOM_TITLE
-    context.user_data["quiz_draft"]["title"] = title
+    draft = context.user_data.setdefault("quiz_draft", {})
+    draft["title"] = title
 
-    pre_subject = context.user_data["quiz_draft"].get("subject", "")
+    pre_subject = draft.get("subject", "")
     hint = f" (या `skip` लिखें `{pre_subject}` रखने के लिए)" if pre_subject else ""
     await update.effective_message.reply_text(
         f"📘 *Step 3/7: Subject*{hint}\nक्विज़ का विषय (Subject) दर्ज करें:",
@@ -1015,10 +1028,11 @@ async def handle_custom_subject(update: Update, context: ContextTypes.DEFAULT_TY
     if not text:
         return STATE_CUSTOM_SUBJECT
 
-    if text.lower() != "skip" or not context.user_data["quiz_draft"].get("subject"):
-        context.user_data["quiz_draft"]["subject"] = text
+    draft = context.user_data.setdefault("quiz_draft", {})
+    if text.lower() != "skip" or not draft.get("subject"):
+        draft["subject"] = text
 
-    pre_topic = context.user_data["quiz_draft"].get("topic", "")
+    pre_topic = draft.get("topic", "")
     hint = f" (या `skip` लिखें `{pre_topic}` रखने के लिए)" if pre_topic else ""
     await update.effective_message.reply_text(
         f"🔖 *Step 4/7: Topic*{hint}\nक्विज़ का टॉपिक (Topic) दर्ज करें:",
@@ -1032,8 +1046,9 @@ async def handle_custom_topic(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not text:
         return STATE_CUSTOM_TOPIC
 
-    if text.lower() != "skip" or not context.user_data["quiz_draft"].get("topic"):
-        context.user_data["quiz_draft"]["topic"] = text
+    draft = context.user_data.setdefault("quiz_draft", {})
+    if text.lower() != "skip" or not draft.get("topic"):
+        draft["topic"] = text
 
     kb = InlineKeyboardMarkup(
         [
@@ -1059,9 +1074,11 @@ async def handle_custom_topic(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 async def handle_custom_timer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
+    if not query:
+        return STATE_CUSTOM_TIMER
     await query.answer()
-    seconds = int(query.data.replace("tmr_", ""))
-    context.user_data["quiz_draft"]["timer"] = seconds
+    seconds = int((query.data or "tmr_30").replace("tmr_", ""))
+    context.user_data.setdefault("quiz_draft", {})["timer"] = seconds
     return await _prompt_negative_marking(query.message, edit=True, timer_val=seconds)
 
 
@@ -1075,7 +1092,7 @@ async def handle_custom_timer_text(update: Update, context: ContextTypes.DEFAULT
         await update.effective_message.reply_text("⚠️ कृपया 5 से 600 सेकंड के बीच एक वैध संख्या लिखें।")
         return STATE_CUSTOM_TIMER
 
-    context.user_data["quiz_draft"]["timer"] = seconds
+    context.user_data.setdefault("quiz_draft", {})["timer"] = seconds
     return await _prompt_negative_marking(update.effective_message, edit=False, timer_val=seconds)
 
 
@@ -1107,9 +1124,11 @@ async def _prompt_negative_marking(message: Any, edit: bool, timer_val: int) -> 
 
 async def handle_custom_negative_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
+    if not query:
+        return STATE_CUSTOM_NEGATIVE
     await query.answer()
-    neg_val = float(query.data.replace("neg_", ""))
-    context.user_data["quiz_draft"]["negative_marking"] = neg_val
+    neg_val = float((query.data or "neg_0").replace("neg_", ""))
+    context.user_data.setdefault("quiz_draft", {})["negative_marking"] = neg_val
     return await _prompt_shuffle_questions(query.message, edit=True, neg_val=neg_val)
 
 
@@ -1123,7 +1142,7 @@ async def handle_custom_negative_text(update: Update, context: ContextTypes.DEFA
         await update.effective_message.reply_text("⚠️ कृपया 0 से 10 के बीच एक वैध संख्या लिखें (जैसे `0.25`)।")
         return STATE_CUSTOM_NEGATIVE
 
-    context.user_data["quiz_draft"]["negative_marking"] = neg_val
+    context.user_data.setdefault("quiz_draft", {})["negative_marking"] = neg_val
     return await _prompt_shuffle_questions(update.effective_message, edit=False, neg_val=neg_val)
 
 
@@ -1150,9 +1169,11 @@ async def _prompt_shuffle_questions(message: Any, edit: bool, neg_val: float) ->
 
 async def handle_custom_shuffle_q(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
+    if not query:
+        return STATE_CUSTOM_SHUFFLE_Q
     await query.answer()
     shuffle_q = query.data == "shufq_yes"
-    context.user_data["quiz_draft"]["shuffle_questions"] = shuffle_q
+    context.user_data.setdefault("quiz_draft", {})["shuffle_questions"] = shuffle_q
 
     kb = InlineKeyboardMarkup(
         [
@@ -1176,6 +1197,8 @@ async def handle_custom_shuffle_opt_and_save(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
     query = update.callback_query
+    if not query:
+        return STATE_CUSTOM_SHUFFLE_OPT
     await query.answer()
     shuffle_opt = query.data == "shufopt_yes"
 
@@ -1213,7 +1236,7 @@ async def handle_custom_shuffle_opt_and_save(
             f"🔀 *Shuffle Questions:* {'Yes' if quiz_doc['shuffle_questions'] else 'No'}\n"
             f"🔀 *Shuffle Options:* {'Yes' if quiz_doc['shuffle_options'] else 'No'}\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
-            "अब आप इस क्विज़ को Telegram Poll, Mini-App, या PDF में लॉन्च कर सकते हैं!"
+            "अब आप इस क्विज़ को `/livequiz`, `/cbt`, या `/branding` से लॉन्च कर सकते हैं!"
         )
         await query.edit_message_text(summary, parse_mode="Markdown")
         logger.info("Quiz '%s' (%d questions) saved by operator %s", saved_id, q_count, quiz_doc["created_by"])
@@ -1234,6 +1257,8 @@ async def handle_custom_shuffle_opt_and_save(
 # Cancel / Fallback Handler
 # -----------------------------------------------------------------------------
 async def cancel_quiz_creation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if update.callback_query:
+        await update.callback_query.answer()
     context.user_data.pop("quiz_draft", None)
     context.user_data.pop("ai_params", None)
     if os.path.exists(TEMP_PDF_PATH):
@@ -1252,12 +1277,19 @@ async def cancel_quiz_creation(update: Update, context: ContextTypes.DEFAULT_TYP
 # ConversationHandler Registration
 # -----------------------------------------------------------------------------
 def build_quiz_creator_handler() -> ConversationHandler:
-    """Build and return the complete ConversationHandler for `/create_quiz`."""
+    """Build and return the complete ConversationHandler for `/create` & `/create_quiz`."""
     return ConversationHandler(
-        entry_points=[CommandHandler("create_quiz", create_quiz_start)],
+        entry_points=[
+            CommandHandler("create", create_quiz_start),
+            CommandHandler("create_quiz", create_quiz_start),
+            CallbackQueryHandler(create_quiz_from_dashboard_callback, pattern=r"^dash:create_quiz$"),
+        ],
         states={
             STATE_SOURCE_SELECT: [
-                CallbackQueryHandler(handle_source_selection),
+                CallbackQueryHandler(
+                    handle_source_selection,
+                    pattern=r"^(src_raw_text|src_spreadsheet|src_pdf|src_image|src_ai_gen|quiz_create_cancel)$",
+                ),
             ],
             STATE_AWAIT_RAW_TEXT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, handle_raw_text_input),
@@ -1332,6 +1364,6 @@ def build_quiz_creator_handler() -> ConversationHandler:
     )
 
 
-def register_quiz_creator_handlers(application: Any) -> None:
-    """Register the quiz creator ConversationHandler onto the PTB Application."""
-    application.add_handler(build_quiz_creator_handler())
+def register_quiz_creator_handlers(application: Any, group: int = 0) -> None:
+    """Register the quiz creator ConversationHandler onto the PTB Application in group=0."""
+    application.add_handler(build_quiz_creator_handler(), group=group)
