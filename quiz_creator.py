@@ -5,12 +5,11 @@ Supports:
   1. Bulk Copy-Paste Raw Text (1 to 100+ MCQs)
   2. CSV (.csv) & Excel (.xlsx)
   3. PDF File (<20MB direct upload) & Google Drive Public Link (20MB–200MB+)
-     - Uses `pdf_parser.parse_pdf_file` with 2-column Ghatna Chakra / Youth Competition support
-     - Stays in STATE_AWAIT_PDF_OR_LINK on 0 MCQs or error so user can upload another file immediately
+     - Uses `pdf_parser.parse_pdf_file` (2-column spatial block sorting + direct PDF bytes Gemini + Regex fallback)
+     - Keeps user in WAITING_PDF (`STATE_AWAIT_PDF_OR_LINK`) on failure or 0 MCQs with exact retry message
   4. Photo / Screenshot OCR
   5. AI Topic / Exam Generator
-  6. Interactive PDF Branding Customization (Header, Sub-title, Watermark, Footer/Contact, or Saved Defaults)
-     right during quiz creation so the post-quiz group PDF uses the exact customized branding.
+  6. Interactive Custom Branded Explanation PDF Setup during Quiz Creation
 """
 
 import asyncio
@@ -21,7 +20,6 @@ import json
 import logging
 import os
 import re
-import traceback
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -56,13 +54,13 @@ from pdf_parser import (
 logger = logging.getLogger("quiz_bot.creator")
 
 TEMP_PDF_PATH = "/tmp/temp_quiz.pdf"
-MAX_DIRECT_FILE_BYTES = 20 * 1024 * 1024  # 20 MB Telegram Bot API direct download limit
+MAX_DIRECT_FILE_BYTES = 20 * 1024 * 1024  # 20 MB Telegram Bot API limit
 
 (
     STATE_SOURCE_SELECT,
     STATE_AWAIT_RAW_TEXT,
     STATE_AWAIT_SPREADSHEET,
-    STATE_AWAIT_PDF_OR_LINK,
+    WAITING_PDF,
     STATE_AWAIT_IMAGE,
     STATE_AI_EXAM_NAME,
     STATE_AI_SUBJECT,
@@ -85,12 +83,16 @@ MAX_DIRECT_FILE_BYTES = 20 * 1024 * 1024  # 20 MB Telegram Bot API direct downlo
     STATE_CUSTOM_PDF_FOOTER,
 ) = range(24)
 
+# Alias for backward compatibility
+STATE_AWAIT_PDF_OR_LINK = WAITING_PDF
+
 
 async def _extract_mcqs_ai(contents: List[Any], system_instruction: str) -> List[Dict[str, Any]]:
-    if not config.GEMINI_API_KEY:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip() or (config.GEMINI_API_KEY or "")
+    if not api_key:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
 
-    client = genai.Client(api_key=config.GEMINI_API_KEY)
+    client = genai.Client(api_key=api_key)
     gen_config = types.GenerateContentConfig(
         system_instruction=system_instruction,
         response_mime_type="application/json",
@@ -112,8 +114,8 @@ async def _extract_mcqs_ai(contents: List[Any], system_instruction: str) -> List
             items = parsed.get("questions", []) if isinstance(parsed, dict) else parsed
             if items:
                 return normalize_mcq_dicts(items)
-        except Exception as exc:
-            logger.warning("Gemini model %s error: %s", model_name, exc)
+        except Exception:
+            logger.exception("Gemini model %s error:", model_name)
             await asyncio.sleep(0.4)
 
     return []
@@ -169,7 +171,7 @@ async def _download_gdrive_pdf_streamed(gdrive_url: str, dest_path: str = TEMP_P
                     continue
                 return await _stream_response_to_disk(resp, dest_path)
 
-    raise RuntimeError("Google Drive से फ़ाइल डाउनलोड नहीं हो सकी। सुनिश्चित करें कि लिंक 'Anyone with the link' (Public) है।")
+    raise RuntimeError("Google Drive download failed (check 'Anyone with the link' permission).")
 
 
 async def _stream_response_to_disk(resp: aiohttp.ClientResponse, dest_path: str) -> int:
@@ -183,7 +185,7 @@ async def _stream_response_to_disk(resp: aiohttp.ClientResponse, dest_path: str)
     with open(dest_path, "rb") as f:
         if f.read(5) != b"%PDF-":
             os.remove(dest_path)
-            raise ValueError("डाउनलोड की गई फ़ाइल एक वैध PDF नहीं है।")
+            raise ValueError("Downloaded file is not a valid PDF.")
     return total_bytes
 
 
@@ -254,7 +256,7 @@ def _parse_spreadsheet_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
             {
                 "question": q_text,
                 "options": options,
-                "correct_option_index": _parse_answer_to_index(_cell("ans"), options),
+                "correct_index": _parse_answer_to_index(_cell("ans"), options),
                 "explanation": _cell("exp"),
             }
         )
@@ -372,7 +374,7 @@ async def handle_source_selection(update: Update, context: ContextTypes.DEFAULT_
             "👇 PDF फ़ाइल या Google Drive लिंक भेजें:",
             parse_mode="Markdown",
         )
-        return STATE_AWAIT_PDF_OR_LINK
+        return WAITING_PDF
 
     if choice == "src_image":
         await query.edit_message_text(
@@ -409,7 +411,7 @@ async def handle_raw_text_input(update: Update, context: ContextTypes.DEFAULT_TY
     system_prompt = (
         "Extract ALL multiple-choice questions from the user's raw text into strict JSON. "
         "Preserve Hindi (Devanagari), English, Bilingual text, and emojis accurately. "
-        "Each question must have 4 options and `correct_option_index` (0-3)."
+        "Each question must have 4 options and `correct_index` (0-3)."
     )
 
     try:
@@ -432,7 +434,7 @@ async def handle_raw_text_input(update: Update, context: ContextTypes.DEFAULT_TY
         await status_msg.edit_text(f"✅ सफलतापूर्वक *{len(all_mcqs)}* प्रश्न निकाल लिए गए हैं!", parse_mode="Markdown")
         return await _prompt_quiz_id(message)
     except Exception as exc:
-        logger.error("Raw text extraction failed:\n%s", traceback.format_exc())
+        logger.exception("Raw text extraction failed:")
         await status_msg.edit_text(f"⚠️ टेक्स्ट पार्सिंग त्रुटि: {exc}\nकृपया दोबारा भेजें।")
         return STATE_AWAIT_RAW_TEXT
 
@@ -472,18 +474,18 @@ async def handle_spreadsheet_input(update: Update, context: ContextTypes.DEFAULT
         await status_msg.edit_text(f"✅ स्प्रेडशीट से *{len(questions)}* प्रश्न लोड हो गए हैं!", parse_mode="Markdown")
         return await _prompt_quiz_id(message)
     except Exception as exc:
-        logger.error("Spreadsheet parse error:\n%s", traceback.format_exc())
+        logger.exception("Spreadsheet parse error:")
         await status_msg.edit_text(f"⚠️ Spreadsheet error: {exc}\nकृपया दूसरी फ़ाइल अपलोड करें।")
         return STATE_AWAIT_SPREADSHEET
 
 
 # -----------------------------------------------------------------------------
-# Source 3: Bulletproof PDF Handler (Stays in STATE_AWAIT_PDF_OR_LINK on Error)
+# Source 3: Bulletproof PDF Handler (Keeps User in WAITING_PDF on Failure)
 # -----------------------------------------------------------------------------
 async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     message = update.effective_message
     if not message:
-        return STATE_AWAIT_PDF_OR_LINK
+        return WAITING_PDF
 
     status_msg = await message.reply_text("⏳ PDF पाइपलाइन शुरू हो रही है...")
 
@@ -497,16 +499,17 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
             fname = (doc.file_name or "").lower()
             if "pdf" not in mime and not fname.endswith(".pdf"):
                 await status_msg.edit_text(
-                    "⚠️ इस फ़ाइल का फ़ॉर्मेट PDF नहीं है। कृपया दूसरी PDF फ़ाइल या Google Drive लिंक भेजें।"
+                    "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n"
+                    "(Reason: Uploaded document is not a PDF file)"
                 )
-                return STATE_AWAIT_PDF_OR_LINK
+                return WAITING_PDF
 
             if doc.file_size and doc.file_size > MAX_DIRECT_FILE_BYTES:
                 await status_msg.edit_text(
-                    "⚠️ Telegram Bot API सीधे 20MB से बड़ी फ़ाइल डाउनलोड नहीं करने देता।\n"
-                    "कृपया इस PDF को Google Drive पर अपलोड करें और उसका Public Link यहाँ भेजें।"
+                    "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n"
+                    "(Reason: File exceeds 20MB Telegram direct limit — please upload to Google Drive and share its public link)"
                 )
-                return STATE_AWAIT_PDF_OR_LINK
+                return WAITING_PDF
 
             await status_msg.edit_text("📥 PDF डाउनलोड हो रही है...")
             tg_file = await doc.get_file()
@@ -521,17 +524,18 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
             )
         else:
             await status_msg.edit_text(
-                "⚠️ कृपया या तो PDF फ़ाइल अपलोड करें या सही Google Drive शेयर लिंक भेजें।"
+                "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n"
+                "(Please send a PDF document or a valid Google Drive share link)"
             )
-            return STATE_AWAIT_PDF_OR_LINK
+            return WAITING_PDF
 
-        questions = await parse_pdf_file(TEMP_PDF_PATH, progress_msg=status_msg)
+        questions, diag_hint = await parse_pdf_file(TEMP_PDF_PATH, progress_msg=status_msg)
 
         if not questions:
-            await status_msg.edit_text(
-                "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ (या स्पष्ट टेक्स्ट/CSV अपलोड करें)।"
-            )
-            return STATE_AWAIT_PDF_OR_LINK
+            base_err = "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।"
+            full_err = f"{base_err}\n{diag_hint}" if diag_hint else base_err
+            await status_msg.edit_text(full_err)
+            return WAITING_PDF
 
         context.user_data.setdefault("quiz_draft", {})["questions"] = questions
         await status_msg.edit_text(
@@ -540,12 +544,13 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
         )
         return await _prompt_quiz_id(message)
 
-    except Exception:
-        logger.error("PDF extraction exception:\n%s", traceback.format_exc())
+    except Exception as exc:
+        logger.exception("PDF extraction exception in handle_pdf_or_link_input:")
+        diag = f"(Reason: {type(exc).__name__}: {str(exc)[:100]} — check logs)"
         await status_msg.edit_text(
-            "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ (या स्पष्ट टेक्स्ट/CSV अपलोड करें)।"
+            f"⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n{diag}"
         )
-        return STATE_AWAIT_PDF_OR_LINK
+        return WAITING_PDF
 
     finally:
         if os.path.exists(TEMP_PDF_PATH):
@@ -584,7 +589,7 @@ async def handle_image_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         system_prompt = (
             "Extract all multiple-choice questions visible in this image. "
             "Preserve Hindi (Devanagari), English, or Bilingual text accurately. "
-            "Each question must have 4 options and `correct_option_index` (0-3)."
+            "Each question must have 4 options and `correct_index` (0-3)."
         )
         part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
         questions = await _extract_mcqs_ai([part], system_prompt)
@@ -599,7 +604,7 @@ async def handle_image_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await status_msg.edit_text(f"✅ इमेज से *{len(questions)}* प्रश्न निकाले गए!", parse_mode="Markdown")
         return await _prompt_quiz_id(message)
     except Exception:
-        logger.error("Image OCR error:\n%s", traceback.format_exc())
+        logger.exception("Image OCR error:")
         await status_msg.edit_text("⚠️ इमेज प्रोसेस करने में त्रुटि हुई। कृपया दूसरी साफ़ फोटो भेजें।")
         return STATE_AWAIT_IMAGE
 
@@ -692,7 +697,7 @@ async def handle_ai_count_and_generate(update: Update, context: ContextTypes.DEF
 
     system_prompt = (
         "You are a senior competitive exam question setter. Generate original, factually accurate MCQs "
-        "matching the requested exam pattern, difficulty, and language with 4 options, `correct_option_index` (0-3), "
+        "matching the requested exam pattern, difficulty, and language with 4 options, `correct_index` (0-3), "
         "and a detailed explanation."
     )
     user_prompt = (
@@ -712,7 +717,7 @@ async def handle_ai_count_and_generate(update: Update, context: ContextTypes.DEF
         await status_msg.edit_text(f"✅ AI द्वारा *{len(questions)}* प्रश्न तैयार किए गए हैं!", parse_mode="Markdown")
         return await _prompt_quiz_id(message)
     except Exception:
-        logger.error("AI generation error:\n%s", traceback.format_exc())
+        logger.exception("AI generation error:")
         await status_msg.edit_text("❌ AI generation failed. Please try again.")
         return ConversationHandler.END
 
@@ -1081,7 +1086,7 @@ def build_quiz_creator_handler() -> ConversationHandler:
             ],
             STATE_AWAIT_RAW_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_raw_text_input)],
             STATE_AWAIT_SPREADSHEET: [MessageHandler(filters.Document.ALL, handle_spreadsheet_input)],
-            STATE_AWAIT_PDF_OR_LINK: [MessageHandler(filters.Document.PDF | (filters.TEXT & ~filters.COMMAND), handle_pdf_or_link_input)],
+            WAITING_PDF: [MessageHandler(filters.Document.PDF | (filters.TEXT & ~filters.COMMAND), handle_pdf_or_link_input)],
             STATE_AWAIT_IMAGE: [MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_image_input)],
             STATE_AI_EXAM_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_exam_name)],
             STATE_AI_SUBJECT: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_subject)],
