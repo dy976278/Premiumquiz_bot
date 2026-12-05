@@ -2,12 +2,12 @@
 """
 Main Application Entry Point for the Telegram Quiz Bot & CBT Mini App.
 Integrates:
+  - Native Telegram Slash Command Menu (`set_my_commands`) with all 12 bilingual commands
   - FastAPI + Uvicorn web server (health checks + Mini App WebApp API/UI + Admin Access API)
   - python-telegram-bot (v21.6) async Application + JobQueue + Polling inside FastAPI lifespan
   - MongoDB async connection pool (`database.py`) & startup schedule restoration (`live_quiz_engine.py`)
   - Hindi / English / Emoji font preloading (`generators.py`) & persistent logo restoration (`admin_panel.py`)
-  - Bilingual `/start` & `/my_quizzes` interactive dashboard with quick action buttons
-  - Global error handler preventing polling loop crashes
+  - Strict handler priority: ConversationHandlers & CommandHandlers in group=0 before generic callbacks in group=1
 """
 
 import io
@@ -20,7 +20,7 @@ from typing import Any, AsyncGenerator, Dict, List
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
@@ -31,10 +31,11 @@ from telegram.ext import (
 
 from admin_panel import (
     admin_router,
+    allowed_users_command,
     register_admin_panel_handlers,
     restore_persistent_logos,
 )
-from auth import is_authorized, register_auth_handlers
+from auth import is_authorized, operator_only, register_auth_handlers, strict_access_check
 from config import config
 from database import db
 from generators import (
@@ -43,6 +44,9 @@ from generators import (
     _pdf_studio_keyboard,
     ensure_fonts,
     generate_custom_pdf,
+    generate_visual_scorecard,
+    generate_winner_certificates,
+    pdf_settings_entry,
     register_generator_handlers,
 )
 from live_quiz_engine import (
@@ -50,15 +54,32 @@ from live_quiz_engine import (
     _mode_selection_keyboard,
     register_live_quiz_handlers,
     restore_scheduled_quizzes,
+    schedule_quiz_command,
+    start_quiz_command,
 )
-from quiz_creator import (
-    STATE_SOURCE_SELECT,
-    _source_selection_keyboard,
-    register_quiz_creator_handlers,
-)
+from quiz_creator import register_quiz_creator_handlers
 from webapp_routes import router as webapp_router
 
 logger = logging.getLogger("quiz_bot.main")
+
+
+# -----------------------------------------------------------------------------
+# Native Telegram Slash Command Menu (12 Bilingual Commands)
+# -----------------------------------------------------------------------------
+BOT_MENU_COMMANDS: List[BotCommand] = [
+    BotCommand("start", "🏠 मुख्य मेनू खोलें / Open Main Menu"),
+    BotCommand("create", "🛠️ नया क्विज़ बनाएँ (Text, CSV, PDF, OCR, AI)"),
+    BotCommand("myquizzes", "📚 मेरे सभी क्विज़ और कोड देखें / My Quizzes"),
+    BotCommand("livequiz", "🎯 ग्रुप में लाइव पोल क्विज़ शुरू करें / Start Group Live Quiz"),
+    BotCommand("schedule", "⏰ क्विज़ शेड्यूल करें / Schedule a Quiz"),
+    BotCommand("cbt", "🖥️ CBT Mini App पोर्टल खोलें / Open CBT WebApp"),
+    BotCommand("retest", "🔄 गलत प्रश्नों का री-टेस्ट दें / Re-test Wrong Questions"),
+    BotCommand("leaderboard", "🏆 रैंक, स्कोरकार्ड और सर्टिफिकेट देखें / Leaderboard"),
+    BotCommand("branding", "🎨 PDF ब्रांडिंग, लोगो और वाटरमार्क सेटिंग्स"),
+    BotCommand("admin", "🔐 एडमिन पैनल (यूज़र परमिशन और Strict Mode)"),
+    BotCommand("cancel", "❌ वर्तमान प्रक्रिया रद्द करें / Cancel Current Action"),
+    BotCommand("help", "ℹ️ बॉट चलाने की पूरी गाइड / Help & Instructions"),
+]
 
 
 # -----------------------------------------------------------------------------
@@ -112,14 +133,7 @@ async def _fetch_saved_quizzes(limit: int = 20) -> List[Dict[str, Any]]:
 
 
 def _build_quiz_action_keyboard(quiz_id: str, user_id: int) -> InlineKeyboardMarkup:
-    """
-    Build inline action buttons for a saved quiz:
-      - ▶️ Start Live
-      - ⏰ Schedule
-      - 📄 Custom PDF
-      - 📝 Personal Revision PDF
-      - 🖥️ Open CBT Mini App (WebAppInfo if WEBAPP_URL is configured)
-    """
+    """Build inline action buttons for a saved quiz."""
     rows: List[List[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton("▶️ Start Live", callback_data=f"dash:start:{quiz_id}"),
@@ -128,6 +142,9 @@ def _build_quiz_action_keyboard(quiz_id: str, user_id: int) -> InlineKeyboardMar
         [
             InlineKeyboardButton("📄 Custom PDF", callback_data=f"dash:pdf:{quiz_id}"),
             InlineKeyboardButton("📝 Personal Revision PDF", callback_data=f"dash:revpdf:{quiz_id}"),
+        ],
+        [
+            InlineKeyboardButton("🏆 Leaderboard & Certificates", callback_data=f"dash:lb:{quiz_id}"),
         ],
     ]
 
@@ -147,14 +164,12 @@ def _build_quiz_action_keyboard(quiz_id: str, user_id: int) -> InlineKeyboardMar
 
 
 # -----------------------------------------------------------------------------
-# Main Commands: /start, /my_quizzes & /revise
+# All Slash Commands (/start, /myquizzes, /livequiz, /schedule, /cbt, /retest,
+# /leaderboard, /branding, /admin, /cancel, /help)
 # -----------------------------------------------------------------------------
+@strict_access_check
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    Bilingual (Hindi + English + Emoji) `/start` welcome menu.
-    Shows operator dashboard buttons for authorized operators, and Mini App / Revision
-    options for students/participants.
-    """
+    """`/start` — Bilingual main welcome dashboard."""
     user = update.effective_user
     message = update.effective_message
     if not user or not message:
@@ -165,29 +180,31 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if authorized:
         admin_hint = (
-            "\n• 🛡️ *Super Admin:* `/allowed_users` से यूज़र परमिशन और Strict Mode कंट्रोल करें"
+            "\n• 🔐 *Admin Panel:* `/admin` से यूज़र परमिशन और Strict Mode कंट्रोल करें"
             if user.id == config.SUPER_ADMIN_ID
             else ""
         )
         text = (
             f"🙏 *नमस्ते {first_name}! Welcome to Smart Quiz & CBT Studio* 🚀\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
-            "आप एक **Authorized Operator** हैं। यहाँ से आप AI/PDF/Excel द्वारा क्विज़ बना सकते हैं, "
-            "टेलीग्राम ग्रुप में लाइव पोल क्विज़ चला सकते हैं, कस्टम ब्रांडेड PDF जनरेट कर सकते हैं, "
-            "या NTA/BPSC जैसा CBT Mini App खोल सकते हैं:\n\n"
-            "• ➕ *Create Quiz:* Text, CSV/Excel, 200MB PDF, Photo या AI से प्रश्न बनाएँ\n"
-            "• 📚 *My Quizzes:* सेव किए गए क्विज़ देखें, लाइव चलाएँ या PDF/CBT खोलें\n"
-            "• 🛠️ *Manage Quizzes:* `/manage_quizzes` से प्रश्न एडिट या क्विज़ डिलीट करें\n"
-            "• 🎨 *PDF Branding Settings:* कोचिंग हेडर, लोगो (`/set_logo`), वॉटरमार्क और रंग सेट करें"
+            "आप एक **Authorized Operator** हैं। नीचे दिए गए बटनों या `/` मेनू कमांड्स से सभी टूल्स चलाएँ:\n\n"
+            "• 🛠️ `/create` — नया क्विज़ बनाएँ (Text, CSV/Excel, PDF, OCR, AI)\n"
+            "• 📚 `/myquizzes` — सेव किए गए क्विज़ और उनके ID देखें\n"
+            "• 🎯 `/livequiz` — ग्रुप या चैट में लाइव पोल क्विज़ शुरू करें\n"
+            "• ⏰ `/schedule` — IST समय पर ऑटोमैटिक क्विज़ शेड्यूल करें\n"
+            "• 🖥️ `/cbt` — NTA/BPSC जैसा CBT Mini App खोलें\n"
+            "• 🔄 `/retest` — गलत/छूटे हुए प्रश्नों का री-टेस्ट या PDF लें\n"
+            "• 🏆 `/leaderboard` — रैंक, स्कोरकार्ड और सर्टिफिकेट देखें\n"
+            "• 🎨 `/branding` — PDF हेडर, लोगो, वॉटरमार्क और रंग सेट करें"
             f"{admin_hint}\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
-            "👇 नीचे दिए गए विकल्पों में से चुनें:"
+            "👇 नीचे से कोई विकल्प चुनें:"
         )
 
         kb_rows: List[List[InlineKeyboardButton]] = [
-            [InlineKeyboardButton("➕ Create Quiz", callback_data="dash:create_quiz")],
-            [InlineKeyboardButton("📚 My Quizzes", callback_data="dash:list_quizzes")],
-            [InlineKeyboardButton("🎨 PDF Branding Settings", callback_data="dash:pdf_settings")],
+            [InlineKeyboardButton("➕ Create Quiz (/create)", callback_data="dash:create_quiz")],
+            [InlineKeyboardButton("📚 My Quizzes (/myquizzes)", callback_data="dash:list_quizzes")],
+            [InlineKeyboardButton("🎨 PDF Branding (/branding)", callback_data="dash:pdf_settings")],
         ]
         if config.WEBAPP_URL:
             kb_rows.append(
@@ -208,9 +225,11 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         text = (
             f"🙏 *नमस्ते {first_name}! Welcome to the Quiz & CBT Practice Portal* 🎯\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
-            "यहाँ आप अपने गलत या छूटे हुए प्रश्नों का **Personal Revision PDF** डाउनलोड कर सकते हैं "
-            "और **CBT Mini App** में ऑनलाइन मॉक टेस्ट दे सकते हैं:\n"
-            "• अपने गलत प्रश्नों की सूची देखने के लिए `/my_quizzes` या `/revise` भेजें।"
+            "• 📚 `/myquizzes` — उपलब्ध क्विज़ देखें\n"
+            "• 🖥️ `/cbt` — CBT Mini App में ऑनलाइन टेस्ट दें\n"
+            "• 🔄 `/retest` — अपने गलत/छूटे हुए प्रश्नों का री-टेस्ट और Revision PDF लें\n"
+            "• 🏆 `/leaderboard` — क्विज़ रैंक और स्कोरकार्ड देखें\n"
+            "• ℹ️ `/help` — पूरी गाइड पढ़ें"
         )
         kb_rows = [
             [InlineKeyboardButton("📚 Available Quizzes & Revision", callback_data="dash:list_quizzes")]
@@ -231,18 +250,19 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
 
 
+@strict_access_check
 async def my_quizzes_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """List saved quizzes from MongoDB with interactive selection buttons."""
+    """`/myquizzes` & `/my_quizzes` — List saved quizzes with Quiz IDs and quick actions."""
     message = update.effective_message
     user = update.effective_user
     if not message or not user:
         return
 
-    quizzes = await _fetch_saved_quizzes(limit=20)
+    quizzes = await _fetch_saved_quizzes(limit=25)
     if not quizzes:
         await message.reply_text(
             "📭 अभी डेटाबेस में कोई क्विज़ सेव नहीं है।\n"
-            "नया क्विज़ बनाने के लिए `/create_quiz` का उपयोग करें।",
+            "नया क्विज़ बनाने के लिए `/create` का उपयोग करें।",
             parse_mode="Markdown",
         )
         return
@@ -250,7 +270,7 @@ async def my_quizzes_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     buttons: List[List[InlineKeyboardButton]] = []
     for qz in quizzes:
         qid = qz["quiz_id"]
-        title = str(qz.get("title", "Untitled"))[:30]
+        title = str(qz.get("title", "Untitled"))[:28]
         q_cnt = len(qz.get("questions", []))
         buttons.append(
             [
@@ -262,15 +282,330 @@ async def my_quizzes_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
 
     await message.reply_text(
-        "📚 *Saved Quizzes Library*\n"
+        "📚 *Saved Quizzes Library (`/myquizzes`)*\n"
         "किसी भी क्विज़ पर क्लिक करके उसे लाइव चलाएँ, शेड्यूल करें, कस्टम PDF डाउनलोड करें या CBT Mini App में खोलें:",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
 
 
+@operator_only
+async def livequiz_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    `/livequiz [quiz_id]` — Start a live poll quiz in the current group or private chat.
+    If `quiz_id` is passed, delegates directly to `start_quiz_command`; otherwise shows
+    a clickable list of available quizzes to launch immediately.
+    """
+    if context.args and len(context.args) >= 1:
+        await start_quiz_command(update, context)
+        return
+
+    message = update.effective_message
+    if not message:
+        return
+
+    quizzes = await _fetch_saved_quizzes(limit=15)
+    if not quizzes:
+        await message.reply_text("📭 कोई क्विज़ उपलब्ध नहीं है। पहले `/create` से क्विज़ बनाएँ।", parse_mode="Markdown")
+        return
+
+    buttons = [
+        [
+            InlineKeyboardButton(
+                f"🎯 Start [{qz['quiz_id']}] {str(qz.get('title', ''))[:26]}",
+                callback_data=f"dash:start:{qz['quiz_id']}",
+            )
+        ]
+        for qz in quizzes
+    ]
+    await message.reply_text(
+        "🎯 *Start Group / Chat Live Poll Quiz*\n\n"
+        "नीचे से क्विज़ चुनें या सीधे कमांड लिखें:\n"
+        "`/livequiz <quiz_id>`",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
+@operator_only
+async def schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    `/schedule [quiz_id] [YYYY-MM-DD HH:MM]` — Schedule a quiz in IST.
+    Delegates to `schedule_quiz_command` if arguments are provided, or displays
+    available Quiz IDs with exact IST formatting instructions.
+    """
+    if context.args and len(context.args) >= 3:
+        await schedule_quiz_command(update, context)
+        return
+
+    message = update.effective_message
+    if not message:
+        return
+
+    quizzes = await _fetch_saved_quizzes(limit=10)
+    id_hints = "\n".join(
+        f"• `{qz['quiz_id']}` — {qz.get('title', 'Untitled')}" for qz in quizzes
+    ) or "_(अभी कोई क्विज़ सेव नहीं है)_"
+
+    await message.reply_text(
+        "⏰ *Schedule a Quiz (IST Timezone)*\n\n"
+        "जिस ग्रुप या चैट में क्विज़ ऑटो-स्टार्ट करना है, वहाँ इस फ़ॉर्मेट में कमांड भेजें:\n"
+        "`/schedule <quiz_id> <YYYY-MM-DD HH:MM>`\n\n"
+        "उदाहरण:\n"
+        "`/schedule BPSC01 2026-12-06 20:30`\n\n"
+        f"📋 *उपलब्ध Quiz IDs:*\n{id_hints}",
+        parse_mode="Markdown",
+    )
+
+
+@strict_access_check
+async def cbt_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """`/cbt [quiz_id]` — Open the NTA/BPSC-style CBT Mini App WebApp portal."""
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+
+    if not config.WEBAPP_URL:
+        await message.reply_text(
+            "⚠️ `WEBAPP_URL` सेट नहीं है। Render Environment Variables में अपना HTTPS URL जोड़ें।",
+            parse_mode="Markdown",
+        )
+        return
+
+    quiz_id = context.args[0].strip() if (context.args and len(context.args) >= 1) else ""
+    url = (
+        f"{config.WEBAPP_URL}/webapp?quiz_id={quiz_id}&user_id={user.id}"
+        if quiz_id
+        else f"{config.WEBAPP_URL}/webapp?user_id={user.id}"
+    )
+
+    kb = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🖥️ Launch CBT Mini App Portal", web_app=WebAppInfo(url=url))]]
+    )
+    await message.reply_text(
+        "🖥️ *Computer-Based Test (CBT) & Practice Portal*\n\n"
+        "• **Exam Mode (CBT):** लाइव टाइमर, कलर-कोडेड Question Palette, Mark for Review और नेगेटिव मार्किंग\n"
+        "• **Practice Mode:** हर विकल्प पर क्लिक करते ही तुरंत सही उत्तर और हिंदी/अंग्रेज़ी व्याख्या\n\n"
+        "👇 नीचे बटन दबाकर CBT पोर्टल खोलें:",
+        parse_mode="Markdown",
+        reply_markup=kb,
+    )
+
+
+@strict_access_check
+async def retest_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    `/retest [quiz_id]` — Re-test ONLY the user's wrong/skipped questions in CBT Mini App
+    or download a Personal Revision PDF.
+    """
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+
+    assert db.user_wrong_questions is not None
+    cursor = db.user_wrong_questions.find(
+        {"user_id": user.id},
+        {"_id": 0, "quiz_id": 1, "wrong_indices": 1},
+    )
+    records = await cursor.to_list(length=30)
+    valid_records = [r for r in records if r.get("wrong_indices")]
+
+    if not valid_records:
+        await message.reply_text(
+            "🎉 *शानदार!* आपके नाम पर अभी कोई गलत या छूटा हुआ प्रश्न दर्ज नहीं है।\n"
+            "पहले `/cbt` या लाइव क्विज़ में भाग लें।",
+            parse_mode="Markdown",
+        )
+        return
+
+    rows: List[List[InlineKeyboardButton]] = []
+    for rec in valid_records:
+        qid = rec["quiz_id"]
+        w_cnt = len(rec["wrong_indices"])
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"📝 Revision PDF: {qid} ({w_cnt} Wrong Qs)",
+                    callback_data=f"dash:revpdf:{qid}",
+                )
+            ]
+        )
+        if config.WEBAPP_URL:
+            cbt_url = f"{config.WEBAPP_URL}/webapp?quiz_id={qid}&user_id={user.id}"
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"🎯 CBT Re-test: {qid}",
+                        web_app=WebAppInfo(url=cbt_url),
+                    )
+                ]
+            )
+
+    await message.reply_text(
+        "🔄 *Personal Wrong & Skipped Questions Re-test*\n\n"
+        "जिन क्विज़ में आपके उत्तर गलत हुए या छूटे थे, उनका पर्सनल री-टेस्ट दें या व्याख्या सहित Revision PDF डाउनलोड करें:",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+@strict_access_check
+async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    `/leaderboard [quiz_id]` — Display rank standings, PNG visual scorecard,
+    and Top-3 winner certificates for a quiz.
+    """
+    message = update.effective_message
+    if not message:
+        return
+
+    quiz_id = context.args[0].strip() if (context.args and len(context.args) >= 1) else ""
+    if not quiz_id:
+        quizzes = await _fetch_saved_quizzes(limit=15)
+        if not quizzes:
+            await message.reply_text("📭 अभी कोई क्विज़ उपलब्ध नहीं है।")
+            return
+        buttons = [
+            [
+                InlineKeyboardButton(
+                    f"🏆 [{qz['quiz_id']}] {str(qz.get('title', ''))[:28]}",
+                    callback_data=f"dash:lb:{qz['quiz_id']}",
+                )
+            ]
+            for qz in quizzes
+        ]
+        await message.reply_text(
+            "🏆 *Leaderboard, Visual Scorecard & Top-3 Certificates*\n"
+            "नीचे से एक क्विज़ चुनें या `/leaderboard <quiz_id>` लिखें:",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(buttons),
+        )
+        return
+
+    await _send_quiz_leaderboard_assets(message, quiz_id)
+
+
+async def _send_quiz_leaderboard_assets(message: Any, quiz_id: str) -> None:
+    """Fetch top scores for `quiz_id` and post text standings + PNG Scorecard + Top-3 Certificates."""
+    quiz_doc = await db.get_quiz(quiz_id)
+    if not quiz_doc:
+        await message.reply_text(f"❌ Quiz ID `{quiz_id}` नहीं मिला।", parse_mode="Markdown")
+        return
+
+    assert db.user_results is not None
+    cursor = db.user_results.find(
+        {"quiz_id": quiz_id},
+        {"_id": 0},
+    ).sort([("score", -1), ("accuracy", -1), ("avg_time", 1)])
+    all_results = await cursor.to_list(length=200)
+
+    if not all_results:
+        await message.reply_text(
+            f"ℹ️ Quiz `{quiz_id}` ({quiz_doc.get('title')}) के लिए अभी तक कोई परिणाम दर्ज नहीं हुआ है।",
+            parse_mode="Markdown",
+        )
+        return
+
+    # Deduplicate keeping each user's best score
+    best_by_user: Dict[int, Dict[str, Any]] = {}
+    for row in all_results:
+        uid = int(row.get("user_id", 0))
+        if uid not in best_by_user:
+            best_by_user[uid] = row
+
+    ranked_rows = list(best_by_user.values())
+    ranked_rows.sort(key=lambda r: (-float(r.get("score", 0)), -float(r.get("accuracy", 0)), float(r.get("avg_time", 999))))
+    for idx, r in enumerate(ranked_rows, start=1):
+        r["rank"] = idx
+
+    status_msg = await message.reply_text("⏳ Generating Visual Scorecard & Top-3 Winner Certificates...")
+
+    quiz_meta = {
+        "quiz_id": quiz_id,
+        "title": quiz_doc.get("title", quiz_id),
+        "subject": quiz_doc.get("subject", "General"),
+        "topic": quiz_doc.get("topic", "Mixed"),
+        "total_questions": len(quiz_doc.get("questions", [])),
+    }
+
+    try:
+        scorecard_bytes = await generate_visual_scorecard(quiz_meta, ranked_rows)
+        await message.reply_photo(
+            photo=scorecard_bytes,
+            caption=f"📊 *Leaderboard Scorecard:* {quiz_meta['title']} (`{quiz_id}`)",
+            parse_mode="Markdown",
+        )
+
+        certs = await generate_winner_certificates(quiz_meta, ranked_rows[:3])
+        for c in certs:
+            if c.get("image_bytes"):
+                await message.reply_photo(
+                    photo=c["image_bytes"],
+                    caption=f"🏅 *Rank #{c['rank']} Certificate:* {c['user_name']}",
+                    parse_mode="Markdown",
+                )
+        await status_msg.delete()
+    except Exception as exc:
+        logger.exception("Leaderboard asset generation failed: %s", exc)
+        await status_msg.edit_text(f"❌ Error generating scorecard/certificates: {exc}")
+
+
+@operator_only
+async def branding_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Any:
+    """`/branding` — Opens the interactive PDF Branding, Logo & Watermark studio."""
+    return await pdf_settings_entry(update, context)
+
+
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """`/admin` — Opens the Super Admin Allowed Users & Strict Mode control panel."""
+    await allowed_users_command(update, context)
+
+
+async def global_cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    `/cancel` — Global fallback command when no ConversationHandler is active.
+    (Active ConversationHandlers intercept `/cancel` first in `group=0`.)
+    """
+    context.user_data.clear()
+    if update.effective_message:
+        await update.effective_message.reply_text(
+            "✅ सभी अस्थायी सेशन और ड्राफ़्ट साफ़ कर दिए गए हैं। मुख्य मेनू के लिए `/start` दबाएँ।",
+            parse_mode="Markdown",
+        )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """`/help` — Complete bilingual guide for operators and students."""
+    message = update.effective_message
+    if not message:
+        return
+
+    help_text = (
+        "ℹ️ *Smart Quiz & CBT Platform — Complete Guide*\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "🔹 *1. क्विज़ बनाना (Operators Only):*\n"
+        "   • `/create` — Raw Text, CSV/Excel (`.xlsx`), 200MB तक की PDF (Google Drive लिंक सहित), "
+        "फोटो/स्क्रीनशॉट (OCR) या AI से परीक्षा पैटर्न के प्रश्न बनाएँ।\n"
+        "   • `/manage_quizzes` — किसी भी प्रश्न को एडिट या क्विज़ डिलीट करें।\n\n"
+        "🔹 *2. लाइव पोल क्विज़ और शेड्यूलिंग:*\n"
+        "   • `/livequiz <quiz_id>` — ग्रुप या चैट में 4 मोड (Normal, Sudden Death, 3-Lifeline, Fastest Finger) में लाइव क्विज़ चलाएँ।\n"
+        "   • `/schedule <quiz_id> YYYY-MM-DD HH:MM` — IST समय पर ऑटोमैटिक क्विज़ शेड्यूल करें।\n\n"
+        "🔹 *3. CBT Mini App और पर्सनल रिवीज़न:*\n"
+        "   • `/cbt` — NTA/BPSC जैसा ऑनलाइन CBT मॉक टेस्ट और Practice Mode खोलें।\n"
+        "   • `/retest` — केवल अपने गलत/छूटे हुए प्रश्नों का री-टेस्ट दें या व्याख्या सहित Revision PDF डाउनलोड करें।\n"
+        "   • `/leaderboard` — क्विज़ रैंक, स्कोरकार्ड और Top-3 गोल्ड/सिल्वर/ब्रॉन्ज़ सर्टिफिकेट देखें।\n\n"
+        "🔹 *4. कस्टम PDF ब्रांडिंग और एडमिन नियंत्रण:*\n"
+        "   • `/branding` — कोचिंग/लाइब्रेरी का नाम, लोगो, तिरछा वॉटरमार्क, Hex रंग और 3 लेआउट सेट करें।\n"
+        "   • `/admin` — (Super Admin) नए ऑपरेटर जोड़ें/हटाएँ और Strict Mode चालू/बंद करें।\n"
+        "   • `/cancel` — किसी भी चल रही प्रक्रिया को तुरंत रद्द करें।"
+    )
+    await message.reply_text(help_text, parse_mode="Markdown")
+
+
 # -----------------------------------------------------------------------------
-# Dashboard Inline Callback Router (`dash:*`)
+# Non-Conversation Dashboard Inline Callback Router (`dash:*`, registered in group=1)
 # -----------------------------------------------------------------------------
 async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Any:
     query = update.callback_query
@@ -284,23 +619,6 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
     action = parts[1] if len(parts) > 1 else ""
     quiz_id = parts[2] if len(parts) > 2 else ""
 
-    # 1. Trigger Create Quiz Menu
-    if action == "create_quiz":
-        if not await is_authorized(user.id):
-            await query.answer("⛔ आपको इस बॉट को ऑपरेट करने की अनुमति नहीं है।", show_alert=True)
-            return None
-        await query.answer()
-        context.user_data["quiz_draft"] = {}
-        await query.message.reply_text(
-            "🛠️ *Create New Quiz — Step 1: Choose Input Source*\n\n"
-            "आप किस माध्यम से प्रश्न (MCQs) जोड़ना चाहते हैं? नीचे से एक विकल्प चुनें:\n"
-            "_(Use /cancel anytime to abort)_",
-            parse_mode="Markdown",
-            reply_markup=_source_selection_keyboard(),
-        )
-        return STATE_SOURCE_SELECT
-
-    # 2. Trigger PDF Branding Settings Menu
     if action == "pdf_settings":
         if not await is_authorized(user.id):
             await query.answer("⛔ आपको इस बॉट को ऑपरेट करने की अनुमति नहीं है।", show_alert=True)
@@ -316,10 +634,9 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
         )
         return PDF_STATE_MENU
 
-    # 3. List Saved Quizzes
     if action == "list_quizzes":
         await query.answer()
-        quizzes = await _fetch_saved_quizzes(limit=20)
+        quizzes = await _fetch_saved_quizzes(limit=25)
         if not quizzes:
             await query.edit_message_text("📭 अभी कोई क्विज़ उपलब्ध नहीं है।")
             return None
@@ -327,7 +644,7 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
         buttons: List[List[InlineKeyboardButton]] = []
         for qz in quizzes:
             qid = qz["quiz_id"]
-            title = str(qz.get("title", "Untitled"))[:30]
+            title = str(qz.get("title", "Untitled"))[:28]
             q_cnt = len(qz.get("questions", []))
             buttons.append(
                 [
@@ -338,14 +655,12 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
                 ]
             )
         await query.edit_message_text(
-            "📚 *Saved Quizzes Library*\n"
-            "नीचे से एक क्विज़ चुनें:",
+            "📚 *Saved Quizzes Library*\nनीचे से एक क्विज़ चुनें:",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(buttons),
         )
         return None
 
-    # 4. View Single Quiz Action Card
     if action == "view" and quiz_id:
         quiz_doc = await db.get_quiz(quiz_id)
         if not quiz_doc:
@@ -372,7 +687,6 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
         )
         return None
 
-    # 5. Quick Start Live Quiz (Prompts 4-Mode Selector from live_quiz_engine)
     if action == "start" and quiz_id:
         if not await is_authorized(user.id):
             await query.answer("⛔ आपको इस बॉट को ऑपरेट करने की अनुमति नहीं है।", show_alert=True)
@@ -397,7 +711,6 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
         )
         return None
 
-    # 6. Schedule Helper Instruction
     if action == "sched" and quiz_id:
         if not await is_authorized(user.id):
             await query.answer("⛔ आपको इस बॉट को ऑपरेट करने की अनुमति नहीं है।", show_alert=True)
@@ -406,12 +719,11 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
         await query.message.reply_text(
             f"⏰ *Schedule Quiz `{quiz_id}`*\n\n"
             "जिस ग्रुप या चैट में क्विज़ शेड्यूल करना है, वहाँ यह कमांड भेजें (IST समय में):\n"
-            f"`/schedule_quiz {quiz_id} 2026-12-06 20:30`",
+            f"`/schedule {quiz_id} 2026-12-06 20:30`",
             parse_mode="Markdown",
         )
         return None
 
-    # 7. Open Custom PDF Studio for this Quiz
     if action == "pdf" and quiz_id:
         if not await is_authorized(user.id):
             await query.answer("⛔ केवल Authorized Operators ही फुल पेपर PDF एक्सपोर्ट कर सकते हैं।", show_alert=True)
@@ -431,7 +743,6 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
         )
         return PDF_STATE_MENU
 
-    # 8. Generate Personal Revision PDF (Wrong / Skipped Questions Only)
     if action == "revpdf" and quiz_id:
         await query.answer("⏳ Generating your Personal Revision PDF...")
         try:
@@ -457,38 +768,60 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
             await query.message.reply_text(f"❌ Revision PDF error: {exc}")
         return None
 
+    if action == "lb" and quiz_id:
+        await query.answer("⏳ Loading leaderboard...")
+        await _send_quiz_leaderboard_assets(query.message, quiz_id)
+        return None
+
+    await query.answer()
     return None
 
 
 # -----------------------------------------------------------------------------
-# Build & Wire python-telegram-bot Application
+# Build & Wire python-telegram-bot Application (Strict Priority Order)
 # -----------------------------------------------------------------------------
 def build_ptb_application() -> Application:
-    """Create and configure the PTB v21.6 Application with all modular handlers."""
+    """
+    Create and configure the PTB v21.6 Application with strict handler priority:
+      - group=-1 : Strict Mode security gatekeeper (`admin_panel.py`)
+      - group=0  : ALL ConversationHandlers FIRST (`quiz_creator`, `pdf_studio`, `admin_panel`),
+                   followed by all 12 slash CommandHandlers, `auth`, and `live_quiz_engine`
+      - group=1  : General / non-conversation dashboard inline callbacks (`dash:*`) & global `/cancel`
+    """
     ptb_app = Application.builder().token(config.BOT_TOKEN).build()
 
-    # 1. Core Start & Library Commands
-    ptb_app.add_handler(CommandHandler("start", start_command))
-    ptb_app.add_handler(CommandHandler("my_quizzes", my_quizzes_command))
-    ptb_app.add_handler(CommandHandler("revise", my_quizzes_command))
-
-    # 2. Auth Handlers (/add_operator, /remove_operator)
-    register_auth_handlers(ptb_app)
-
-    # 3. ConversationHandlers (Quiz Creator & PDF Branding Studio)
-    register_quiz_creator_handlers(ptb_app)
+    # 1. group=0 FIRST: Register all ConversationHandlers before any generic handlers
+    register_quiz_creator_handlers(ptb_app, group=0)
     register_generator_handlers(ptb_app)
-
-    # 4. Dashboard Quick-Action Callbacks
-    ptb_app.add_handler(CallbackQueryHandler(handle_dashboard_callbacks, pattern=r"^dash:"))
-
-    # 5. Live Poll Quiz Engine & Scheduler Handlers
-    register_live_quiz_handlers(ptb_app)
-
-    # 6. Admin Panel, Allowed Users Manager, Quiz Editor & Strict Mode Gatekeeper
     register_admin_panel_handlers(ptb_app)
 
-    # 7. Global Error Handler
+    # 2. group=0: Register all 12 Menu Slash CommandHandlers & aliases
+    ptb_app.add_handler(CommandHandler("start", start_command), group=0)
+    ptb_app.add_handler(CommandHandler(["myquizzes", "my_quizzes", "revise"], my_quizzes_command), group=0)
+    ptb_app.add_handler(CommandHandler("livequiz", livequiz_command), group=0)
+    ptb_app.add_handler(CommandHandler("schedule", schedule_command), group=0)
+    ptb_app.add_handler(CommandHandler("cbt", cbt_command), group=0)
+    ptb_app.add_handler(CommandHandler("retest", retest_command), group=0)
+    ptb_app.add_handler(CommandHandler("leaderboard", leaderboard_command), group=0)
+    ptb_app.add_handler(CommandHandler("branding", branding_command), group=0)
+    ptb_app.add_handler(CommandHandler("admin", admin_command), group=0)
+    ptb_app.add_handler(CommandHandler("help", help_command), group=0)
+
+    # Register existing auth (/add_operator, /remove_operator) & live engine (/start_quiz, /schedule_quiz, PollAnswerHandler)
+    register_auth_handlers(ptb_app)
+    register_live_quiz_handlers(ptb_app)
+
+    # 3. group=1: Non-conversation dashboard callbacks & global fallback `/cancel`
+    ptb_app.add_handler(
+        CallbackQueryHandler(
+            handle_dashboard_callbacks,
+            pattern=r"^dash:(?!create_quiz$)",
+        ),
+        group=1,
+    )
+    ptb_app.add_handler(CommandHandler("cancel", global_cancel_command), group=1)
+
+    # 4. Global Error Handler
     ptb_app.add_error_handler(global_error_handler)
 
     return ptb_app
@@ -504,9 +837,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
       1. Connect MongoDB pool
       2. Ensure Devanagari / Latin / Emoji TTF fonts exist in ./fonts/
       3. Restore persistent PDF logos from MongoDB Base64 to ./logos/
-      4. Initialize & start PTB Application + restore pending IST scheduled quizzes
-      5. Start non-blocking polling loop (drop_pending_updates=True)
-      6. On shutdown: cleanly stop updater, PTB app, and MongoDB pool
+      4. Initialize & start PTB Application + register native Telegram Menu commands (`set_my_commands`)
+      5. Restore pending IST scheduled quizzes from MongoDB
+      6. Start non-blocking polling loop (drop_pending_updates=True)
     """
     logger.info("🚀 Starting Telegram Quiz Bot & CBT WebApp Server...")
 
@@ -526,10 +859,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await ptb_app.initialize()
     await ptb_app.start()
 
-    # Step 5: Restore pending IST scheduled quizzes from MongoDB
+    # Step 5: Register all 12 bilingual slash commands in Telegram's native Menu button
+    try:
+        await ptb_app.bot.set_my_commands(BOT_MENU_COMMANDS)
+        logger.info("📋 Registered %d slash commands in Telegram native Menu button.", len(BOT_MENU_COMMANDS))
+    except TelegramError as cmd_err:
+        logger.warning("⚠️ Could not set Telegram bot menu commands: %s", cmd_err)
+
+    # Step 6: Restore pending IST scheduled quizzes from MongoDB
     await restore_scheduled_quizzes(ptb_app)
 
-    # Step 6: Start Polling cleanly in background
+    # Step 7: Start Polling cleanly in background
     if ptb_app.updater is not None:
         await ptb_app.updater.start_polling(
             allowed_updates=Update.ALL_TYPES,
