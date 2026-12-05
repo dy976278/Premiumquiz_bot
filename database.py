@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 Async MongoDB connection manager and collection helpers using Motor.
+Fully compatible with `admin_panel.py`, `quiz_creator.py`, `live_quiz_engine.py`,
+`generators.py`, `webapp_routes.py`, and `main.py`.
 Supports full UTF-8 storage for Hindi (Devanagari), English, and Unicode Emojis.
 """
 
@@ -22,7 +24,7 @@ logger = logging.getLogger("quiz_bot.database")
 
 
 class DatabaseManager:
-    """Singleton-style async MongoDB client with connection pooling and index setup."""
+    """Async MongoDB client wrapper with connection pooling, index setup, and CRUD helpers."""
 
     def __init__(self) -> None:
         self.client: Optional[AsyncIOMotorClient] = None
@@ -30,6 +32,7 @@ class DatabaseManager:
 
         # Collection references
         self.authorized_operators: Optional[AsyncIOMotorCollection] = None
+        self.bot_settings: Optional[AsyncIOMotorCollection] = None
         self.quizzes: Optional[AsyncIOMotorCollection] = None
         self.scheduled_quizzes: Optional[AsyncIOMotorCollection] = None
         self.user_results: Optional[AsyncIOMotorCollection] = None
@@ -60,6 +63,7 @@ class DatabaseManager:
 
             # Bind collections
             self.authorized_operators = self.db["authorized_operators"]
+            self.bot_settings = self.db["bot_settings"]
             self.quizzes = self.db["quizzes"]
             self.scheduled_quizzes = self.db["scheduled_quizzes"]
             self.user_results = self.db["user_results"]
@@ -68,6 +72,7 @@ class DatabaseManager:
             self.pdf_presets = self.db["pdf_presets"]
 
             await self._create_indexes()
+            await self._ensure_default_settings()
             logger.info("✅ Connected to MongoDB (%s) and verified indexes.", config.DB_NAME)
 
         except PyMongoError as exc:
@@ -77,6 +82,7 @@ class DatabaseManager:
     async def _create_indexes(self) -> None:
         """Create indexes for high-speed lookups and data integrity."""
         assert self.authorized_operators is not None
+        assert self.bot_settings is not None
         assert self.quizzes is not None
         assert self.scheduled_quizzes is not None
         assert self.user_results is not None
@@ -87,29 +93,47 @@ class DatabaseManager:
         # 1. authorized_operators
         await self.authorized_operators.create_index([("user_id", ASCENDING)], unique=True)
 
-        # 2. quizzes
+        # 2. bot_settings
+        await self.bot_settings.create_index([("key", ASCENDING)], unique=True, sparse=True)
+
+        # 3. quizzes
         await self.quizzes.create_index([("quiz_id", ASCENDING)], unique=True)
         await self.quizzes.create_index([("created_by", ASCENDING), ("created_at", DESCENDING)])
         await self.quizzes.create_index([("subject", ASCENDING), ("topic", ASCENDING)])
 
-        # 3. scheduled_quizzes
+        # 4. scheduled_quizzes
         await self.scheduled_quizzes.create_index([("status", ASCENDING), ("scheduled_time_ist", ASCENDING)])
         await self.scheduled_quizzes.create_index([("chat_id", ASCENDING)])
 
-        # 4. user_results
+        # 5. user_results
         await self.user_results.create_index([("quiz_id", ASCENDING), ("score", DESCENDING), ("avg_time", ASCENDING)])
         await self.user_results.create_index([("user_id", ASCENDING), ("timestamp", DESCENDING)])
 
-        # 5. reported_questions
+        # 6. reported_questions
         await self.reported_questions.create_index([("quiz_id", ASCENDING), ("question_index", ASCENDING)])
 
-        # 6. user_wrong_questions
+        # 7. user_wrong_questions
         await self.user_wrong_questions.create_index(
             [("user_id", ASCENDING), ("quiz_id", ASCENDING)], unique=True
         )
 
-        # 7. pdf_presets
+        # 8. pdf_presets
         await self.pdf_presets.create_index([("user_id", ASCENDING)], unique=True)
+
+    async def _ensure_default_settings(self) -> None:
+        """Ensure default `strict_mode` document exists in `bot_settings`."""
+        assert self.bot_settings is not None
+        await self.bot_settings.update_one(
+            {"key": "strict_mode"},
+            {
+                "$setOnInsert": {
+                    "key": "strict_mode",
+                    "value": False,
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            },
+            upsert=True,
+        )
 
     async def disconnect(self) -> None:
         """Gracefully close the Motor connection pool."""
@@ -120,31 +144,71 @@ class DatabaseManager:
             logger.info("🔌 MongoDB connection closed.")
 
     # -------------------------------------------------------------------------
-    # Operator Management Helpers
+    # Strict Mode Settings Helpers (`bot_settings`)
+    # -------------------------------------------------------------------------
+    async def get_strict_mode(self) -> bool:
+        """Read `strict_mode` boolean from MongoDB `bot_settings` (default False)."""
+        if self.bot_settings is None:
+            return False
+        doc = await self.bot_settings.find_one({"key": "strict_mode"}, {"_id": 0, "value": 1})
+        if doc is not None:
+            return bool(doc.get("value", False))
+        # Backward-compatible check if stored under legacy `_id: "global"`
+        legacy_doc = await self.bot_settings.find_one({"_id": "global"}, {"_id": 0, "strict_mode": 1})
+        return bool(legacy_doc.get("strict_mode", False)) if legacy_doc else False
+
+    async def set_strict_mode(self, enabled: bool) -> bool:
+        """Persist `strict_mode` boolean in MongoDB `bot_settings`."""
+        if self.bot_settings is None:
+            return bool(enabled)
+        flag = bool(enabled)
+        await self.bot_settings.update_one(
+            {"key": "strict_mode"},
+            {
+                "$set": {
+                    "key": "strict_mode",
+                    "value": flag,
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            },
+            upsert=True,
+        )
+        return flag
+
+    # -------------------------------------------------------------------------
+    # Operator Management Helpers (`authorized_operators`)
     # -------------------------------------------------------------------------
     async def is_operator_in_db(self, user_id: int) -> bool:
-        assert self.authorized_operators is not None
+        if self.authorized_operators is None:
+            return False
         doc = await self.authorized_operators.find_one({"user_id": user_id}, {"_id": 1})
         return doc is not None
 
-    async def add_operator(self, user_id: int, added_by: int) -> bool:
+    async def add_operator(self, user_id: int, added_by: int, label: str = "") -> bool:
         """Add an authorized operator. Returns True if newly added, False if already existed."""
         assert self.authorized_operators is not None
+        now_utc = datetime.now(timezone.utc)
+        update_doc: Dict[str, Any] = {
+            "$setOnInsert": {
+                "user_id": user_id,
+                "added_by": added_by,
+                "added_at": now_utc,
+            }
+        }
+        if label:
+            update_doc["$set"] = {"label": label.strip()[:50]}
+        else:
+            update_doc["$setOnInsert"]["label"] = ""
+
         result = await self.authorized_operators.update_one(
             {"user_id": user_id},
-            {
-                "$setOnInsert": {
-                    "user_id": user_id,
-                    "added_by": added_by,
-                    "added_at": datetime.now(timezone.utc),
-                }
-            },
+            update_doc,
             upsert=True,
         )
         return result.upserted_id is not None
 
     async def remove_operator(self, user_id: int) -> bool:
-        """Remove an authorized operator. Returns True if removed, False if not found."""
+        """Remove an authorized operator from MongoDB. Returns True if removed."""
         assert self.authorized_operators is not None
         result = await self.authorized_operators.delete_one({"user_id": user_id})
         return result.deleted_count > 0
@@ -155,7 +219,7 @@ class DatabaseManager:
         return await cursor.to_list(length=500)
 
     # -------------------------------------------------------------------------
-    # Quiz CRUD Helpers
+    # Quiz CRUD Helpers (`quizzes`)
     # -------------------------------------------------------------------------
     async def save_quiz(self, quiz_doc: Dict[str, Any]) -> str:
         assert self.quizzes is not None
@@ -172,7 +236,7 @@ class DatabaseManager:
         return await self.quizzes.find_one({"quiz_id": quiz_id}, {"_id": 0})
 
     # -------------------------------------------------------------------------
-    # Scheduled Quizzes Helpers
+    # Scheduled Quizzes Helpers (`scheduled_quizzes`)
     # -------------------------------------------------------------------------
     async def add_scheduled_quiz(self, schedule_doc: Dict[str, Any]) -> Any:
         assert self.scheduled_quizzes is not None
@@ -220,7 +284,7 @@ class DatabaseManager:
         return doc.get("wrong_indices", []) if doc else []
 
     # -------------------------------------------------------------------------
-    # Question Reporting Helpers
+    # Question Reporting Helpers (`reported_questions`)
     # -------------------------------------------------------------------------
     async def report_question(
         self, quiz_id: str, question_index: int, reported_by: int, reason: str
@@ -237,7 +301,7 @@ class DatabaseManager:
         )
 
     # -------------------------------------------------------------------------
-    # PDF Preset Helpers
+    # PDF Preset Helpers (`pdf_presets`)
     # -------------------------------------------------------------------------
     async def get_pdf_preset(self, user_id: int) -> Dict[str, Any]:
         assert self.pdf_presets is not None
@@ -247,17 +311,20 @@ class DatabaseManager:
         return {
             "user_id": user_id,
             "header_text": "Practice Test Series",
-            "title_text": "General Quiz Paper",
+            "title_text": "",
+            "subtitle_text": "",
             "watermark_text": "",
             "watermark_enabled": False,
             "logo_path": "",
+            "logo_base64": "",
             "highlight_hex": "#1E88E5",
-            "layout_mode": "single_column",
+            "layout_mode": "layout_1",
         }
 
     async def save_pdf_preset(self, user_id: int, preset_data: Dict[str, Any]) -> None:
         assert self.pdf_presets is not None
         preset_data["user_id"] = user_id
+        preset_data["updated_at"] = datetime.now(timezone.utc)
         await self.pdf_presets.update_one(
             {"user_id": user_id},
             {"$set": preset_data},
@@ -265,5 +332,20 @@ class DatabaseManager:
         )
 
 
-# Global database instance
+# Global database instance & module-level convenience functions
 db = DatabaseManager()
+
+
+async def init_db() -> None:
+    """Initialize global MongoDB connection pool and indexes."""
+    await db.connect()
+
+
+async def get_strict_mode() -> bool:
+    """Module-level helper returning current `strict_mode` state from MongoDB."""
+    return await db.get_strict_mode()
+
+
+async def set_strict_mode(enabled: bool) -> bool:
+    """Module-level helper updating `strict_mode` state in MongoDB."""
+    return await db.set_strict_mode(enabled)
