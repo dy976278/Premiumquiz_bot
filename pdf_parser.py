@@ -2,15 +2,17 @@
 """
 Bulletproof PDF MCQ Parser (`pdf_parser.py`).
 Supports:
-  1. Scanned / Image-Only PDFs (via 150-DPI PNG Multimodal Vision + 3-page mini-PDF slicing)
-  2. Two-Column Indian Competitive Exam Books (`पूर्वावलोकन भारतीय इतिहास`, `Biology VOLUME II`)
-     with watermarks (`TG: @...`, `click here`, `PdfXpert`), 4–5 options `(a)`–`(e)`,
-     multi-answer tags like `उत्तर-(d)` / `(c&d)`, and cross-referenced explanations
-     (`"उपर्युक्त प्रश्न की व्याख्या देखें"`)
-  3. Clean Single-Column PDFs (preserving multi-statement questions like `(1)... (2)... (3)... (4)`)
-
-Uses ONLY active Gemini models (`gemini-2.5-flash` primary, `gemini-2.5-pro` fallback)
-with local deterministic Regex fallback when text layers exist.
+  1. Multimodal 3-Page Mini-PDF & 150-DPI Vision Extraction via active Gemini models:
+       - Primary:  `gemini-2.5-flash`
+       - Fallback: `gemini-flash-latest` (with `gemini-2.5-flash-lite` backup)
+     (Completely removes retired `gemini-2.5-pro` and `gemini-2.0-flash`.)
+  2. Two-Column Indian Competitive Exam Books (Ghatna Chakra Purvavlokan, Drishti NCERT,
+     Youth Competition Times) with spatial column sorting (`x0 < page.rect.width * 0.48` vs `>= 0.48`),
+     stripping watermarks (`TG:`, `@PdfTaskari`, `@freepdfhall`, `click here`, `PdfXpert`),
+     handling `(a)`-`(e)` options, multi-answers `(c&d)` / `(*)`, and resolving
+     `"उपर्युक्त प्रश्न की व्याख्या देखें"` from the preceding question's explanation.
+  3. Upgraded Local Regex Fallback for Hindi & Bilingual Books (`^(?:Q\s*)?\d+[\.\)]\s+`,
+     `\([a-eA-E]\)`, `(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E])`).
 """
 
 import asyncio
@@ -33,14 +35,15 @@ logger = logging.getLogger("quiz_bot.pdf_parser")
 
 PDF_BATCH_SIZE = 3
 PRIMARY_GEMINI_MODEL = "gemini-2.5-flash"
-FALLBACK_GEMINI_MODEL = "gemini-2.5-pro"
+FALLBACK_GEMINI_MODEL = "gemini-flash-latest"
+TERTIARY_GEMINI_MODEL = "gemini-2.5-flash-lite"
 
 # Watermark & running header/footer line patterns to strip cleanly
 WATERMARK_LINE_PATTERNS = [
     re.compile(r"(?im)^\s*(?:TG|IG)\s*:?\s*@?[A-Za-z0-9_]*\s*$"),
-    re.compile(r"(?im)^\s*@[A-Za-z0-9_]{1,30}\s*$"),
+    re.compile(r"(?im)^\s*@[A-Za-z0-9_]{1,35}\s*$"),
     re.compile(r"(?im)^\s*click\s+here\b.*$"),
-    re.compile(r"(?im)^\s*(?:PdfXpert|pert|Kert)\s*$"),
+    re.compile(r"(?im)^\s*(?:PdfXpert|PdfTaskari|pert|Kert)\s*$"),
     re.compile(r"(?im)^\s*B-\d+\s*$"),
     re.compile(r"(?im)^\s*Page\s+\d+\s+of\s+\d+\s*$"),
     re.compile(r"(?im)^\s*(?:सामान्य\s+अध्ययन|भारतीय\s+इतिहास|रतीय\s+इतिहास)\s*$"),
@@ -59,13 +62,14 @@ class ParsedMCQBatch(BaseModel):
 
 
 def clean_extracted_text(raw_text: str) -> str:
-    """Strip noisy watermarks (`TG:`, `@`, `click here`, `PdfXpert`) and normalize whitespace."""
+    """Strip noisy Telegram watermarks (`TG:`, `@PdfTaskari`, `@freepdfhall`, `click here`) and normalize newlines."""
     if not raw_text:
         return ""
     text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
     for pat in WATERMARK_LINE_PATTERNS:
         text = pat.sub("", text)
     text = re.sub(r"(?i)\b(?:TG|IG)\s*:\s*@[A-Za-z0-9_]*", "", text)
+    text = re.sub(r"(?i)@(?:PdfTaskari|freepdfhall)[A-Za-z0-9_]*", "", text)
     text = re.sub(r"(?i)click\s+here\s*[-–:]?\s*@?[A-Za-z0-9_]*", "", text)
     text = re.sub(r"(?i)\bPdfXpert\b", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
@@ -79,7 +83,7 @@ def extract_column_aware_page_text(page: fitz.Page) -> Tuple[str, bool]:
     sorts each column top-to-bottom (`y0`), and merges Left Column followed by Right Column.
     Returns `(cleaned_text, is_two_column)`.
     """
-    blocks = page.get_text("blocks")  # (x0, y0, x1, y1, text, block_no, block_type)
+    blocks = page.get_text("blocks")
     text_blocks = [
         b for b in blocks if len(b) >= 7 and b[6] == 0 and str(b[4]).strip()
     ]
@@ -109,10 +113,7 @@ def extract_column_aware_page_text(page: fitz.Page) -> Tuple[str, bool]:
 
 
 def _is_garbled_or_scanned(text: str) -> bool:
-    """
-    Detect if extracted text is empty/minimal (< 100 chars) or garbled legacy font encoding
-    (high ratio of replacement chars / non-printable symbols) indicating a scanned/image PDF.
-    """
+    """Detect if extracted text is empty/minimal (< 100 chars) or garbled legacy font encoding."""
     stripped = (text or "").strip()
     if len(stripped) < 100:
         return True
@@ -149,7 +150,7 @@ def normalize_mcq_dicts(raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                 )
             )
 
-            # Handle 5-option BPSC questions `(a)-(e)` cleanly within Telegram's 4-option limit
+            # Handle 5-option BPSC/Ghatna Chakra questions `(a)-(e)` cleanly within 4-option limit
             if len(opts) >= 5:
                 if c_idx == 4:
                     opts = [opts[0], opts[1], opts[2], opts[4]]
@@ -185,14 +186,16 @@ def normalize_mcq_dicts(raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
 
 # -----------------------------------------------------------------------------
-# Local Deterministic Python Regex Fallback Parser
+# Upgraded Local Regex Fallback for Hindi Books (Ghatna Chakra & Drishti NCERT)
 # -----------------------------------------------------------------------------
 def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
     """
-    Local regex fallback parser supporting both single-column (`Q1. ... Ans: (a) व्याख्या: ...`)
-    and 2-column Ghatna Chakra (`1. ... उत्तर-(d) ...`) formats:
-      - Splits strictly at line-start `^(?:Q\s*)?\d+[\.\)]\s+`, NEVER on inline `(1) (2) (3)` statements.
-      - Supports `Ans: (a)`, `उत्तर-(d)`, `उत्तर-(c&d)`, and `(a)`-`(e)` options.
+    Deterministic local Regex fallback supporting Ghatna Chakra, Drishti NCERT, and single-column PDFs:
+      - Question headers: `^(?:Q\s*)?\d+[\.\)]\s+` (never splits on inline `(1) (2) (3)` statements)
+      - Options: `\([a-eA-E]\)`
+      - Hindi Answer keys: `(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E\*])`
+        (supports `उत्तर-(c)`, `उत्तर- (c)`, `उत्तरः (c)`, `उत्तर-(c&d)`, `उत्तर-(*)`, `Ans. (a)`)
+      - Explanations: everything after the answer line up to the next question.
     """
     cleaned = clean_extracted_text(full_text)
     if not cleaned:
@@ -203,7 +206,7 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
         return []
 
     raw_results: List[Dict[str, Any]] = []
-    letter_to_idx = {"a": 0, "b": 1, "c": 2, "d": 3, "e": 4}
+    letter_to_idx = {"a": 0, "b": 1, "c": 2, "d": 3, "e": 4, "*": 0}
 
     for idx, match in enumerate(splits):
         start = match.end()
@@ -212,10 +215,10 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
         if not block:
             continue
 
-        opt_a = re.search(r"(?:^|\s)\(?[aA][\)\.]\s+", block)
-        opt_b = re.search(r"(?:^|\s)\(?[bB][\)\.]\s+", block)
-        opt_c = re.search(r"(?:^|\s)\(?[cC][\)\.]\s+", block)
-        opt_d = re.search(r"(?:^|\s)\(?[dD][\)\.]\s+", block)
+        opt_a = re.search(r"(?:^|\s)\([aA]\)\s+", block)
+        opt_b = re.search(r"(?:^|\s)\([bB]\)\s+", block)
+        opt_c = re.search(r"(?:^|\s)\([cC]\)\s+", block)
+        opt_d = re.search(r"(?:^|\s)\([dD]\)\s+", block)
 
         if not (opt_a and opt_b and opt_c and opt_d):
             continue
@@ -228,10 +231,11 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
         val_c = block[opt_c.end() : opt_d.start()].strip()
 
         tail = block[opt_d.end() :].strip()
-        opt_e = re.search(r"(?:^|\s)\(?[eE][\)\.]\s+", tail)
+        opt_e = re.search(r"(?:^|\s)\([eE]\)\s+", tail)
 
+        # Match `उत्तर-(c)`, `उत्तर- (c)`, `उत्तरः (c)`, `उत्तर-(c&d)`, `उत्तर-(*)`, `Ans. (a)`
         ans_match = re.search(
-            r"(?im)(?:^|\n)\s*(?:Ans\s*[:\.]|उत्तर\s*[-–:])\s*\(?([a-eA-E])(?:\s*[&,]\s*([a-eA-E]))?\)?\s*[:\-]?\s*",
+            r"(?im)(?:^|\n)\s*(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E\*])(?:\s*[&,]\s*([a-eA-E]))?\)?\s*[:\-–]?\s*",
             tail,
         )
         if not ans_match:
@@ -245,20 +249,21 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
             val_d = tail[: ans_match.start()].strip()
             options = [val_a, val_b, val_c, val_d]
 
+        # Strip trailing exam source line (e.g. `U.P.P.C.S. (Mains) 2006`) from option (d) if present
         val_d_clean = re.split(
-            r"(?m)^(?:U\.P\.|64th|66th|Uttarakhand|Chhattisgarh|TGT|UP\s+PGT|UPPSC|UK\s+PSC|NVS)",
+            r"(?m)^(?:U\.P\.|64th|66th|Uttarakhand|Chhattisgarh|TGT|UP\s+PGT|UPPSC|UK\s+PSC|NVS|I\.A\.S\.|B\.P\.S\.C\.)",
             options[3],
         )[0].strip()
         if val_d_clean:
             options[3] = val_d_clean
 
-        primary_letter = ans_match.group(1).lower()
-        secondary_letter = (ans_match.group(2) or "").lower()
-        correct_idx = letter_to_idx.get(primary_letter, 0)
+        primary_char = ans_match.group(1).lower()
+        secondary_char = (ans_match.group(2) or "").lower()
+        correct_idx = letter_to_idx.get(primary_char, 0)
 
         after_ans = tail[ans_match.end() :].strip()
         after_ans = re.sub(
-            r"^(?:U\.P\.|64th|66th|Uttarakhand|Chhattisgarh|TGT|UP\s+PGT|UPPSC|UK\s+PSC|NVS)[^\n]*\n?",
+            r"^(?:U\.P\.|64th|66th|Uttarakhand|Chhattisgarh|TGT|UP\s+PGT|UPPSC|UK\s+PSC|NVS|I\.A\.S\.|B\.P\.S\.C\.)[^\n]*\n?",
             "",
             after_ans,
         ).strip()
@@ -266,8 +271,10 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
         vyakhya_match = re.search(r"(?is)व्याख्या\s*[:ः\-–]\s*(.*)", after_ans)
         explanation_text = vyakhya_match.group(1).strip() if vyakhya_match else after_ans
 
-        if secondary_letter:
-            explanation_text = f"[सही उत्तर: ({primary_letter} & {secondary_letter})] {explanation_text}".strip()
+        if primary_char == "*":
+            explanation_text = f"[सही उत्तर: (*) विवादित/मूल्यांकन से बाहर] {explanation_text}".strip()
+        elif secondary_char:
+            explanation_text = f"[सही उत्तर: ({primary_char} & {secondary_char})] {explanation_text}".strip()
 
         if not q_stem or any(not o for o in options[:4]):
             continue
@@ -285,24 +292,25 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
 
 
 # -----------------------------------------------------------------------------
-# Gemini Multimodal Vision & Mini-PDF Extraction (`gemini-2.5-flash` -> `gemini-2.5-pro`)
+# Multimodal Gemini Extraction (`gemini-2.5-flash` -> `gemini-flash-latest`)
 # -----------------------------------------------------------------------------
 _GEMINI_SYSTEM_INSTRUCTION = (
-    "You are an expert Indian competitive exam MCQ extractor (UPSC, BPSC, UPPSC, SSC, TGT/PGT). "
-    "Extract EVERY numbered question (`1.`, `Q1.`, etc.) from the provided PDF pages or page images "
-    "into strict JSON without skipping any question.\n"
+    "You are an expert Indian competitive exam MCQ extractor (Ghatna Chakra Purvavlokan, Drishti NCERT, "
+    "UPSC, BPSC, UPPSC, SSC, TGT/PGT). Extract EVERY numbered question (`1.`, `Q1.`, etc.) from the "
+    "provided PDF pages or page images into strict JSON without skipping any question.\n"
     "STRICT EXTRACTION RULES:\n"
-    "1. Reading Order & Watermarks: For 2-column pages (like Ghatna Chakra Purvavlokan or Biology "
-    "Volume II), read the entire Left Column top-to-bottom first, then the Right Column top-to-bottom. "
-    "Completely ignore watermarks (`TG:`, `@...`, `click here`, `PdfXpert`) and running headers.\n"
+    "1. 2-Column Reading Order & Watermarks: Read 2-column pages in exact reading order: Left Column "
+    "top-to-bottom first, then Right Column top-to-bottom. Completely ignore watermarks (`TG:`, "
+    "`@PdfTaskari`, `@freepdfhall`, `@...`, `click here`, `PdfXpert`) and running headers.\n"
     "2. Multi-Statement Questions: Keep internal numbered statements like `(1) ... (2) ... (3) ... (4)` "
     "inside the single parent `question` text—NEVER split them into separate questions.\n"
-    "3. Options & Multi-Letter Answers: Support 4 or 5 options (`(a)`–`(e)`). Preserve exact Hindi "
-    "(Devanagari) and English text. For multi-letter answers like `(c&d)` or `(a&b)`, set "
-    "`correct_index` to the first valid option index (`c` -> 2, `a` -> 0) and write the full answer "
-    "`(c & d)` at the top of `explanation`.\n"
-    "4. Explanations: Extract the full explanation (`व्याख्या`). If an explanation states "
-    "'उपर्युक्त प्रश्न की व्याख्या देखें', copy the explanation from the immediately preceding question."
+    "3. Options & Multi-Letter / Star Answers: Support 4 or 5 options (`(a)`–`(e)`). Preserve exact "
+    "Hindi (Devanagari) and English text. For multi-letter answers like `(c&d)` or `(a&b)`, set "
+    "`correct_index` to the first valid option index (`c` -> 2, `a` -> 0) and write `(c & d)` at the "
+    "top of `explanation`. For `(*)`, set `correct_index` to 0 and note `(*)` in `explanation`.\n"
+    "4. Explanations: Extract the full explanation (`व्याख्या` or paragraph after `उत्तर-`). If an "
+    "explanation states 'उपर्युक्त प्रश्न की व्याख्या देखें', copy the explanation from the immediately "
+    "preceding question."
 )
 
 
@@ -310,8 +318,8 @@ def _call_gemini_multimodal_sync(
     contents: List[Any],
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
-    Call `gemini-2.5-flash` (with automatic fallback to `gemini-2.5-pro`) using `google-genai`.
-    Never references retired `gemini-2.0-flash`.
+    Call active Gemini models (`gemini-2.5-flash` primary, `gemini-flash-latest` fallback,
+    `gemini-2.5-flash-lite` backup) inside a `try/except` loop.
     """
     api_key = os.getenv("GEMINI_API_KEY", "").strip() or (config.GEMINI_API_KEY or "")
     if not api_key:
@@ -326,7 +334,7 @@ def _call_gemini_multimodal_sync(
     )
 
     last_err: Optional[str] = None
-    for model_name in (PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL):
+    for model_name in (PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL, TERTIARY_GEMINI_MODEL):
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -360,16 +368,14 @@ def _process_single_batch_sync(
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
     Process a 3-page batch synchronously inside a worker thread:
-      1. Builds the 3-page mini-PDF bytes (`mini_doc.tobytes()`) and sends via
+      1. Passes the 3-page mini-PDF bytes directly via
          `types.Part.from_bytes(data=batch_bytes, mime_type="application/pdf")` along with
          column-sorted text (if available).
-      2. If `use_vision_png` is True (scanned/image PDF with <100 chars text) OR if mini-PDF
-         extraction returned 0 items, renders each page at `150 DPI` (`page.get_pixmap(dpi=150).tobytes("png")`)
-         and sends those PNG images directly to `gemini-2.5-flash` / `gemini-2.5-pro`.
+      2. If scanned/image-only or if mini-PDF extraction returned 0 items, renders each page at
+         150 DPI PNG (`page.get_pixmap(dpi=150).tobytes("png")`) and sends directly to Gemini Vision.
     """
     page_label = f"{start_idx + 1}–{end_idx}"
 
-    # Build 3-page mini-PDF bytes
     mini_doc = fitz.open()
     try:
         mini_doc.insert_pdf(doc, from_page=start_idx, to_page=end_idx - 1)
@@ -382,7 +388,7 @@ def _process_single_batch_sync(
         types.Part.from_bytes(data=batch_bytes, mime_type="application/pdf"),
     ]
     if combined_batch_text and not _is_garbled_or_scanned(combined_batch_text):
-        pdf_contents.append(f"Column-Sorted Extracted Text:\n{combined_batch_text[:18000]}")
+        pdf_contents.append(f"Column-Sorted Reference Text:\n{combined_batch_text[:18000]}")
 
     mcqs, err_hint = _call_gemini_multimodal_sync(pdf_contents)
     del batch_bytes, pdf_contents
@@ -390,7 +396,6 @@ def _process_single_batch_sync(
     if mcqs:
         return mcqs, None
 
-    # Scanned / Image-Only PDF or complex visual fallback: render 150-DPI PNGs
     if use_vision_png or not mcqs:
         logger.info("Rendering 150-DPI PNG images for Vision OCR on pages %s", page_label)
         png_contents: List[Any] = [
@@ -421,9 +426,8 @@ async def parse_pdf_file(
     progress_msg: Optional[Any] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
-    Master PDF MCQ parser supporting Scanned/Image PDFs, 2-Column Exam Books, and Clean Text PDFs.
-    Processes 3 pages at a time, runs Gemini Multimodal (`gemini-2.5-flash` -> `gemini-2.5-pro`),
-    and falls back to local Regex parsing if API quota is temporarily exceeded.
+    Master PDF MCQ parser supporting Scanned/Image PDFs, 2-Column Hindi Exam Books
+    (Ghatna Chakra, Drishti NCERT), and Clean Single-Column PDFs.
     Returns `(questions_list, diagnostic_hint_if_empty)`.
     """
     all_raw_items: List[Dict[str, Any]] = []
