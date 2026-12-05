@@ -1,8 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-Multi-source Quiz Creation & Customization Engine for Authorized Operators.
-Enhanced for 2-Column Indian Competitive Exam Books (Ghatna Chakra Purvavlokan, Youth Competition)
-with watermarks, combined answers like `उत्तर-(c&d)`, and inline PDF branding setup during quiz creation.
+Multi-source Quiz Creation & Customization Engine (`quiz_creator.py`).
+Supports:
+  1. Bulk Copy-Paste Raw Text (1 to 100+ MCQs)
+  2. CSV (.csv) & Excel (.xlsx)
+  3. PDF File (<20MB direct upload) & Google Drive Public Link (20MB–200MB+)
+     - Uses `pdf_parser.parse_pdf_file` with 2-column Ghatna Chakra / Youth Competition support
+     - Stays in STATE_AWAIT_PDF_OR_LINK on 0 MCQs or error so user can upload another file immediately
+  4. Photo / Screenshot OCR
+  5. AI Topic / Exam Generator
+  6. Interactive PDF Branding Customization (Header, Sub-title, Watermark, Footer/Contact, or Saved Defaults)
+     right during quiz creation so the post-quiz group PDF uses the exact customized branding.
 """
 
 import asyncio
@@ -13,19 +21,17 @@ import json
 import logging
 import os
 import re
+import traceback
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
-import fitz  # PyMuPDF
 import openpyxl
 from google import genai
 from google.genai import types
-from pydantic import BaseModel, Field, ValidationError
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import BadRequest
 from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
@@ -38,13 +44,19 @@ from telegram.ext import (
 from auth import is_authorized, operator_only
 from config import config
 from database import db
+from pdf_parser import (
+    FALLBACK_GEMINI_MODEL,
+    PRIMARY_GEMINI_MODEL,
+    ParsedMCQBatch,
+    normalize_mcq_dicts,
+    parse_mcqs_with_regex,
+    parse_pdf_file,
+)
 
 logger = logging.getLogger("quiz_bot.creator")
 
 TEMP_PDF_PATH = "/tmp/temp_quiz.pdf"
-PDF_BATCH_SIZE = 3  # 3 pages per batch ensures zero token truncation on dense 2-column Hindi books
-MAX_DIRECT_FILE_BYTES = 20 * 1024 * 1024
-GEMINI_MODEL_ID = "gemini-2.5-flash"
+MAX_DIRECT_FILE_BYTES = 20 * 1024 * 1024  # 20 MB Telegram Bot API direct download limit
 
 (
     STATE_SOURCE_SELECT,
@@ -66,84 +78,50 @@ GEMINI_MODEL_ID = "gemini-2.5-flash"
     STATE_CUSTOM_NEGATIVE,
     STATE_CUSTOM_SHUFFLE_Q,
     STATE_CUSTOM_SHUFFLE_OPT,
-    STATE_CUSTOM_PDF_PROMPT,
-) = range(20)
+    STATE_CUSTOM_PDF_CHOICE,
+    STATE_CUSTOM_PDF_HEADER,
+    STATE_CUSTOM_PDF_SUBTITLE,
+    STATE_CUSTOM_PDF_WATERMARK,
+    STATE_CUSTOM_PDF_FOOTER,
+) = range(24)
 
 
-class MCQItem(BaseModel):
-    question: str = Field(..., min_length=2)
-    options: List[str] = Field(..., min_length=4, max_length=4)
-    correct_index: int = Field(..., ge=0, le=3)
-    explanation: str = Field(default="")
-
-
-class MCQBatchResponse(BaseModel):
-    questions: List[MCQItem] = Field(default_factory=list)
-
-
-def _get_gemini_client() -> genai.Client:
+async def _extract_mcqs_ai(contents: List[Any], system_instruction: str) -> List[Dict[str, Any]]:
     if not config.GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY is not configured in environment variables.")
-    return genai.Client(api_key=config.GEMINI_API_KEY)
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
 
-
-def _normalize_questions(raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    cleaned: List[Dict[str, Any]] = []
-    for item in raw_items:
-        try:
-            q_text = str(item.get("question", "")).strip()
-            opts = [str(o).strip() for o in item.get("options", []) if str(o).strip()]
-            if len(opts) < 4:
-                continue
-            # If 5 options (e.g., BPSC option e), keep first 4 cleanly
-            opts = opts[:4]
-
-            c_idx = int(item.get("correct_index", 0))
-            if c_idx < 0 or c_idx > 3:
-                c_idx = 0
-
-            exp = str(item.get("explanation", "") or "").strip()
-
-            validated = MCQItem(
-                question=q_text,
-                options=opts,
-                correct_index=c_idx,
-                explanation=exp,
-            )
-            cleaned.append(validated.model_dump())
-        except (ValueError, TypeError, ValidationError):
-            continue
-    return cleaned
-
-
-async def _extract_mcqs_with_gemini(contents: List[Any], system_instruction: str) -> List[Dict[str, Any]]:
-    client = _get_gemini_client()
+    client = genai.Client(api_key=config.GEMINI_API_KEY)
     gen_config = types.GenerateContentConfig(
         system_instruction=system_instruction,
         response_mime_type="application/json",
-        response_schema=MCQBatchResponse,
-        temperature=0.1,
+        response_schema=ParsedMCQBatch,
+        temperature=0.15,
     )
 
-    response = await client.aio.models.generate_content(
-        model=GEMINI_MODEL_ID,
-        contents=contents,
-        config=gen_config,
-    )
+    for model_name in (PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL):
+        try:
+            response = await client.aio.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=gen_config,
+            )
+            raw_text = (response.text or "").strip()
+            if not raw_text:
+                continue
+            parsed = json.loads(raw_text)
+            items = parsed.get("questions", []) if isinstance(parsed, dict) else parsed
+            if items:
+                return normalize_mcq_dicts(items)
+        except Exception as exc:
+            logger.warning("Gemini model %s error: %s", model_name, exc)
+            await asyncio.sleep(0.4)
 
-    raw_text = (response.text or "").strip()
-    if not raw_text:
-        return []
-
-    try:
-        parsed = json.loads(raw_text)
-        items = parsed.get("questions", []) if isinstance(parsed, dict) else parsed
-        return _normalize_questions(items)
-    except json.JSONDecodeError as exc:
-        logger.error("Gemini JSON parse error: %s | Snippet: %s", exc, raw_text[:300])
-        return []
+    return []
 
 
+# -----------------------------------------------------------------------------
+# Google Drive Large-File Chunked Streamer
+# -----------------------------------------------------------------------------
 def _extract_gdrive_file_id(url: str) -> Optional[str]:
     patterns = [r"/file/d/([a-zA-Z0-9_-]+)", r"[?&]id=([a-zA-Z0-9_-]+)", r"/d/([a-zA-Z0-9_-]+)"]
     for pattern in patterns:
@@ -191,7 +169,7 @@ async def _download_gdrive_pdf_streamed(gdrive_url: str, dest_path: str = TEMP_P
                     continue
                 return await _stream_response_to_disk(resp, dest_path)
 
-    raise RuntimeError("Unable to download from Google Drive. Ensure link is 'Anyone with the link'.")
+    raise RuntimeError("Google Drive से फ़ाइल डाउनलोड नहीं हो सकी। सुनिश्चित करें कि लिंक 'Anyone with the link' (Public) है।")
 
 
 async def _stream_response_to_disk(resp: aiohttp.ClientResponse, dest_path: str) -> int:
@@ -205,88 +183,8 @@ async def _stream_response_to_disk(resp: aiohttp.ClientResponse, dest_path: str)
     with open(dest_path, "rb") as f:
         if f.read(5) != b"%PDF-":
             os.remove(dest_path)
-            raise ValueError("Downloaded file is not a valid PDF.")
+            raise ValueError("डाउनलोड की गई फ़ाइल एक वैध PDF नहीं है।")
     return total_bytes
-
-
-# -----------------------------------------------------------------------------
-# Enhanced Multi-Column & Watermarked Indian Exam Book PDF Extractor
-# -----------------------------------------------------------------------------
-async def _process_pdf_in_batches(pdf_path: str, progress_msg: Any) -> List[Dict[str, Any]]:
-    """
-    Always renders each PDF page as a crisp JPEG image AND passes extracted text so
-    2-column layouts (Ghatna Chakra, Youth Competition), watermarks (`TG: @...`),
-    and Devanagari conjuncts are read visually without column-scrambling.
-    """
-    all_questions: List[Dict[str, Any]] = []
-    system_prompt = (
-        "You are an expert Indian competitive exam MCQ parser (UPSC, BPSC, UPPSC, SSC). "
-        "The provided PDF pages may have 1-column or 2-column book layouts (like Ghatna Chakra "
-        "Purvavlokan or Youth Competition Times) with background watermarks like 'TG: @...' or "
-        "'click here'. IGNORE all watermarks and page headers/footers. "
-        "Extract EVERY multiple-choice question in exact reading order (left column top-to-bottom, "
-        "then right column top-to-bottom). "
-        "Rules:\n"
-        "1. Preserve exact Hindi (Devanagari) and English bilingual text.\n"
-        "2. Each question must have 4 options (a, b, c, d). If 5 options exist, keep (a)-(d).\n"
-        "3. Map `उत्तर-(a)` / `Ans: (a)` to `correct_index` (0=a, 1=b, 2=c, 3=d). If answer says "
-        "`उत्तर-(c&d)` or `उत्तर-(a&b)`, pick the first valid option index (e.g., 2 for c, 0 for a) "
-        "and mention both in `explanation`.\n"
-        "4. Extract the full explanation box (`व्याख्या`) printed below the question into `explanation`. "
-        "If it says 'उपर्युक्त प्रश्न की व्याख्या देखें', copy the explanation from the referenced question."
-    )
-
-    doc = fitz.open(pdf_path)
-    total_pages = len(doc)
-
-    try:
-        for start_idx in range(0, total_pages, PDF_BATCH_SIZE):
-            end_idx = min(start_idx + PDF_BATCH_SIZE, total_pages)
-            page_range_label = f"{start_idx + 1}–{end_idx}"
-
-            try:
-                await progress_msg.edit_text(
-                    f"⏳ Processing pages {page_range_label} of {total_pages}...\n"
-                    f"📊 Extracted so far: {len(all_questions)} MCQs"
-                )
-            except BadRequest:
-                pass
-
-            batch_contents: List[Any] = [
-                f"Extract all MCQs and their explanations from pages {page_range_label} of {total_pages}:"
-            ]
-
-            for page_num in range(start_idx, end_idx):
-                page = doc.load_page(page_num)
-                try:
-                    # Render visual page image so 2-column layout is read accurately
-                    pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=False)
-                    img_bytes = pix.tobytes("jpeg", jpg_quality=82)
-                    del pix
-                    batch_contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
-
-                    # Also supply raw text layer as secondary hint for crisp Devanagari spelling
-                    raw_txt = page.get_text("text").strip()
-                    if raw_txt:
-                        batch_contents.append(f"[Page {page_num + 1} OCR/Text Hint]:\n{raw_txt[:6000]}")
-                finally:
-                    page = None
-
-            try:
-                batch_mcqs = await _extract_mcqs_with_gemini(batch_contents, system_prompt)
-                all_questions.extend(batch_mcqs)
-            except Exception as exc:
-                logger.error("Error extracting PDF batch %s: %s", page_range_label, exc)
-            finally:
-                batch_contents.clear()
-                gc.collect()
-
-            await asyncio.sleep(0.2)
-    finally:
-        doc.close()
-        gc.collect()
-
-    return all_questions
 
 
 # -----------------------------------------------------------------------------
@@ -356,11 +254,11 @@ def _parse_spreadsheet_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
             {
                 "question": q_text,
                 "options": options,
-                "correct_index": _parse_answer_to_index(_cell("ans"), options),
+                "correct_option_index": _parse_answer_to_index(_cell("ans"), options),
                 "explanation": _cell("exp"),
             }
         )
-    return _normalize_questions(extracted)
+    return normalize_mcq_dicts(extracted)
 
 
 def _parse_csv_bytes(data: bytes) -> List[Dict[str, Any]]:
@@ -403,7 +301,7 @@ async def create_quiz_start(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await message.reply_text(
         "🛠️ *Create New Quiz — Step 1: Choose Input Source*\n\n"
         "आप किस माध्यम से प्रश्न (MCQs) जोड़ना चाहते हैं? नीचे से एक विकल्प चुनें:\n"
-        "_(Use /cancel anytime to abort)_",
+        "_(रद्द करने के लिए /cancel भेजें)_",
         parse_mode="Markdown",
         reply_markup=_source_selection_keyboard(),
     )
@@ -427,7 +325,7 @@ async def create_quiz_from_dashboard_callback(update: Update, context: ContextTy
         await query.message.reply_text(
             "🛠️ *Create New Quiz — Step 1: Choose Input Source*\n\n"
             "आप किस माध्यम से प्रश्न (MCQs) जोड़ना चाहते हैं? नीचे से एक विकल्प चुनें:\n"
-            "_(Use /cancel anytime to abort)_",
+            "_(रद्द करने के लिए /cancel भेजें)_",
             parse_mode="Markdown",
             reply_markup=_source_selection_keyboard(),
         )
@@ -469,7 +367,7 @@ async def handle_source_selection(update: Update, context: ContextTypes.DEFAULT_
     if choice == "src_pdf":
         await query.edit_message_text(
             "📄 *Upload PDF or Send Google Drive Link*\n\n"
-            "• **20MB से छोटी PDF:** सीधे यहाँ Document के रूप में अपलोड करें (2-Column घटना चक्र / यूथ बुक भी समर्थित)।\n"
+            "• **20MB से छोटी PDF:** सीधे यहाँ Document के रूप में अपलोड करें (सिंगल-कॉलम और 2-कॉलम घटना चक्र / यूथ बुक दोनों समर्थित)।\n"
             "• **20MB से 200MB+ PDF:** Google Drive का Public Share Link पेस्ट करें।\n\n"
             "👇 PDF फ़ाइल या Google Drive लिंक भेजें:",
             parse_mode="Markdown",
@@ -497,39 +395,51 @@ async def handle_source_selection(update: Update, context: ContextTypes.DEFAULT_
     return STATE_SOURCE_SELECT
 
 
+# -----------------------------------------------------------------------------
+# Source 1: Raw Text Handler
+# -----------------------------------------------------------------------------
 async def handle_raw_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     message = update.effective_message
     if not message or not message.text:
         return STATE_AWAIT_RAW_TEXT
 
     raw_text = message.text.strip()
-    status_msg = await message.reply_text("⏳ Parsing and structuring questions with Gemini 2.5 Flash...")
+    status_msg = await message.reply_text("⏳ प्रश्नों को पार्स किया जा रहा है...")
 
     system_prompt = (
         "Extract ALL multiple-choice questions from the user's raw text into strict JSON. "
         "Preserve Hindi (Devanagari), English, Bilingual text, and emojis accurately. "
-        "Each question must have exactly 4 options and `correct_index` (0-3)."
+        "Each question must have 4 options and `correct_option_index` (0-3)."
     )
 
     try:
         chunk_size = 12000
         all_mcqs: List[Dict[str, Any]] = []
         for i in range(0, len(raw_text), chunk_size):
-            mcqs = await _extract_mcqs_with_gemini([raw_text[i : i + chunk_size]], system_prompt)
+            segment = raw_text[i : i + chunk_size]
+            mcqs = await _extract_mcqs_ai([segment], system_prompt)
+            if not mcqs:
+                mcqs = parse_mcqs_with_regex(segment)
             all_mcqs.extend(mcqs)
 
         if not all_mcqs:
-            await status_msg.edit_text("⚠️ कोई वैध 4-विकल्प वाला प्रश्न नहीं मिल सका। कृपया दोबारा भेजें।")
+            await status_msg.edit_text(
+                "⚠️ इस टेक्स्ट से कोई वैध MCQ नहीं निकाला जा सका। कृपया स्पष्ट टेक्स्ट दोबारा भेजें।"
+            )
             return STATE_AWAIT_RAW_TEXT
 
         context.user_data.setdefault("quiz_draft", {})["questions"] = all_mcqs
         await status_msg.edit_text(f"✅ सफलतापूर्वक *{len(all_mcqs)}* प्रश्न निकाल लिए गए हैं!", parse_mode="Markdown")
         return await _prompt_quiz_id(message)
     except Exception as exc:
-        await status_msg.edit_text(f"❌ Error extracting questions: {exc}")
-        return ConversationHandler.END
+        logger.error("Raw text extraction failed:\n%s", traceback.format_exc())
+        await status_msg.edit_text(f"⚠️ टेक्स्ट पार्सिंग त्रुटि: {exc}\nकृपया दोबारा भेजें।")
+        return STATE_AWAIT_RAW_TEXT
 
 
+# -----------------------------------------------------------------------------
+# Source 2: CSV / Excel Handler
+# -----------------------------------------------------------------------------
 async def handle_spreadsheet_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     message = update.effective_message
     if not message or not message.document:
@@ -539,10 +449,10 @@ async def handle_spreadsheet_input(update: Update, context: ContextTypes.DEFAULT
     doc = message.document
     file_name = (doc.file_name or "").lower()
     if not (file_name.endswith(".csv") or file_name.endswith(".xlsx")):
-        await message.reply_text("⚠️ केवल `.csv` या `.xlsx` फ़ाइलें ही समर्थित हैं।")
+        await message.reply_text("⚠️ केवल `.csv` या `.xlsx` फ़ाइलें ही समर्थित हैं। कृपया दूसरी फ़ाइल अपलोड करें।")
         return STATE_AWAIT_SPREADSHEET
 
-    status_msg = await message.reply_text("⏳ Reading spreadsheet rows...")
+    status_msg = await message.reply_text("⏳ स्प्रेडशीट पढ़ी जा रही है...")
     try:
         tg_file = await doc.get_file()
         buf = io.BytesIO()
@@ -555,23 +465,27 @@ async def handle_spreadsheet_input(update: Update, context: ContextTypes.DEFAULT
         gc.collect()
 
         if not questions:
-            await status_msg.edit_text("⚠️ स्प्रेडशीट में कोई वैध प्रश्न नहीं मिला।")
+            await status_msg.edit_text("⚠️ स्प्रेडशीट में कोई वैध प्रश्न नहीं मिला। कृपया दूसरी फ़ाइल आज़माएँ।")
             return STATE_AWAIT_SPREADSHEET
 
         context.user_data.setdefault("quiz_draft", {})["questions"] = questions
         await status_msg.edit_text(f"✅ स्प्रेडशीट से *{len(questions)}* प्रश्न लोड हो गए हैं!", parse_mode="Markdown")
         return await _prompt_quiz_id(message)
     except Exception as exc:
-        await status_msg.edit_text(f"❌ Spreadsheet parsing failed: {exc}")
-        return ConversationHandler.END
+        logger.error("Spreadsheet parse error:\n%s", traceback.format_exc())
+        await status_msg.edit_text(f"⚠️ Spreadsheet error: {exc}\nकृपया दूसरी फ़ाइल अपलोड करें।")
+        return STATE_AWAIT_SPREADSHEET
 
 
+# -----------------------------------------------------------------------------
+# Source 3: Bulletproof PDF Handler (Stays in STATE_AWAIT_PDF_OR_LINK on Error)
+# -----------------------------------------------------------------------------
 async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     message = update.effective_message
     if not message:
         return STATE_AWAIT_PDF_OR_LINK
 
-    status_msg = await message.reply_text("⏳ Initializing PDF pipeline...")
+    status_msg = await message.reply_text("⏳ PDF पाइपलाइन शुरू हो रही है...")
 
     try:
         if os.path.exists(TEMP_PDF_PATH):
@@ -582,43 +496,57 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
             mime = (doc.mime_type or "").lower()
             fname = (doc.file_name or "").lower()
             if "pdf" not in mime and not fname.endswith(".pdf"):
-                await status_msg.edit_text("⚠️ कृपया केवल PDF फ़ाइल या Google Drive लिंक भेजें।")
+                await status_msg.edit_text(
+                    "⚠️ इस फ़ाइल का फ़ॉर्मेट PDF नहीं है। कृपया दूसरी PDF फ़ाइल या Google Drive लिंक भेजें।"
+                )
                 return STATE_AWAIT_PDF_OR_LINK
 
             if doc.file_size and doc.file_size > MAX_DIRECT_FILE_BYTES:
                 await status_msg.edit_text(
-                    "⚠️ 20MB से बड़ी PDF को Google Drive पर अपलोड करके उसका Public Link यहाँ पेस्ट करें।"
+                    "⚠️ Telegram Bot API सीधे 20MB से बड़ी फ़ाइल डाउनलोड नहीं करने देता।\n"
+                    "कृपया इस PDF को Google Drive पर अपलोड करें और उसका Public Link यहाँ भेजें।"
                 )
                 return STATE_AWAIT_PDF_OR_LINK
 
-            await status_msg.edit_text("📥 Downloading PDF directly to temporary disk...")
+            await status_msg.edit_text("📥 PDF डाउनलोड हो रही है...")
             tg_file = await doc.get_file()
             await tg_file.download_to_drive(custom_path=TEMP_PDF_PATH)
 
         elif message.text and ("drive.google.com" in message.text or "docs.google.com" in message.text):
             gdrive_url = message.text.strip()
-            await status_msg.edit_text("🌐 Streaming large PDF from Google Drive in chunks...")
+            await status_msg.edit_text("🌐 Google Drive से बड़ी PDF स्ट्रीम हो रही है...")
             bytes_downloaded = await _download_gdrive_pdf_streamed(gdrive_url, TEMP_PDF_PATH)
             await status_msg.edit_text(
-                f"✅ Downloaded {bytes_downloaded / (1024 * 1024):.1f} MB PDF. Starting batch extraction..."
+                f"✅ {bytes_downloaded / (1024 * 1024):.1f} MB PDF डाउनलोड पूर्ण। प्रश्न निकाले जा रहे हैं..."
             )
         else:
-            await status_msg.edit_text("⚠️ कृपया PDF फ़ाइल अपलोड करें या Google Drive लिंक भेजें।")
+            await status_msg.edit_text(
+                "⚠️ कृपया या तो PDF फ़ाइल अपलोड करें या सही Google Drive शेयर लिंक भेजें।"
+            )
             return STATE_AWAIT_PDF_OR_LINK
 
-        questions = await _process_pdf_in_batches(TEMP_PDF_PATH, status_msg)
+        questions = await parse_pdf_file(TEMP_PDF_PATH, progress_msg=status_msg)
+
         if not questions:
-            await status_msg.edit_text("⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका।")
+            await status_msg.edit_text(
+                "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ (या स्पष्ट टेक्स्ट/CSV अपलोड करें)।"
+            )
             return STATE_AWAIT_PDF_OR_LINK
 
         context.user_data.setdefault("quiz_draft", {})["questions"] = questions
-        await status_msg.edit_text(f"✅ PDF प्रोसेसिंग पूर्ण! कुल *{len(questions)}* प्रश्न निकाले गए।", parse_mode="Markdown")
+        await status_msg.edit_text(
+            f"✅ PDF प्रोसेसिंग पूर्ण! कुल *{len(questions)}* प्रश्न निकाले गए।",
+            parse_mode="Markdown",
+        )
         return await _prompt_quiz_id(message)
 
-    except Exception as exc:
-        logger.exception("PDF extraction error: %s", exc)
-        await status_msg.edit_text(f"❌ PDF processing error: {exc}")
-        return ConversationHandler.END
+    except Exception:
+        logger.error("PDF extraction exception:\n%s", traceback.format_exc())
+        await status_msg.edit_text(
+            "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ (या स्पष्ट टेक्स्ट/CSV अपलोड करें)।"
+        )
+        return STATE_AWAIT_PDF_OR_LINK
+
     finally:
         if os.path.exists(TEMP_PDF_PATH):
             try:
@@ -628,12 +556,15 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
         gc.collect()
 
 
+# -----------------------------------------------------------------------------
+# Source 4: Photo / Screenshot OCR Handler
+# -----------------------------------------------------------------------------
 async def handle_image_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     message = update.effective_message
     if not message:
         return STATE_AWAIT_IMAGE
 
-    status_msg = await message.reply_text("⏳ Analyzing image with Gemini Vision...")
+    status_msg = await message.reply_text("⏳ इमेज से प्रश्न निकाले जा रहे हैं...")
     try:
         if message.photo:
             tg_file = await message.photo[-1].get_file()
@@ -653,25 +584,29 @@ async def handle_image_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         system_prompt = (
             "Extract all multiple-choice questions visible in this image. "
             "Preserve Hindi (Devanagari), English, or Bilingual text accurately. "
-            "Each question must have 4 options and `correct_index` (0-3)."
+            "Each question must have 4 options and `correct_option_index` (0-3)."
         )
         part = types.Part.from_bytes(data=img_bytes, mime_type=mime_type)
-        questions = await _extract_mcqs_with_gemini([part], system_prompt)
+        questions = await _extract_mcqs_ai([part], system_prompt)
         del img_bytes, part
         gc.collect()
 
         if not questions:
-            await status_msg.edit_text("⚠️ इमेज से कोई स्पष्ट MCQ नहीं मिल सका।")
+            await status_msg.edit_text("⚠️ इमेज से कोई स्पष्ट MCQ नहीं मिल सका। कृपया साफ़ फोटो दोबारा भेजें।")
             return STATE_AWAIT_IMAGE
 
         context.user_data.setdefault("quiz_draft", {})["questions"] = questions
         await status_msg.edit_text(f"✅ इमेज से *{len(questions)}* प्रश्न निकाले गए!", parse_mode="Markdown")
         return await _prompt_quiz_id(message)
-    except Exception as exc:
-        await status_msg.edit_text(f"❌ Image extraction error: {exc}")
-        return ConversationHandler.END
+    except Exception:
+        logger.error("Image OCR error:\n%s", traceback.format_exc())
+        await status_msg.edit_text("⚠️ इमेज प्रोसेस करने में त्रुटि हुई। कृपया दूसरी साफ़ फोटो भेजें।")
+        return STATE_AWAIT_IMAGE
 
 
+# -----------------------------------------------------------------------------
+# Source 5: AI Topic / Exam Generator
+# -----------------------------------------------------------------------------
 async def handle_ai_exam_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     text = (update.effective_message.text or "").strip()
     if not text:
@@ -753,12 +688,12 @@ async def handle_ai_count_and_generate(update: Update, context: ContextTypes.DEF
         return STATE_AI_COUNT
 
     params = context.user_data["ai_params"]
-    status_msg = await message.reply_text(f"🤖 Generating *{count}* MCQs...", parse_mode="Markdown")
+    status_msg = await message.reply_text(f"🤖 *{count}* परीक्षा-स्तरीय प्रश्न तैयार किए जा रहे हैं...", parse_mode="Markdown")
 
     system_prompt = (
         "You are a senior competitive exam question setter. Generate original, factually accurate MCQs "
-        "matching the requested exam pattern, difficulty, and language with 4 options, `correct_index` (0-3), "
-        "and a crisp explanation."
+        "matching the requested exam pattern, difficulty, and language with 4 options, `correct_option_index` (0-3), "
+        "and a detailed explanation."
     )
     user_prompt = (
         f"Generate {count} MCQs | Exam: {params['exam_name']} | Subject: {params['subject']} | "
@@ -766,9 +701,9 @@ async def handle_ai_count_and_generate(update: Update, context: ContextTypes.DEF
     )
 
     try:
-        questions = await _extract_mcqs_with_gemini([user_prompt], system_prompt)
+        questions = await _extract_mcqs_ai([user_prompt], system_prompt)
         if not questions:
-            await status_msg.edit_text("❌ AI प्रश्न जनरेट करने में विफल रहा।")
+            await status_msg.edit_text("❌ AI प्रश्न जनरेट करने में विफल रहा। कृपया `/create` से पुनः प्रयास करें।", parse_mode="Markdown")
             return ConversationHandler.END
 
         draft = context.user_data.setdefault("quiz_draft", {})
@@ -776,18 +711,19 @@ async def handle_ai_count_and_generate(update: Update, context: ContextTypes.DEF
         draft.setdefault("title", f"{params['exam_name']} - {params['topic']}")
         await status_msg.edit_text(f"✅ AI द्वारा *{len(questions)}* प्रश्न तैयार किए गए हैं!", parse_mode="Markdown")
         return await _prompt_quiz_id(message)
-    except Exception as exc:
-        await status_msg.edit_text(f"❌ AI generation failed: {exc}")
+    except Exception:
+        logger.error("AI generation error:\n%s", traceback.format_exc())
+        await status_msg.edit_text("❌ AI generation failed. Please try again.")
         return ConversationHandler.END
 
 
 # -----------------------------------------------------------------------------
-# Step-by-Step Quiz Customization + Pre-Save Explanation PDF Branding Prompt
+# Step-by-Step Quiz Customization + Custom Branded Explanation PDF Setup
 # -----------------------------------------------------------------------------
 async def _prompt_quiz_id(message: Any) -> int:
     suggested_id = f"QZ_{uuid.uuid4().hex[:6].upper()}"
     await message.reply_text(
-        "🆔 *Quiz Customization — Step 1/8: Unique Quiz ID*\n\n"
+        "🆔 *Quiz Customization — Step 1/9: Unique Quiz ID*\n\n"
         f"यूनिक `quiz_id` दर्ज करें (Auto-ID के लिए `auto` लिखें): `{suggested_id}`",
         parse_mode="Markdown",
     )
@@ -812,7 +748,7 @@ async def handle_custom_quiz_id(update: Update, context: ContextTypes.DEFAULT_TY
 
     context.user_data.setdefault("quiz_draft", {})["quiz_id"] = quiz_id
     await message.reply_text(
-        f"✅ Quiz ID: `{quiz_id}`\n\n🏷️ *Step 2/8: Quiz Name / Title*\nक्विज़ का शीर्षक दर्ज करें:",
+        f"✅ Quiz ID: `{quiz_id}`\n\n🏷️ *Step 2/9: Quiz Name / Title*\nक्विज़ का शीर्षक दर्ज करें:",
         parse_mode="Markdown",
     )
     return STATE_CUSTOM_TITLE
@@ -826,7 +762,7 @@ async def handle_custom_title(update: Update, context: ContextTypes.DEFAULT_TYPE
     draft["title"] = title
     pre_subject = draft.get("subject", "")
     hint = f" (या `skip` लिखें `{pre_subject}` रखने के लिए)" if pre_subject else ""
-    await update.effective_message.reply_text(f"📘 *Step 3/8: Subject*{hint}\nविषय दर्ज करें:", parse_mode="Markdown")
+    await update.effective_message.reply_text(f"📘 *Step 3/9: Subject*{hint}\nविषय दर्ज करें:", parse_mode="Markdown")
     return STATE_CUSTOM_SUBJECT
 
 
@@ -839,7 +775,7 @@ async def handle_custom_subject(update: Update, context: ContextTypes.DEFAULT_TY
         draft["subject"] = text
     pre_topic = draft.get("topic", "")
     hint = f" (या `skip` लिखें `{pre_topic}` रखने के लिए)" if pre_topic else ""
-    await update.effective_message.reply_text(f"🔖 *Step 4/8: Topic*{hint}\nटॉपिक दर्ज करें:", parse_mode="Markdown")
+    await update.effective_message.reply_text(f"🔖 *Step 4/9: Topic*{hint}\nटॉपिक दर्ज करें:", parse_mode="Markdown")
     return STATE_CUSTOM_TOPIC
 
 
@@ -858,7 +794,7 @@ async def handle_custom_topic(update: Update, context: ContextTypes.DEFAULT_TYPE
         ]
     )
     await update.effective_message.reply_text(
-        "⏱️ *Step 5/8: Timer Per Question*\nबटन चुनें या सेकंड टाइप करें:",
+        "⏱️ *Step 5/9: Timer Per Question*\nबटन चुनें या सेकंड टाइप करें:",
         parse_mode="Markdown",
         reply_markup=kb,
     )
@@ -894,7 +830,7 @@ async def _prompt_negative_marking(message: Any, edit: bool, timer_val: int) -> 
             [InlineKeyboardButton("0.50", callback_data="neg_0.50"), InlineKeyboardButton("1.0", callback_data="neg_1.0")],
         ]
     )
-    text = f"✅ Timer: *{timer_val}s*\n\n➖ *Step 6/8: Negative Marking*\nचुनें या संख्या टाइप करें:"
+    text = f"✅ Timer: *{timer_val}s*\n\n➖ *Step 6/9: Negative Marking*\nचुनें या संख्या टाइप करें:"
     if edit:
         await message.edit_text(text, parse_mode="Markdown", reply_markup=kb)
     else:
@@ -926,7 +862,7 @@ async def handle_custom_negative_text(update: Update, context: ContextTypes.DEFA
 
 async def _prompt_shuffle_questions(message: Any, edit: bool, neg_val: float) -> int:
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Yes", callback_data="shufq_yes"), InlineKeyboardButton("❌ No", callback_data="shufq_no")]])
-    text = f"✅ Negative Marking: *-{neg_val}*\n\n🔀 *Step 7/8: Shuffle Questions?*"
+    text = f"✅ Negative Marking: *-{neg_val}*\n\n🔀 *Step 7/9: Shuffle Questions?*"
     if edit:
         await message.edit_text(text, parse_mode="Markdown", reply_markup=kb)
     else:
@@ -944,23 +880,120 @@ async def handle_custom_shuffle_q(update: Update, context: ContextTypes.DEFAULT_
 
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Yes", callback_data="shufopt_yes"), InlineKeyboardButton("❌ No", callback_data="shufopt_no")]])
     await query.edit_message_text(
-        f"✅ Shuffle Questions: *{'Yes' if shuffle_q else 'No'}*\n\n🔀 *Step 8/8: Shuffle Options?*",
+        f"✅ Shuffle Questions: *{'Yes' if shuffle_q else 'No'}*\n\n🔀 *Step 8/9: Shuffle Options?*",
         parse_mode="Markdown",
         reply_markup=kb,
     )
     return STATE_CUSTOM_SHUFFLE_OPT
 
 
-async def handle_custom_shuffle_opt_and_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+async def handle_custom_shuffle_opt_prompt_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     if not query:
         return STATE_CUSTOM_SHUFFLE_OPT
     await query.answer()
     shuffle_opt = query.data == "shufopt_yes"
+    context.user_data.setdefault("quiz_draft", {})["shuffle_options"] = shuffle_opt
 
+    user_id = update.effective_user.id if update.effective_user else 0
+    saved_preset = await db.get_pdf_preset(user_id)
+
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("⚡ Use Saved /branding Defaults & Save Quiz", callback_data="pdfb_default")],
+            [InlineKeyboardButton("✏️ Customize PDF Header, Watermark & Footer", callback_data="pdfb_custom")],
+        ]
+    )
+    await query.edit_message_text(
+        f"✅ Shuffle Options: *{'Yes' if shuffle_opt else 'No'}*\n\n"
+        "📄 *Step 9/9: Group Post-Quiz Explanation PDF Branding*\n"
+        "क्विज़ समाप्त होने पर ग्रुप में भेजी जाने वाली Explanation Notes PDF की ब्रांडिंग चुनें:\n"
+        f"• *Saved Header:* `{saved_preset.get('header_text') or 'Practice Test Series'}`\n"
+        f"• *Saved Watermark:* `{saved_preset.get('watermark_text') or 'None'}`",
+        parse_mode="Markdown",
+        reply_markup=kb,
+    )
+    return STATE_CUSTOM_PDF_CHOICE
+
+
+async def handle_custom_pdf_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    if not query:
+        return STATE_CUSTOM_PDF_CHOICE
+    await query.answer()
+
+    if query.data == "pdfb_default":
+        return await _finalize_and_save_quiz(query.message, context, user=update.effective_user, edit=True)
+
+    await query.edit_message_text(
+        "🏛️ *Custom PDF Branding (1/4): Institute / Header Title*\n"
+        "PDF के सबसे ऊपर दिखने वाला संस्थान/लाइब्रेरी का नाम दर्ज करें (या `skip` लिखें):",
+        parse_mode="Markdown",
+    )
+    return STATE_CUSTOM_PDF_HEADER
+
+
+async def handle_custom_pdf_header(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    val = (update.effective_message.text or "").strip()
+    pdf_cfg = context.user_data.setdefault("quiz_draft", {}).setdefault("pdf_branding", {})
+    if val.lower() != "skip":
+        pdf_cfg["header_text"] = val
+
+    await update.effective_message.reply_text(
+        "📝 *Custom PDF Branding (2/4): Sub-title / Batch Info*\n"
+        "PDF का सबटाइटल या बैच विवरण लिखें (डिफ़ॉल्ट Subject/Topic के लिए `skip` लिखें):",
+        parse_mode="Markdown",
+    )
+    return STATE_CUSTOM_PDF_SUBTITLE
+
+
+async def handle_custom_pdf_subtitle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    val = (update.effective_message.text or "").strip()
+    pdf_cfg = context.user_data.setdefault("quiz_draft", {}).setdefault("pdf_branding", {})
+    if val.lower() != "skip":
+        pdf_cfg["subtitle_text"] = val
+
+    await update.effective_message.reply_text(
+        "💧 *Custom PDF Branding (3/4): Diagonal Watermark Text*\n"
+        "हर पेज पर तिरछा दिखने वाला वॉटरमार्क टेक्स्ट लिखें (नहीं चाहिए तो `skip` लिखें):",
+        parse_mode="Markdown",
+    )
+    return STATE_CUSTOM_PDF_WATERMARK
+
+
+async def handle_custom_pdf_watermark(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    val = (update.effective_message.text or "").strip()
+    pdf_cfg = context.user_data.setdefault("quiz_draft", {}).setdefault("pdf_branding", {})
+    if val.lower() != "skip":
+        pdf_cfg["watermark_text"] = val
+        pdf_cfg["watermark_enabled"] = True
+
+    await update.effective_message.reply_text(
+        "📞 *Custom PDF Branding (4/4): Footer / Contact Info*\n"
+        "हर पेज के नीचे दिखने वाला संपर्क नंबर / पता / Telegram लिंक लिखें (या `skip` लिखें):",
+        parse_mode="Markdown",
+    )
+    return STATE_CUSTOM_PDF_FOOTER
+
+
+async def handle_custom_pdf_footer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    val = (update.effective_message.text or "").strip()
+    pdf_cfg = context.user_data.setdefault("quiz_draft", {}).setdefault("pdf_branding", {})
+    if val.lower() != "skip":
+        pdf_cfg["footer_text"] = val
+
+    return await _finalize_and_save_quiz(update.effective_message, context, user=update.effective_user, edit=False)
+
+
+async def _finalize_and_save_quiz(
+    message: Any,
+    context: ContextTypes.DEFAULT_TYPE,
+    user: Any,
+    edit: bool,
+) -> int:
     draft = context.user_data.get("quiz_draft", {})
-    user = update.effective_user
     user_id = user.id if user else 0
+    pdf_branding = draft.get("pdf_branding", {})
 
     quiz_doc: Dict[str, Any] = {
         "quiz_id": draft["quiz_id"],
@@ -970,7 +1003,8 @@ async def handle_custom_shuffle_opt_and_save(update: Update, context: ContextTyp
         "timer": draft["timer"],
         "negative_marking": draft["negative_marking"],
         "shuffle_questions": draft["shuffle_questions"],
-        "shuffle_options": shuffle_opt,
+        "shuffle_options": draft["shuffle_options"],
+        "pdf_branding": pdf_branding,
         "questions": draft["questions"],
         "created_by": user_id,
         "created_at": datetime.now(timezone.utc),
@@ -979,12 +1013,11 @@ async def handle_custom_shuffle_opt_and_save(update: Update, context: ContextTyp
     try:
         saved_id = await db.save_quiz(quiz_doc)
         q_count = len(quiz_doc["questions"])
-        preset = await db.get_pdf_preset(user_id)
 
         kb = InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton("🎨 Customize Group PDF Notes Now", callback_data=f"dash:pdf:{saved_id}")],
                 [InlineKeyboardButton("▶️ Start Live Quiz Now", callback_data=f"dash:start:{saved_id}")],
+                [InlineKeyboardButton("📄 Preview Custom PDF Now", callback_data=f"dash:pdf:{saved_id}")],
             ]
         )
 
@@ -996,14 +1029,18 @@ async def handle_custom_shuffle_opt_and_save(update: Update, context: ContextTyp
             f"📘 *Subject:* {quiz_doc['subject']} | *Topic:* {quiz_doc['topic']}\n"
             f"❓ *Questions:* {q_count} | ⏱️ *Timer:* {quiz_doc['timer']}s | ➖ *Neg:* -{quiz_doc['negative_marking']}\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📄 *Post-Quiz Auto Explanation PDF Settings:*\n"
-            f"   • Header: `{preset.get('header_text') or 'Default'}`\n"
-            f"   • Watermark: `{'ON' if preset.get('watermark_enabled') else 'OFF'}`\n"
-            "क्विज़ खत्म होते ही ग्रुप में कस्टम Explanation PDF + HTML और हर मेंबर को पर्सनल Wrong-Questions PDF अपने आप मिलेगी!"
+            "✅ क्विज़ समाप्त होते ही ग्रुप में यह कस्टमाइज़्ड Explanation PDF + Offline HTML फ़ाइल और हर मेंबर को पर्सनल Wrong-Questions नोट्स अपने आप मिल जाएँगे!"
         )
-        await query.edit_message_text(summary, parse_mode="Markdown", reply_markup=kb)
+        if edit:
+            await message.edit_text(summary, parse_mode="Markdown", reply_markup=kb)
+        else:
+            await message.reply_text(summary, parse_mode="Markdown", reply_markup=kb)
     except Exception as exc:
-        await query.edit_message_text(f"❌ Database error while saving quiz: {exc}")
+        err_txt = f"❌ Database error while saving quiz: {exc}"
+        if edit:
+            await message.edit_text(err_txt)
+        else:
+            await message.reply_text(err_txt)
     finally:
         context.user_data.pop("quiz_draft", None)
         context.user_data.pop("ai_params", None)
@@ -1065,7 +1102,12 @@ def build_quiz_creator_handler() -> ConversationHandler:
                 MessageHandler(filters.TEXT & ~filters.COMMAND, handle_custom_negative_text),
             ],
             STATE_CUSTOM_SHUFFLE_Q: [CallbackQueryHandler(handle_custom_shuffle_q, pattern=r"^shufq_")],
-            STATE_CUSTOM_SHUFFLE_OPT: [CallbackQueryHandler(handle_custom_shuffle_opt_and_save, pattern=r"^shufopt_")],
+            STATE_CUSTOM_SHUFFLE_OPT: [CallbackQueryHandler(handle_custom_shuffle_opt_prompt_pdf, pattern=r"^shufopt_")],
+            STATE_CUSTOM_PDF_CHOICE: [CallbackQueryHandler(handle_custom_pdf_choice, pattern=r"^pdfb_")],
+            STATE_CUSTOM_PDF_HEADER: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_custom_pdf_header)],
+            STATE_CUSTOM_PDF_SUBTITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_custom_pdf_subtitle)],
+            STATE_CUSTOM_PDF_WATERMARK: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_custom_pdf_watermark)],
+            STATE_CUSTOM_PDF_FOOTER: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_custom_pdf_footer)],
         },
         fallbacks=[
             CommandHandler("cancel", cancel_quiz_creation),
