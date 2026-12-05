@@ -2,17 +2,18 @@
 """
 Bulletproof PDF MCQ Parser (`pdf_parser.py`).
 Supports:
-  1. Multimodal 3-Page Mini-PDF & 150-DPI Vision Extraction via active Gemini models:
-       - Primary:  `gemini-2.5-flash`
-       - Fallback: `gemini-flash-latest` (with `gemini-2.5-flash-lite` backup)
-     (Completely removes retired `gemini-2.5-pro` and `gemini-2.0-flash`.)
+  1. Multimodal 3-Page Mini-PDF & 150-DPI Vision Extraction via active Gemini API models:
+       - Primary:  `gemini-4-hydrogen`
+       - Fallback: `gemini-3.8-flash`
+     (Uses clean `types.GenerateContentConfig(response_mime_type="application/json")` without
+      `temperature`, `top_p`, or `top_k` parameters to prevent 400 errors on `gemini-4-hydrogen`.)
   2. Two-Column Indian Competitive Exam Books (Ghatna Chakra Purvavlokan, Drishti NCERT,
      Youth Competition Times) with spatial column sorting (`x0 < page.rect.width * 0.48` vs `>= 0.48`),
      stripping watermarks (`TG:`, `@PdfTaskari`, `@freepdfhall`, `click here`, `PdfXpert`),
      handling `(a)`-`(e)` options, multi-answers `(c&d)` / `(*)`, and resolving
      `"उपर्युक्त प्रश्न की व्याख्या देखें"` from the preceding question's explanation.
-  3. Upgraded Local Regex Fallback for Hindi & Bilingual Books (`^(?:Q\s*)?\d+[\.\)]\s+`,
-     `\([a-eA-E]\)`, `(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E])`).
+  3. Local 2-Column PyMuPDF + Regex Backup (`(?m)^(?:Q\s*)?\d+[\.\)]\s+` and
+     `(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E])`).
 """
 
 import asyncio
@@ -34,9 +35,8 @@ from config import config
 logger = logging.getLogger("quiz_bot.pdf_parser")
 
 PDF_BATCH_SIZE = 3
-PRIMARY_GEMINI_MODEL = "gemini-2.5-flash"
-FALLBACK_GEMINI_MODEL = "gemini-flash-latest"
-TERTIARY_GEMINI_MODEL = "gemini-2.5-flash-lite"
+PRIMARY_GEMINI_MODEL = "gemini-4-hydrogen"
+FALLBACK_GEMINI_MODEL = "gemini-3.8-flash"
 
 # Watermark & running header/footer line patterns to strip cleanly
 WATERMARK_LINE_PATTERNS = [
@@ -186,14 +186,14 @@ def normalize_mcq_dicts(raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
 
 # -----------------------------------------------------------------------------
-# Upgraded Local Regex Fallback for Hindi Books (Ghatna Chakra & Drishti NCERT)
+# Local 2-Column PyMuPDF + Regex Backup Parser
 # -----------------------------------------------------------------------------
 def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
     """
     Deterministic local Regex fallback supporting Ghatna Chakra, Drishti NCERT, and single-column PDFs:
-      - Question headers: `^(?:Q\s*)?\d+[\.\)]\s+` (never splits on inline `(1) (2) (3)` statements)
+      - Question headers: `(?m)^(?:Q\s*)?\d+[\.\)]\s+` (never splits on inline `(1) (2) (3)` statements)
       - Options: `\([a-eA-E]\)`
-      - Hindi Answer keys: `(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E\*])`
+      - Answer keys: `(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E\*])`
         (supports `उत्तर-(c)`, `उत्तर- (c)`, `उत्तरः (c)`, `उत्तर-(c&d)`, `उत्तर-(*)`, `Ans. (a)`)
       - Explanations: everything after the answer line up to the next question.
     """
@@ -233,7 +233,6 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
         tail = block[opt_d.end() :].strip()
         opt_e = re.search(r"(?:^|\s)\([eE]\)\s+", tail)
 
-        # Match `उत्तर-(c)`, `उत्तर- (c)`, `उत्तरः (c)`, `उत्तर-(c&d)`, `उत्तर-(*)`, `Ans. (a)`
         ans_match = re.search(
             r"(?im)(?:^|\n)\s*(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E\*])(?:\s*[&,]\s*([a-eA-E]))?\)?\s*[:\-–]?\s*",
             tail,
@@ -249,7 +248,6 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
             val_d = tail[: ans_match.start()].strip()
             options = [val_a, val_b, val_c, val_d]
 
-        # Strip trailing exam source line (e.g. `U.P.P.C.S. (Mains) 2006`) from option (d) if present
         val_d_clean = re.split(
             r"(?m)^(?:U\.P\.|64th|66th|Uttarakhand|Chhattisgarh|TGT|UP\s+PGT|UPPSC|UK\s+PSC|NVS|I\.A\.S\.|B\.P\.S\.C\.)",
             options[3],
@@ -292,7 +290,7 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
 
 
 # -----------------------------------------------------------------------------
-# Multimodal Gemini Extraction (`gemini-2.5-flash` -> `gemini-flash-latest`)
+# Multimodal Gemini Extraction (`gemini-4-hydrogen` -> `gemini-3.8-flash`)
 # -----------------------------------------------------------------------------
 _GEMINI_SYSTEM_INSTRUCTION = (
     "You are an expert Indian competitive exam MCQ extractor (Ghatna Chakra Purvavlokan, Drishti NCERT, "
@@ -318,8 +316,8 @@ def _call_gemini_multimodal_sync(
     contents: List[Any],
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
-    Call active Gemini models (`gemini-2.5-flash` primary, `gemini-flash-latest` fallback,
-    `gemini-2.5-flash-lite` backup) inside a `try/except` loop.
+    Call `gemini-4-hydrogen` (with automatic fallback to `gemini-3.8-flash`) using `google-genai`.
+    Does NOT pass `temperature`, `top_p`, or `top_k` to avoid 400 errors on `gemini-4-hydrogen`.
     """
     api_key = os.getenv("GEMINI_API_KEY", "").strip() or (config.GEMINI_API_KEY or "")
     if not api_key:
@@ -330,11 +328,10 @@ def _call_gemini_multimodal_sync(
         system_instruction=_GEMINI_SYSTEM_INSTRUCTION,
         response_mime_type="application/json",
         response_schema=ParsedMCQBatch,
-        temperature=0.1,
     )
 
     last_err: Optional[str] = None
-    for model_name in (PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL, TERTIARY_GEMINI_MODEL):
+    for model_name in (PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL):
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -370,7 +367,7 @@ def _process_single_batch_sync(
     Process a 3-page batch synchronously inside a worker thread:
       1. Passes the 3-page mini-PDF bytes directly via
          `types.Part.from_bytes(data=batch_bytes, mime_type="application/pdf")` along with
-         column-sorted text (if available).
+         column-sorted text (if available) to `gemini-4-hydrogen`.
       2. If scanned/image-only or if mini-PDF extraction returned 0 items, renders each page at
          150 DPI PNG (`page.get_pixmap(dpi=150).tobytes("png")`) and sends directly to Gemini Vision.
     """
