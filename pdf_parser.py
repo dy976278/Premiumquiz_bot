@@ -1,19 +1,24 @@
 # -*- coding: utf-8 -*-
 """
-Bulletproof PDF MCQ Parser (`pdf_parser.py`).
-Supports:
-  1. Multimodal 3-Page Mini-PDF & 150-DPI Vision Extraction via active Gemini API models:
-       - Primary:  `gemini-4-hydrogen`
-       - Fallback: `gemini-3.8-flash`
-     (Uses clean `types.GenerateContentConfig(response_mime_type="application/json")` without
-      `temperature`, `top_p`, or `top_k` parameters to prevent 400 errors on `gemini-4-hydrogen`.)
-  2. Two-Column Indian Competitive Exam Books (Ghatna Chakra Purvavlokan, Drishti NCERT,
-     Youth Competition Times) with spatial column sorting (`x0 < page.rect.width * 0.48` vs `>= 0.48`),
-     stripping watermarks (`TG:`, `@PdfTaskari`, `@freepdfhall`, `click here`, `PdfXpert`),
-     handling `(a)`-`(e)` options, multi-answers `(c&d)` / `(*)`, and resolving
-     `"उपर्युक्त प्रश्न की व्याख्या देखें"` from the preceding question's explanation.
-  3. Local 2-Column PyMuPDF + Regex Backup (`(?m)^(?:Q\s*)?\d+[\.\)]\s+` and
-     `(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E])`).
+Zero-API-Dependency Local 2-Column PyMuPDF + Hindi/English Regex PDF MCQ Parser (`pdf_parser.py`).
+
+Execution Order:
+  1. Local 2-Column Spatial PyMuPDF (`fitz`) + Comprehensive Hindi/English Regex Engine FIRST:
+       - Separates Left Column (`x0 < page.rect.width * 0.48`) and Right Column (`x0 >= page.rect.width * 0.48`),
+         sorts each column top-to-bottom (`y0`), and joins Left Column text followed by Right Column text.
+       - Cleans noisy watermarks (`TG:`, `@...`, `click here`, `PdfXpert`, `search on TG`).
+       - Splits ONLY on line-start question numbers `(?m)^(?:Q\s*)?\d+[\.\)]\s+` (never splitting
+         internal `(1) (2) (3)` multi-statement lists).
+       - Extracts 4 or 5 options `(a)`–`(e)` even when two options appear on the same line
+         (e.g., `(a) निचले पूर्वपाषाण काल में (b) मध्य पूर्वपाषाण काल में`).
+       - Matches Hindi and English answer lines `(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E])`
+         (handling `उत्तर-(c)`, `उत्तर- (c)`, `उत्तरः (c)`, `उत्तर-(c&d)`, `उत्तर-(*)`, `Ans: (a)`).
+       - Captures explanation text after the answer line up to the next question, and resolves
+         `"उपर्युक्त प्रश्न की व्याख्या देखें"` by copying the previous question's explanation.
+       - If >= 1 valid MCQ is extracted locally, returns IMMEDIATELY without calling Gemini API.
+  2. Optional Gemini Multimodal Fallback (`gemini-4-hydrogen`) ONLY when local text extraction
+     yields 0 MCQs (e.g., un-OCRed scanned image PDF), safely wrapped so `400 FAILED_PRECONDITION`
+     (region block) or any API error never crashes the bot.
 """
 
 import asyncio
@@ -38,11 +43,11 @@ PDF_BATCH_SIZE = 3
 PRIMARY_GEMINI_MODEL = "gemini-4-hydrogen"
 FALLBACK_GEMINI_MODEL = "gemini-3.8-flash"
 
-# Watermark & running header/footer line patterns to strip cleanly
+# Watermark & running header/footer line filters
 WATERMARK_LINE_PATTERNS = [
     re.compile(r"(?im)^\s*(?:TG|IG)\s*:?\s*@?[A-Za-z0-9_]*\s*$"),
-    re.compile(r"(?im)^\s*@[A-Za-z0-9_]{1,35}\s*$"),
-    re.compile(r"(?im)^\s*click\s+here\b.*$"),
+    re.compile(r"(?im)^\s*@[A-Za-z0-9_]{1,40}\s*$"),
+    re.compile(r"(?im)^\s*(?:click\s+here|search\s+on\s+TG)\b.*$"),
     re.compile(r"(?im)^\s*(?:PdfXpert|PdfTaskari|pert|Kert)\s*$"),
     re.compile(r"(?im)^\s*B-\d+\s*$"),
     re.compile(r"(?im)^\s*Page\s+\d+\s+of\s+\d+\s*$"),
@@ -62,7 +67,7 @@ class ParsedMCQBatch(BaseModel):
 
 
 def clean_extracted_text(raw_text: str) -> str:
-    """Strip noisy Telegram watermarks (`TG:`, `@PdfTaskari`, `@freepdfhall`, `click here`) and normalize newlines."""
+    """Strip noisy Telegram watermarks (`TG:`, `@...`, `click here`, `PdfXpert`, `search on TG`) and normalize whitespace."""
     if not raw_text:
         return ""
     text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
@@ -70,7 +75,7 @@ def clean_extracted_text(raw_text: str) -> str:
         text = pat.sub("", text)
     text = re.sub(r"(?i)\b(?:TG|IG)\s*:\s*@[A-Za-z0-9_]*", "", text)
     text = re.sub(r"(?i)@(?:PdfTaskari|freepdfhall)[A-Za-z0-9_]*", "", text)
-    text = re.sub(r"(?i)click\s+here\s*[-–:]?\s*@?[A-Za-z0-9_]*", "", text)
+    text = re.sub(r"(?i)(?:click\s+here|search\s+on\s+TG)\s*[-–:]?\s*@?[A-Za-z0-9_]*", "", text)
     text = re.sub(r"(?i)\bPdfXpert\b", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
@@ -79,9 +84,9 @@ def clean_extracted_text(raw_text: str) -> str:
 def extract_column_aware_page_text(page: fitz.Page) -> Tuple[str, bool]:
     """
     Column-Aware Spatial Text Extraction using `page.get_text("blocks")`.
-    Separates Left Column (`x0 < page.rect.width * 0.48`) and Right Column (`x0 >= page.rect.width * 0.48`),
-    sorts each column top-to-bottom (`y0`), and merges Left Column followed by Right Column.
-    Returns `(cleaned_text, is_two_column)`.
+    Separates Left Column blocks (`x0 < page.rect.width * 0.48`) and Right Column blocks
+    (`x0 >= page.rect.width * 0.48`), sorts each column top-to-bottom (`y0`), and merges
+    Left Column text followed by Right Column text.
     """
     blocks = page.get_text("blocks")
     text_blocks = [
@@ -110,17 +115,6 @@ def extract_column_aware_page_text(page: fitz.Page) -> Tuple[str, bool]:
     merged_blocks = left_col + right_col
     raw_joined = "\n".join(str(b[4]).strip() for b in merged_blocks)
     return clean_extracted_text(raw_joined), is_two_column
-
-
-def _is_garbled_or_scanned(text: str) -> bool:
-    """Detect if extracted text is empty/minimal (< 100 chars) or garbled legacy font encoding."""
-    stripped = (text or "").strip()
-    if len(stripped) < 100:
-        return True
-    replacement_chars = stripped.count("\ufffd") + stripped.count("□")
-    if replacement_chars > max(5, len(stripped) * 0.08):
-        return True
-    return False
 
 
 def normalize_mcq_dicts(raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -186,16 +180,18 @@ def normalize_mcq_dicts(raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
 
 # -----------------------------------------------------------------------------
-# Local 2-Column PyMuPDF + Regex Backup Parser
+# 1. Primary Local Hindi + English Regex MCQ Parser (Zero External API Needed)
 # -----------------------------------------------------------------------------
 def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
     """
-    Deterministic local Regex fallback supporting Ghatna Chakra, Drishti NCERT, and single-column PDFs:
-      - Question headers: `(?m)^(?:Q\s*)?\d+[\.\)]\s+` (never splits on inline `(1) (2) (3)` statements)
-      - Options: `\([a-eA-E]\)`
-      - Answer keys: `(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E\*])`
-        (supports `उत्तर-(c)`, `उत्तर- (c)`, `उत्तरः (c)`, `उत्तर-(c&d)`, `उत्तर-(*)`, `Ans. (a)`)
-      - Explanations: everything after the answer line up to the next question.
+    Comprehensive local Hindi + English Regex engine:
+      - Splits ONLY at line-start question numbers: `(?m)^(?:Q\s*)?\d+[\.\)]\s+`
+        (never splits internal `(1) (2) (3)` statement lists).
+      - Extracts 4 or 5 options labeled `(a)`, `(b)`, `(c)`, `(d)`, `(e)` even when two options
+        appear on the same line (e.g., `(a) निचले पूर्वपाषाण काल में (b) मध्य पूर्वपाषाण काल में`).
+      - Matches Hindi and English answer lines: `(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E\*])`
+        (handling `उत्तर-(c)`, `उत्तर- (c)`, `उत्तरः (c)`, `(c&d)`, `(*)`, `Ans: (a)`).
+      - Captures explanation text after the answer line up to the next question.
     """
     cleaned = clean_extracted_text(full_text)
     if not cleaned:
@@ -215,6 +211,7 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
         if not block:
             continue
 
+        # Match options (a), (b), (c), (d) whether at line start OR inline on the same line
         opt_a = re.search(r"(?:^|\s)\([aA]\)\s+", block)
         opt_b = re.search(r"(?:^|\s)\([bB]\)\s+", block)
         opt_c = re.search(r"(?:^|\s)\([cC]\)\s+", block)
@@ -233,8 +230,9 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
         tail = block[opt_d.end() :].strip()
         opt_e = re.search(r"(?:^|\s)\([eE]\)\s+", tail)
 
+        # Match Hindi & English answer lines (`उत्तर-(c)`, `उत्तर- (c)`, `उत्तरः (c)`, `(c&d)`, `Ans: (a)`)
         ans_match = re.search(
-            r"(?im)(?:^|\n)\s*(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E\*])(?:\s*[&,]\s*([a-eA-E]))?\)?\s*[:\-–]?\s*",
+            r"(?im)(?:^|\n|\s)(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E\*])(?:\s*[&,]\s*([a-eA-E]))?\)?\s*[:\-–]?\s*",
             tail,
         )
         if not ans_match:
@@ -248,6 +246,7 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
             val_d = tail[: ans_match.start()].strip()
             options = [val_a, val_b, val_c, val_d]
 
+        # Strip trailing exam source line (e.g. `U.P.P.C.S. (Mains) 2006`) from option (d) if present
         val_d_clean = re.split(
             r"(?m)^(?:U\.P\.|64th|66th|Uttarakhand|Chhattisgarh|TGT|UP\s+PGT|UPPSC|UK\s+PSC|NVS|I\.A\.S\.|B\.P\.S\.C\.)",
             options[3],
@@ -260,6 +259,7 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
         correct_idx = letter_to_idx.get(primary_char, 0)
 
         after_ans = tail[ans_match.end() :].strip()
+        # Strip exam source header line immediately after `उत्तर-(x)` if present
         after_ans = re.sub(
             r"^(?:U\.P\.|64th|66th|Uttarakhand|Chhattisgarh|TGT|UP\s+PGT|UPPSC|UK\s+PSC|NVS|I\.A\.S\.|B\.P\.S\.C\.)[^\n]*\n?",
             "",
@@ -290,38 +290,26 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
 
 
 # -----------------------------------------------------------------------------
-# Multimodal Gemini Extraction (`gemini-4-hydrogen` -> `gemini-3.8-flash`)
+# 2. Optional Gemini Vision Fallback (Only When Local Text Yields 0 MCQs)
 # -----------------------------------------------------------------------------
 _GEMINI_SYSTEM_INSTRUCTION = (
-    "You are an expert Indian competitive exam MCQ extractor (Ghatna Chakra Purvavlokan, Drishti NCERT, "
-    "UPSC, BPSC, UPPSC, SSC, TGT/PGT). Extract EVERY numbered question (`1.`, `Q1.`, etc.) from the "
-    "provided PDF pages or page images into strict JSON without skipping any question.\n"
-    "STRICT EXTRACTION RULES:\n"
-    "1. 2-Column Reading Order & Watermarks: Read 2-column pages in exact reading order: Left Column "
-    "top-to-bottom first, then Right Column top-to-bottom. Completely ignore watermarks (`TG:`, "
-    "`@PdfTaskari`, `@freepdfhall`, `@...`, `click here`, `PdfXpert`) and running headers.\n"
-    "2. Multi-Statement Questions: Keep internal numbered statements like `(1) ... (2) ... (3) ... (4)` "
-    "inside the single parent `question` text—NEVER split them into separate questions.\n"
-    "3. Options & Multi-Letter / Star Answers: Support 4 or 5 options (`(a)`–`(e)`). Preserve exact "
-    "Hindi (Devanagari) and English text. For multi-letter answers like `(c&d)` or `(a&b)`, set "
-    "`correct_index` to the first valid option index (`c` -> 2, `a` -> 0) and write `(c & d)` at the "
-    "top of `explanation`. For `(*)`, set `correct_index` to 0 and note `(*)` in `explanation`.\n"
-    "4. Explanations: Extract the full explanation (`व्याख्या` or paragraph after `उत्तर-`). If an "
-    "explanation states 'उपर्युक्त प्रश्न की व्याख्या देखें', copy the explanation from the immediately "
-    "preceding question."
+    "You are an expert Indian competitive exam MCQ extractor. Extract EVERY numbered question "
+    "(`1.`, `Q1.`) from the provided scanned PDF pages into strict JSON. Read left column "
+    "top-to-bottom first, then right column top-to-bottom. Ignore watermarks (`TG:`, `@...`, "
+    "`click here`, `PdfXpert`). Keep internal `(1) (2) (3)` statements inside their parent question. "
+    "If explanation says 'उपर्युक्त प्रश्न की व्याख्या देखें', copy the previous question's explanation."
 )
 
 
-def _call_gemini_multimodal_sync(
-    contents: List[Any],
-) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+def _try_gemini_vision_fallback_sync(pdf_path: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
-    Call `gemini-4-hydrogen` (with automatic fallback to `gemini-3.8-flash`) using `google-genai`.
-    Does NOT pass `temperature`, `top_p`, or `top_k` to avoid 400 errors on `gemini-4-hydrogen`.
+    Called ONLY if local 2-column PyMuPDF + Regex extracted 0 MCQs (e.g., scanned image PDF).
+    Safely catches `400 FAILED_PRECONDITION` (unsupported IP location) and all API errors
+    without crashing.
     """
     api_key = os.getenv("GEMINI_API_KEY", "").strip() or (config.GEMINI_API_KEY or "")
     if not api_key:
-        return [], "GEMINI_API_KEY is missing in environment"
+        return [], "GEMINI_API_KEY not set"
 
     client = genai.Client(api_key=api_key)
     gen_config = types.GenerateContentConfig(
@@ -330,180 +318,136 @@ def _call_gemini_multimodal_sync(
         response_schema=ParsedMCQBatch,
     )
 
+    all_items: List[Dict[str, Any]] = []
     last_err: Optional[str] = None
-    for model_name in (PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL):
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=gen_config,
-            )
-            raw_text = (response.text or "").strip()
-            if not raw_text:
-                last_err = f"{model_name} returned empty response"
-                continue
+    doc = fitz.open(pdf_path)
 
-            parsed = json.loads(raw_text)
-            items = parsed.get("questions", []) if isinstance(parsed, dict) else parsed
-            normalized = normalize_mcq_dicts(items)
-            if normalized:
-                return normalized, None
-            last_err = f"{model_name} returned 0 valid MCQs"
-        except Exception as exc:
-            last_err = f"{type(exc).__name__}: {str(exc)[:140]}"
-            logger.exception("Gemini extraction failed on %s:", model_name)
-
-    return [], last_err
-
-
-def _process_single_batch_sync(
-    doc: fitz.Document,
-    start_idx: int,
-    end_idx: int,
-    combined_batch_text: str,
-    use_vision_png: bool,
-) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-    """
-    Process a 3-page batch synchronously inside a worker thread:
-      1. Passes the 3-page mini-PDF bytes directly via
-         `types.Part.from_bytes(data=batch_bytes, mime_type="application/pdf")` along with
-         column-sorted text (if available) to `gemini-4-hydrogen`.
-      2. If scanned/image-only or if mini-PDF extraction returned 0 items, renders each page at
-         150 DPI PNG (`page.get_pixmap(dpi=150).tobytes("png")`) and sends directly to Gemini Vision.
-    """
-    page_label = f"{start_idx + 1}–{end_idx}"
-
-    mini_doc = fitz.open()
     try:
-        mini_doc.insert_pdf(doc, from_page=start_idx, to_page=end_idx - 1)
-        batch_bytes = mini_doc.tobytes(garbage=3, deflate=True)
-    finally:
-        mini_doc.close()
-
-    pdf_contents: List[Any] = [
-        f"Extract all MCQs from PDF pages {page_label}:",
-        types.Part.from_bytes(data=batch_bytes, mime_type="application/pdf"),
-    ]
-    if combined_batch_text and not _is_garbled_or_scanned(combined_batch_text):
-        pdf_contents.append(f"Column-Sorted Reference Text:\n{combined_batch_text[:18000]}")
-
-    mcqs, err_hint = _call_gemini_multimodal_sync(pdf_contents)
-    del batch_bytes, pdf_contents
-
-    if mcqs:
-        return mcqs, None
-
-    if use_vision_png or not mcqs:
-        logger.info("Rendering 150-DPI PNG images for Vision OCR on pages %s", page_label)
-        png_contents: List[Any] = [
-            f"Read these scanned/book page images (pages {page_label}) and extract all MCQs:"
-        ]
-        for p_num in range(start_idx, end_idx):
-            page = doc.load_page(p_num)
+        total_pages = len(doc)
+        for start_idx in range(0, total_pages, PDF_BATCH_SIZE):
+            end_idx = min(start_idx + PDF_BATCH_SIZE, total_pages)
+            mini_doc = fitz.open()
             try:
-                pix = page.get_pixmap(dpi=150, alpha=False)
-                png_bytes = pix.tobytes("png")
-                del pix
-                png_contents.append(types.Part.from_bytes(data=png_bytes, mime_type="image/png"))
+                mini_doc.insert_pdf(doc, from_page=start_idx, to_page=end_idx - 1)
+                batch_bytes = mini_doc.tobytes(garbage=3, deflate=True)
             finally:
-                page = None
+                mini_doc.close()
 
-        vision_mcqs, vision_err = _call_gemini_multimodal_sync(png_contents)
-        del png_contents
-        if vision_mcqs:
-            return vision_mcqs, None
-        if vision_err:
-            err_hint = vision_err
+            contents: List[Any] = [
+                f"Extract all MCQs from scanned PDF pages {start_idx + 1}–{end_idx}:",
+                types.Part.from_bytes(data=batch_bytes, mime_type="application/pdf"),
+            ]
+            del batch_bytes
 
-    return [], err_hint
+            batch_ok = False
+            for model_name in (PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL):
+                try:
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=gen_config,
+                    )
+                    raw_text = (response.text or "").strip()
+                    if raw_text:
+                        parsed = json.loads(raw_text)
+                        items = parsed.get("questions", []) if isinstance(parsed, dict) else parsed
+                        norm = normalize_mcq_dicts(items)
+                        if norm:
+                            all_items.extend(norm)
+                            batch_ok = True
+                            break
+                except Exception as exc:
+                    err_str = str(exc)
+                    last_err = f"{type(exc).__name__}: {err_str[:120]}"
+                    logger.warning("Optional Gemini fallback skipped/failed on %s: %s", model_name, last_err)
+                    # If server IP location is blocked (`FAILED_PRECONDITION`), stop retrying immediately
+                    if "FAILED_PRECONDITION" in err_str or "location is not supported" in err_str:
+                        return normalize_mcq_dicts(all_items), last_err
+
+            del contents
+            gc.collect()
+            if not batch_ok and last_err and "FAILED_PRECONDITION" in last_err:
+                break
+    except Exception as exc:
+        last_err = f"{type(exc).__name__}: {str(exc)[:120]}"
+        logger.warning("Gemini fallback error: %s", last_err)
+    finally:
+        doc.close()
+        gc.collect()
+
+    return normalize_mcq_dicts(all_items), last_err
 
 
+# -----------------------------------------------------------------------------
+# Master Entry Point Called by `quiz_creator.py`
+# -----------------------------------------------------------------------------
 async def parse_pdf_file(
     pdf_path: str,
     progress_msg: Optional[Any] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
-    Master PDF MCQ parser supporting Scanned/Image PDFs, 2-Column Hindi Exam Books
-    (Ghatna Chakra, Drishti NCERT), and Clean Single-Column PDFs.
-    Returns `(questions_list, diagnostic_hint_if_empty)`.
+    1. Runs Local 2-Column PyMuPDF (`fitz`) + Hindi/English Regex Parser FIRST across all pages.
+       If >= 1 valid MCQ is extracted, returns IMMEDIATELY without calling Gemini API at all.
+    2. Only if local extraction yields 0 MCQs (scanned image PDF), attempts optional Gemini fallback
+       inside a safe try/except block.
+    3. If still 0 MCQs, returns empty list so `quiz_creator.py` keeps the user in `WAITING_PDF`
+       and displays the helpful retry prompt.
     """
-    all_raw_items: List[Dict[str, Any]] = []
-    all_column_texts: List[str] = []
-    last_api_error: Optional[str] = None
-
     doc = fitz.open(pdf_path)
     total_pages = len(doc)
+    page_texts: List[str] = []
 
     try:
-        for start_idx in range(0, total_pages, PDF_BATCH_SIZE):
-            end_idx = min(start_idx + PDF_BATCH_SIZE, total_pages)
-            page_label = f"{start_idx + 1}–{end_idx}"
+        if progress_msg is not None:
+            try:
+                await progress_msg.edit_text(
+                    f"⏳ PDF के {total_pages} पेजों से लोकल 2-कॉलम पार्सर द्वारा प्रश्न निकाले जा रहे हैं..."
+                )
+            except BadRequest:
+                pass
 
-            if progress_msg is not None:
-                try:
-                    await progress_msg.edit_text(
-                        f"⏳ PDF प्रोसेस हो रही है: पेज {page_label} / {total_pages}...\n"
-                        f"📊 अब तक निकाले गए प्रश्न: {len(all_raw_items)}"
-                    )
-                except BadRequest:
-                    pass
-
-            batch_texts: List[str] = []
-            has_two_col = False
-            for p_num in range(start_idx, end_idx):
-                page = doc.load_page(p_num)
-                try:
-                    col_txt, is_2col = extract_column_aware_page_text(page)
-                    if is_2col:
-                        has_two_col = True
-                    if col_txt:
-                        batch_texts.append(col_txt)
-                        all_column_texts.append(col_txt)
-                finally:
-                    page = None
-
-            combined_batch_text = "\n\n".join(batch_texts)
-            use_vision_png = _is_garbled_or_scanned(combined_batch_text) or has_two_col
-
-            batch_mcqs, err_hint = await asyncio.to_thread(
-                _process_single_batch_sync,
-                doc,
-                start_idx,
-                end_idx,
-                combined_batch_text,
-                use_vision_png,
-            )
-
-            if err_hint:
-                last_api_error = err_hint
-
-            # Local Regex fallback when text layer exists and Gemini quota/error occurred
-            if not batch_mcqs and combined_batch_text and not _is_garbled_or_scanned(combined_batch_text):
-                logger.info("Running local Regex fallback parser on pages %s", page_label)
-                batch_mcqs = parse_mcqs_with_regex(combined_batch_text)
-
-            all_raw_items.extend(batch_mcqs)
-            batch_texts.clear()
-            gc.collect()
-            await asyncio.sleep(0.2)
-
-        # Full-document Regex safety pass if batched extraction yielded 0 items
-        if not all_raw_items and all_column_texts:
-            merged_full_text = "\n\n".join(all_column_texts)
-            if not _is_garbled_or_scanned(merged_full_text):
-                logger.info("Running full-document Regex fallback pass across %d pages", total_pages)
-                all_raw_items = parse_mcqs_with_regex(merged_full_text)
-
-    except Exception as exc:
-        logger.exception("Fatal exception inside parse_pdf_file:")
-        last_api_error = f"{type(exc).__name__}: {str(exc)[:140]}"
+        for p_num in range(total_pages):
+            page = doc.load_page(p_num)
+            try:
+                col_text, _ = extract_column_aware_page_text(page)
+                if col_text:
+                    page_texts.append(col_text)
+            finally:
+                page = None
     finally:
         doc.close()
         gc.collect()
 
-    final_questions = normalize_mcq_dicts(all_raw_items)
-    if not final_questions:
-        diag = f"(Reason: {last_api_error} — check logs)" if last_api_error else None
-        return [], diag
+    full_column_sorted_text = "\n\n".join(page_texts)
 
-    return final_questions, None
+    # Step 1: Run local 2-column Hindi + English Regex parser FIRST (zero external API call)
+    local_questions = parse_mcqs_with_regex(full_column_sorted_text)
+    if len(local_questions) >= 1:
+        logger.info(
+            "✅ Local 2-column parser extracted %d MCQs from %d pages (zero API calls).",
+            len(local_questions),
+            total_pages,
+        )
+        return local_questions, None
+
+    # Step 2: Only if local text extraction yielded 0 MCQs (e.g., scanned image PDF), try optional Gemini fallback
+    logger.info("Local text parser found 0 MCQs; trying optional Gemini Vision fallback...")
+    if progress_msg is not None:
+        try:
+            await progress_msg.edit_text(
+                "⏳ टेक्स्ट लेयर में प्रश्न नहीं मिले; स्कैन/इमेज मोड से जाँच की जा रही है..."
+            )
+        except BadRequest:
+            pass
+
+    vision_questions, api_err = await asyncio.to_thread(_try_gemini_vision_fallback_sync, pdf_path)
+    if len(vision_questions) >= 1:
+        return vision_questions, None
+
+    # Step 3: Return helpful Hindi retry guidance while keeping user in WAITING_PDF state
+    retry_note = (
+        "(यदि यह स्कैन की गई इमेज PDF है, तो कृपया टेक्स्ट-आधारित PDF या Copy-Paste टेक्स्ट आज़माएँ)"
+    )
+    if api_err:
+        logger.info("PDF yielded 0 MCQs after local + optional fallback (%s)", api_err)
+    return [], retry_note
