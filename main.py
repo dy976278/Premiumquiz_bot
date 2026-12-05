@@ -2,10 +2,10 @@
 """
 Main Application Entry Point for the Telegram Quiz Bot & CBT Mini App.
 Integrates:
-  - FastAPI + Uvicorn web server (health checks + Mini App WebApp API/UI)
+  - FastAPI + Uvicorn web server (health checks + Mini App WebApp API/UI + Admin Access API)
   - python-telegram-bot (v21.6) async Application + JobQueue + Polling inside FastAPI lifespan
   - MongoDB async connection pool (`database.py`) & startup schedule restoration (`live_quiz_engine.py`)
-  - Hindi / English / Emoji font preloading (`generators.py`)
+  - Hindi / English / Emoji font preloading (`generators.py`) & persistent logo restoration (`admin_panel.py`)
   - Bilingual `/start` & `/my_quizzes` interactive dashboard with quick action buttons
   - Global error handler preventing polling loop crashes
 """
@@ -13,6 +13,7 @@ Integrates:
 import io
 import logging
 import traceback
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator, Dict, List
 
@@ -20,7 +21,7 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
-from telegram.error import BadRequest, TelegramError
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -28,7 +29,12 @@ from telegram.ext import (
     ContextTypes,
 )
 
-from auth import is_authorized, operator_only, register_auth_handlers
+from admin_panel import (
+    admin_router,
+    register_admin_panel_handlers,
+    restore_persistent_logos,
+)
+from auth import is_authorized, register_auth_handlers
 from config import config
 from database import db
 from generators import (
@@ -40,7 +46,6 @@ from generators import (
     register_generator_handlers,
 )
 from live_quiz_engine import (
-    MODE_LABELS,
     PENDING_SETUP,
     _mode_selection_keyboard,
     register_live_quiz_handlers,
@@ -159,6 +164,11 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     first_name = user.first_name or "Friend"
 
     if authorized:
+        admin_hint = (
+            "\n• 🛡️ *Super Admin:* `/allowed_users` से यूज़र परमिशन और Strict Mode कंट्रोल करें"
+            if user.id == config.SUPER_ADMIN_ID
+            else ""
+        )
         text = (
             f"🙏 *नमस्ते {first_name}! Welcome to Smart Quiz & CBT Studio* 🚀\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -167,7 +177,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             "या NTA/BPSC जैसा CBT Mini App खोल सकते हैं:\n\n"
             "• ➕ *Create Quiz:* Text, CSV/Excel, 200MB PDF, Photo या AI से प्रश्न बनाएँ\n"
             "• 📚 *My Quizzes:* सेव किए गए क्विज़ देखें, लाइव चलाएँ या PDF/CBT खोलें\n"
-            "• 🎨 *PDF Branding Settings:* कोचिंग हेडर, लोगो, वॉटरमार्क और रंग सेट करें\n"
+            "• 🛠️ *Manage Quizzes:* `/manage_quizzes` से प्रश्न एडिट या क्विज़ डिलीट करें\n"
+            "• 🎨 *PDF Branding Settings:* कोचिंग हेडर, लोगो (`/set_logo`), वॉटरमार्क और रंग सेट करें"
+            f"{admin_hint}\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
             "👇 नीचे दिए गए विकल्पों में से चुनें:"
         )
@@ -370,8 +382,6 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
             await query.answer("❌ Quiz not found.", show_alert=True)
             return None
 
-        import uuid
-
         setup_token = uuid.uuid4().hex[:10]
         PENDING_SETUP[setup_token] = {
             "action": "instant",
@@ -475,7 +485,10 @@ def build_ptb_application() -> Application:
     # 5. Live Poll Quiz Engine & Scheduler Handlers
     register_live_quiz_handlers(ptb_app)
 
-    # 6. Global Error Handler
+    # 6. Admin Panel, Allowed Users Manager, Quiz Editor & Strict Mode Gatekeeper
+    register_admin_panel_handlers(ptb_app)
+
+    # 7. Global Error Handler
     ptb_app.add_error_handler(global_error_handler)
 
     return ptb_app
@@ -490,9 +503,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     Manage full startup and shutdown lifecycle:
       1. Connect MongoDB pool
       2. Ensure Devanagari / Latin / Emoji TTF fonts exist in ./fonts/
-      3. Initialize & start PTB Application + restore pending IST scheduled quizzes
-      4. Start non-blocking polling loop (drop_pending_updates=True)
-      5. On shutdown: cleanly stop updater, PTB app, and MongoDB pool
+      3. Restore persistent PDF logos from MongoDB Base64 to ./logos/
+      4. Initialize & start PTB Application + restore pending IST scheduled quizzes
+      5. Start non-blocking polling loop (drop_pending_updates=True)
+      6. On shutdown: cleanly stop updater, PTB app, and MongoDB pool
     """
     logger.info("🚀 Starting Telegram Quiz Bot & CBT WebApp Server...")
 
@@ -502,17 +516,20 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Step 2: Preload NotoSansDevanagari, NotoSans & NotoEmoji fonts
     await ensure_fonts()
 
-    # Step 3: Initialize PTB Application
+    # Step 3: Restore persistent logos from MongoDB after Render container restart
+    await restore_persistent_logos()
+
+    # Step 4: Initialize PTB Application
     ptb_app = build_ptb_application()
     app.state.ptb_app = ptb_app
 
     await ptb_app.initialize()
     await ptb_app.start()
 
-    # Step 4: Restore pending IST scheduled quizzes from MongoDB
+    # Step 5: Restore pending IST scheduled quizzes from MongoDB
     await restore_scheduled_quizzes(ptb_app)
 
-    # Step 5: Start Polling cleanly in background
+    # Step 6: Start Polling cleanly in background
     if ptb_app.updater is not None:
         await ptb_app.updater.start_polling(
             allowed_updates=Update.ALL_TYPES,
@@ -546,8 +563,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Mount Telegram Mini App CBT routes (/webapp, /api/...)
+# Mount Telegram Mini App CBT routes (/webapp, /api/...) & Admin Access API
 app.include_router(webapp_router)
+app.include_router(admin_router)
 
 
 @app.get("/")
