@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Visual Scorecard, Top-3 Winner Certificates, Custom Hindi/English/Emoji PDF Generator,
-and Standalone Interactive HTML Notes Generator (`generators.py`).
+and Self-Contained Interactive Offline HTML Practice & Revision Generator (`generators.py`).
 """
 
 import asyncio
@@ -63,9 +63,10 @@ FONT_EMOJI_PATH = os.path.join(FONTS_DIR, "NotoEmoji-Regular.ttf")
     PDF_STATE_EDIT_TITLE,
     PDF_STATE_EDIT_SUBTITLE,
     PDF_STATE_EDIT_WATERMARK,
+    PDF_STATE_EDIT_FOOTER,
     PDF_STATE_EDIT_LOGO,
     PDF_STATE_EDIT_COLOR,
-) = range(100, 107)
+) = range(100, 108)
 
 LAYOUT_LABELS: Dict[str, str] = {
     "layout_1": "Layout 1: Test Series Mode (Q First + Answer Key at End)",
@@ -75,7 +76,6 @@ LAYOUT_LABELS: Dict[str, str] = {
 
 
 async def ensure_fonts() -> Dict[str, str]:
-    """Download NotoSansDevanagari, NotoSans, and NotoEmoji TTF fonts if missing."""
     os.makedirs(FONTS_DIR, exist_ok=True)
     os.makedirs(LOGOS_DIR, exist_ok=True)
 
@@ -406,8 +406,10 @@ class CustomQuizPDF(FPDF):
         self.set_font(self.primary_font, size=8.5)
         self.set_text_color(100, 116, 139)
         date_str = datetime.now(IST).strftime("%d %b %Y")
-        self.cell(w=91, h=6, text=f"Generated on {date_str}", align="L")
-        self.cell(w=91, h=6, text=f"Page {self.page_no()} of {{nb}}", align="R")
+        custom_footer = str(self.preset.get("footer_text", "") or "").strip()
+        left_footer = custom_footer[:75] if custom_footer else f"Generated on {date_str}"
+        self.cell(w=125, h=6, text=left_footer, align="L")
+        self.cell(w=57, h=6, text=f"Page {self.page_no()} of {{nb}}", align="R")
 
 
 def _build_pdf_bytes_sync(
@@ -540,10 +542,6 @@ async def generate_custom_pdf(
     user_wrong_only: bool = False,
     user_id: Optional[int] = None,
 ) -> Tuple[bytes, str, int]:
-    """
-    Generate a customized printable PDF for `quiz_id`.
-    If `user_wrong_only=True`, includes ONLY `wrong_indices` for `user_id` with full explanations.
-    """
     await ensure_fonts()
 
     quiz_doc = await db.get_quiz(quiz_id)
@@ -555,10 +553,13 @@ async def generate_custom_pdf(
         raise ValueError(f"Quiz '{quiz_id}' has no questions.")
 
     base_preset = await db.get_pdf_preset(operator_id)
+    if quiz_doc.get("pdf_branding"):
+        base_preset.update(quiz_doc["pdf_branding"])
     if override_preset:
         base_preset.update(override_preset)
 
     selected_questions = all_questions
+    safe_title = re.sub(r"[^A-Za-z0-9\u0900-\u097F_-]", "_", str(quiz_doc.get("title") or quiz_id))[:40]
     filename_suffix = "Explanation_Notes"
 
     if user_wrong_only and user_id is not None:
@@ -569,38 +570,44 @@ async def generate_custom_pdf(
         if not selected_questions:
             raise ValueError("No matching revision questions found.")
         base_preset = dict(base_preset)
-        base_preset["title_text"] = f"Personal Wrong-Questions Revision Notes — {quiz_doc.get('title', quiz_id)}"
-        base_preset["layout_mode"] = "layout_3"  # Always show Q -> Answer -> Explanation for revision
+        base_preset["title_text"] = f"Personal Wrong-Questions Revision — {quiz_doc.get('title', quiz_id)}"
+        base_preset["layout_mode"] = "layout_3"
         filename_suffix = f"Wrong_Revision_{user_id}"
 
     pdf_bytes = await asyncio.to_thread(_build_pdf_bytes_sync, quiz_doc, selected_questions, base_preset)
-    safe_qid = re.sub(r"[^A-Za-z0-9_-]", "_", quiz_id)
-    filename = f"{safe_qid}_{filename_suffix}.pdf"
+    filename = f"{safe_title}_{filename_suffix}.pdf"
     return pdf_bytes, filename, len(selected_questions)
 
 
 # -----------------------------------------------------------------------------
-# 4. Standalone Offline Interactive HTML Notes Generator (For Group Post-Quiz)
+# 4. Self-Contained Offline Interactive Practice & Revision HTML Generator
 # -----------------------------------------------------------------------------
 async def generate_interactive_html(
     quiz_id: str,
     operator_id: int,
+    override_preset: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bytes, str]:
     """
-    Build a self-contained, mobile-friendly UTF-8 HTML file containing all questions,
-    interactive answer reveal / practice mode, and full Hindi/English explanations
-    using the operator's branding preset.
+    Generate a standalone, mobile-friendly `.html` file (`[Quiz_Title]_Revision.html`)
+    with interactive click-to-check options, live score counter, and show/hide explanations.
     """
     quiz_doc = await db.get_quiz(quiz_id)
     if not quiz_doc:
         raise ValueError(f"Quiz '{quiz_id}' not found.")
 
     preset = await db.get_pdf_preset(operator_id)
+    if quiz_doc.get("pdf_branding"):
+        preset.update(quiz_doc["pdf_branding"])
+    if override_preset:
+        preset.update(override_preset)
+
     accent_hex = preset.get("highlight_hex", "#1E88E5")
-    header_text = html.escape(str(preset.get("header_text") or "Smart Quiz & CBT Notes"))
-    title_text = html.escape(str(preset.get("title_text") or quiz_doc.get("title") or quiz_id))
+    header_text = html.escape(str(preset.get("header_text") or "Smart Quiz & CBT Studio"))
+    raw_title = str(preset.get("title_text") or quiz_doc.get("title") or quiz_id)
+    title_text = html.escape(raw_title)
     subject = html.escape(str(quiz_doc.get("subject", "General")))
     topic = html.escape(str(quiz_doc.get("topic", "Mixed")))
+    footer_text = html.escape(str(preset.get("footer_text") or "Offline Practice & Revision Edition"))
     questions = quiz_doc.get("questions", [])
     letters = ["A", "B", "C", "D"]
 
@@ -618,12 +625,12 @@ async def generate_interactive_html(
             is_right = "true" if o_i == c_idx else "false"
             opts_markup.append(
                 f'<button type="button" class="opt-btn" data-correct="{is_right}" '
-                f'onclick="checkOption(this)">({letters[o_i]}) {html.escape(str(opt_val))}</button>'
+                f'onclick="handleAnswer(this)">({letters[o_i]}) {html.escape(str(opt_val))}</button>'
             )
 
         cards_html.append(
             f"""
-            <div class="q-card">
+            <div class="q-card" data-answered="false">
               <div class="q-num">प्रश्न / Q{idx}</div>
               <div class="q-stem">{q_stem}</div>
               <div class="opts-list">{''.join(opts_markup)}</div>
@@ -640,29 +647,35 @@ async def generate_interactive_html(
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>{title_text} — Interactive Explanation Notes</title>
+  <title>{title_text} — Revision &amp; Practice</title>
   <style>
     :root {{ --accent: {accent_hex}; }}
     * {{ box-sizing: border-box; }}
     body {{
       font-family: 'Noto Sans Devanagari', 'Segoe UI', system-ui, sans-serif;
-      background: #f1f5f9; color: #0f172a; margin: 0; padding: 16px;
+      background: #f1f5f9; color: #0f172a; margin: 0; padding: 14px; padding-bottom: 60px;
     }}
     .container {{ max-width: 820px; margin: 0 auto; }}
     .banner {{
       background: var(--accent); color: #fff; padding: 20px;
-      border-radius: 14px; margin-bottom: 18px; box-shadow: 0 4px 14px rgba(0,0,0,0.1);
+      border-radius: 14px; margin-bottom: 14px; box-shadow: 0 4px 14px rgba(0,0,0,0.1);
     }}
-    .banner .inst {{ font-size: 13px; opacity: 0.9; font-weight: 700; letter-spacing: 0.5px; }}
-    .banner h1 {{ margin: 6px 0; font-size: 22px; }}
+    .banner .inst {{ font-size: 13px; opacity: 0.92; font-weight: 700; }}
+    .banner h1 {{ margin: 6px 0; font-size: 21px; }}
     .banner .meta {{ font-size: 13px; opacity: 0.92; }}
-    .toolbar {{
-      display: flex; gap: 10px; margin-bottom: 16px; flex-wrap: wrap;
+    .sticky-bar {{
+      position: sticky; top: 8px; z-index: 20; background: #0f172a; color: #fff;
+      padding: 10px 14px; border-radius: 12px; margin-bottom: 16px;
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.25);
     }}
-    .toolbar button {{
-      padding: 10px 16px; border: none; border-radius: 10px; font-weight: 700;
-      cursor: pointer; background: #0f172a; color: #fff; font-size: 13px;
+    .score-pill {{ font-size: 13px; font-weight: 800; color: #facc15; }}
+    .btn-group {{ display: flex; gap: 6px; flex-wrap: wrap; }}
+    .btn-group button {{
+      padding: 7px 12px; border: none; border-radius: 8px; font-weight: 700;
+      cursor: pointer; font-size: 12px; background: #334155; color: #fff;
     }}
+    .btn-group button:hover {{ background: #475569; }}
     .q-card {{
       background: #fff; border-radius: 14px; padding: 18px; margin-bottom: 14px;
       border: 1px solid #e2e8f0; box-shadow: 0 1px 4px rgba(0,0,0,0.04);
@@ -671,7 +684,7 @@ async def generate_interactive_html(
     .q-stem {{ font-size: 16px; font-weight: 700; line-height: 1.55; margin-bottom: 12px; white-space: pre-line; }}
     .opts-list {{ display: flex; flex-direction: column; gap: 8px; }}
     .opt-btn {{
-      text-align: left; padding: 10px 14px; border-radius: 10px;
+      text-align: left; padding: 11px 14px; border-radius: 10px;
       border: 1.5px solid #cbd5e1; background: #f8fafc; font-size: 14px;
       font-weight: 600; cursor: pointer; transition: 0.15s;
     }}
@@ -684,6 +697,7 @@ async def generate_interactive_html(
     .ans-reveal.show {{ display: block; }}
     .correct-tag {{ font-weight: 800; color: #15803d; margin-bottom: 4px; }}
     .exp-text {{ color: #1e293b; line-height: 1.5; white-space: pre-line; }}
+    .footer {{ text-align: center; font-size: 12px; color: #64748b; margin-top: 24px; }}
   </style>
 </head>
 <body>
@@ -693,41 +707,77 @@ async def generate_interactive_html(
       <h1>{title_text}</h1>
       <div class="meta">Subject: {subject} | Topic: {topic} | Total Questions: {len(questions)}</div>
     </div>
-    <div class="toolbar">
-      <button type="button" onclick="toggleAllAnswers(true)">👁️ Show All Answers &amp; Explanations</button>
-      <button type="button" onclick="toggleAllAnswers(false)">🙈 Hide All (Self-Test Mode)</button>
+
+    <div class="sticky-bar">
+      <div class="score-pill" id="liveScore">🎯 Score: 0 / {len(questions)} (✅ 0 | ❌ 0)</div>
+      <div class="btn-group">
+        <button type="button" onclick="toggleAll(true)">👁️ Show All Answers</button>
+        <button type="button" onclick="resetQuiz()">🔄 Reset Practice</button>
+      </div>
     </div>
+
     {''.join(cards_html)}
+
+    <div class="footer">{footer_text}</div>
   </div>
+
   <script>
-    function checkOption(btn) {{
+    let rightCount = 0;
+    let wrongCount = 0;
+    const totalQs = {len(questions)};
+
+    function updateScoreBar() {{
+      document.getElementById('liveScore').textContent =
+        `🎯 Score: ${{rightCount}} / ${{totalQs}} (✅ ${{rightCount}} | ❌ ${{wrongCount}})`;
+    }}
+
+    function handleAnswer(btn) {{
       const card = btn.closest('.q-card');
+      if (card.dataset.answered === 'true') return;
+      card.dataset.answered = 'true';
+
       const allBtns = card.querySelectorAll('.opt-btn');
       allBtns.forEach(b => {{
         if (b.dataset.correct === 'true') b.classList.add('right');
       }});
-      if (btn.dataset.correct !== 'true') btn.classList.add('wrong');
+
+      if (btn.dataset.correct === 'true') {{
+        rightCount++;
+      }} else {{
+        wrongCount++;
+        btn.classList.add('wrong');
+      }}
       card.querySelector('.ans-reveal').classList.add('show');
+      updateScoreBar();
     }}
-    function toggleAllAnswers(show) {{
+
+    function toggleAll(show) {{
       document.querySelectorAll('.q-card').forEach(card => {{
         const box = card.querySelector('.ans-reveal');
         const btns = card.querySelectorAll('.opt-btn');
         if (show) {{
           box.classList.add('show');
           btns.forEach(b => {{ if (b.dataset.correct === 'true') b.classList.add('right'); }});
-        }} else {{
-          box.classList.remove('show');
-          btns.forEach(b => b.classList.remove('right', 'wrong'));
         }}
+      }});
+    }}
+
+    function resetQuiz() {{
+      rightCount = 0;
+      wrongCount = 0;
+      updateScoreBar();
+      document.querySelectorAll('.q-card').forEach(card => {{
+        card.dataset.answered = 'false';
+        card.querySelector('.ans-reveal').classList.remove('show');
+        card.querySelectorAll('.opt-btn').forEach(b => b.classList.remove('right', 'wrong'));
       }});
     }}
   </script>
 </body>
 </html>"""
 
-    safe_qid = re.sub(r"[^A-Za-z0-9_-]", "_", quiz_id)
-    return full_html.encode("utf-8"), f"{safe_qid}_Interactive_Notes.html"
+    safe_title = re.sub(r"[^A-Za-z0-9\u0900-\u097F_-]", "_", raw_title)[:45]
+    return full_html.encode("utf-8"), f"{safe_title}_Revision.html"
 
 
 # -----------------------------------------------------------------------------
@@ -751,6 +801,7 @@ def _format_preset_dashboard(preset: Dict[str, Any], target_quiz_id: Optional[st
             f"📌 *PDF Title:* {preset.get('title_text') or '(Auto Quiz Title)'}",
             f"📝 *Subtitle:* {preset.get('subtitle_text') or '(Auto Subject/Topic)'}",
             f"💧 *Watermark:* {wm_status} — `{wm_text}`",
+            f"📞 *Footer / Contact:* {preset.get('footer_text') or '(Auto Date)'}",
             f"🖼️ *Logo Image:* {logo_status}",
             f"🎨 *Highlight Hex Color:* `{preset.get('highlight_hex', '#1E88E5')}`",
             f"📐 *Selected Layout:* {layout_name}",
@@ -772,13 +823,14 @@ def _pdf_studio_keyboard(preset: Dict[str, Any], has_target_quiz: bool) -> Inlin
         ],
         [
             InlineKeyboardButton("📝 Edit Subtitle", callback_data="pdfui:edit_subtitle"),
-            InlineKeyboardButton("🖼️ Upload Logo", callback_data="pdfui:edit_logo"),
+            InlineKeyboardButton("📞 Edit Footer", callback_data="pdfui:edit_footer"),
         ],
         [
             InlineKeyboardButton(wm_toggle_label, callback_data="pdfui:toggle_wm"),
             InlineKeyboardButton("✏️ Watermark Text", callback_data="pdfui:edit_wm_text"),
         ],
         [
+            InlineKeyboardButton("🖼️ Upload Logo", callback_data="pdfui:edit_logo"),
             InlineKeyboardButton("🎨 Pick Hex Color", callback_data="pdfui:color_menu"),
         ],
         [
@@ -926,42 +978,32 @@ async def handle_pdf_menu_callback(update: Update, context: ContextTypes.DEFAULT
 
     if data == "pdfui:edit_header":
         await query.answer()
-        await query.edit_message_text(
-            "🏛️ *Enter Header Text*\nअपने संस्थान/लाइब्रेरी का नाम, पता या संपर्क विवरण लिखें (हटाने के लिए `clear` लिखें):",
-            parse_mode="Markdown",
-        )
+        await query.edit_message_text("🏛️ *Enter Header Text*\nसंस्थान का नाम/पता लिखें (हटाने के लिए `clear` लिखें):", parse_mode="Markdown")
         return PDF_STATE_EDIT_HEADER
 
     if data == "pdfui:edit_title":
         await query.answer()
-        await query.edit_message_text(
-            "📌 *Enter PDF Title*\nPDF का मुख्य शीर्षक दर्ज करें (क्विज़ का डिफ़ॉल्ट नाम रखने के लिए `auto` लिखें):",
-            parse_mode="Markdown",
-        )
+        await query.edit_message_text("📌 *Enter PDF Title*\nमुख्य शीर्षक लिखें (डिफ़ॉल्ट के लिए `auto` लिखें):", parse_mode="Markdown")
         return PDF_STATE_EDIT_TITLE
 
     if data == "pdfui:edit_subtitle":
         await query.answer()
-        await query.edit_message_text(
-            "📝 *Enter PDF Subtitle*\nसबटाइटल दर्ज करें (डिफ़ॉल्ट Subject/Topic रखने के लिए `auto` लिखें):",
-            parse_mode="Markdown",
-        )
+        await query.edit_message_text("📝 *Enter PDF Subtitle*\nसबटाइटल लिखें (डिफ़ॉल्ट के लिए `auto` लिखें):", parse_mode="Markdown")
         return PDF_STATE_EDIT_SUBTITLE
+
+    if data == "pdfui:edit_footer":
+        await query.answer()
+        await query.edit_message_text("📞 *Enter Footer / Contact Info*\nसंपर्क नंबर/पता लिखें (डिफ़ॉल्ट के लिए `clear` लिखें):", parse_mode="Markdown")
+        return PDF_STATE_EDIT_FOOTER
 
     if data == "pdfui:edit_wm_text":
         await query.answer()
-        await query.edit_message_text(
-            "💧 *Enter Diagonal Watermark Text*\nहर पेज पर तिरछा दिखने वाला वॉटरमार्क टेक्स्ट लिखें:",
-            parse_mode="Markdown",
-        )
+        await query.edit_message_text("💧 *Enter Diagonal Watermark Text*\nवॉटरमार्क टेक्स्ट लिखें:", parse_mode="Markdown")
         return PDF_STATE_EDIT_WATERMARK
 
     if data == "pdfui:edit_logo":
         await query.answer()
-        await query.edit_message_text(
-            "🖼️ *Upload Institute / Brand Logo*\nकृपया PNG या JPG लोगो इमेज भेजें (या हटाने के लिए `clear` लिखें):",
-            parse_mode="Markdown",
-        )
+        await query.edit_message_text("🖼️ *Upload Institute / Brand Logo*\nPNG या JPG लोगो भेजें (हटाने के लिए `clear` लिखें):", parse_mode="Markdown")
         return PDF_STATE_EDIT_LOGO
 
     if data == "pdfui:generate_now":
@@ -1022,6 +1064,12 @@ async def handle_pdf_edit_title(update: Update, context: ContextTypes.DEFAULT_TY
 async def handle_pdf_edit_subtitle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     val = (update.effective_message.text or "").strip()
     context.user_data["pdf_preset_draft"]["subtitle_text"] = "" if val.lower() == "auto" else val
+    return await _return_to_pdf_menu(update, context)
+
+
+async def handle_pdf_edit_footer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    val = (update.effective_message.text or "").strip()
+    context.user_data["pdf_preset_draft"]["footer_text"] = "" if val.lower() == "clear" else val
     return await _return_to_pdf_menu(update, context)
 
 
@@ -1092,21 +1140,12 @@ def build_pdf_studio_handler() -> ConversationHandler:
             CommandHandler("export_pdf", pdf_settings_entry),
         ],
         states={
-            PDF_STATE_MENU: [
-                CallbackQueryHandler(handle_pdf_menu_callback, pattern=r"^pdfui:"),
-            ],
-            PDF_STATE_EDIT_HEADER: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_header),
-            ],
-            PDF_STATE_EDIT_TITLE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_title),
-            ],
-            PDF_STATE_EDIT_SUBTITLE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_subtitle),
-            ],
-            PDF_STATE_EDIT_WATERMARK: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_watermark),
-            ],
+            PDF_STATE_MENU: [CallbackQueryHandler(handle_pdf_menu_callback, pattern=r"^pdfui:")],
+            PDF_STATE_EDIT_HEADER: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_header)],
+            PDF_STATE_EDIT_TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_title)],
+            PDF_STATE_EDIT_SUBTITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_subtitle)],
+            PDF_STATE_EDIT_FOOTER: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_footer)],
+            PDF_STATE_EDIT_WATERMARK: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_watermark)],
             PDF_STATE_EDIT_COLOR: [
                 CallbackQueryHandler(handle_pdf_menu_callback, pattern=r"^pdfui:"),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_color_text),
