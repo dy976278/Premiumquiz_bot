@@ -1,17 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-Live Telegram Poll Quiz Engine & IST Scheduler.
+Live Telegram Poll Quiz Engine & IST Scheduler (`live_quiz_engine.py`).
 Features:
-  - Live persistent countdown message below every poll so timer remains visible even after answering
-  - Instant launch (/start_quiz, /livequiz) & IST scheduled launch (/schedule_quiz, /schedule)
-  - 5-minute pre-quiz alert + Quiz Card + live edited countdown (`3... 2... 1... Let's Go! 🚀`)
-  - 4 Game Modes: Normal, 1-Strike Sudden Death, 3-Lifeline Survival, Fastest Finger First
-  - Owner-only inline controls (`⏸ Pause`, `▶️ Resume`, `⏹ Stop`) + 3-question inactivity auto-pause
-  - Post-quiz:
-      1. Normal Text Ranking in chat (no download needed)
-      2. Customized Branded Explanation PDF in the group
-      3. Standalone Offline Interactive HTML Notes file in the group
-      4. Personal Wrong-Questions Explanation PDF sent privately (DM) to each participant
+  - Continuous visible timer message (`⏳ शेष समय: 15 सेकंड...`) directly below each quiz poll
+    so participants still see the exact countdown even after clicking a poll answer
+  - Automatic scheduled group announcement (5 mins prior + exact start notice) and hands-free auto-start
+  - Owner-only inline controls (`⏸ Pause`, `▶️ Resume`, `⏭ Skip`, `⏹ Stop`) + inactivity auto-pause
+  - Instant plain-text group leaderboard at quiz end (Rank 🥇🥈🥉, Name, Score, Right/Wrong/Skipped, Total Time)
+  - Personal DM revision notes (text + PDF) containing ONLY the participant's wrong/skipped questions
+    (plus a group fallback deep-link button `"📩 अपने गलत प्रश्नों के नोट्स देखें"` if DM isn't started yet)
+  - Group post-quiz Custom Branded Explanation PDF + Self-contained Offline Interactive `.html` file
 """
 
 import asyncio
@@ -69,6 +67,7 @@ class ParticipantState:
     answered_count: int = 0
     answered_q_indices: Set[int] = field(default_factory=set)
     wrong_original_indices: Set[int] = field(default_factory=set)
+    chosen_answers_by_orig: Dict[int, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -163,8 +162,9 @@ def _controller_keyboard(session: ActiveQuizSession) -> InlineKeyboardMarkup:
         if session.paused
         else InlineKeyboardButton("⏸ Pause", callback_data=f"qzctrl:pause:{session.chat_id}")
     )
+    skip_btn = InlineKeyboardButton("⏭ Skip", callback_data=f"qzctrl:skip:{session.chat_id}")
     stop_btn = InlineKeyboardButton("⏹ Stop", callback_data=f"qzctrl:stop:{session.chat_id}")
-    return InlineKeyboardMarkup([[toggle_btn, stop_btn]])
+    return InlineKeyboardMarkup([[toggle_btn, skip_btn, stop_btn]])
 
 
 def _mode_selection_keyboard(setup_token: str) -> InlineKeyboardMarkup:
@@ -271,7 +271,7 @@ async def schedule_quiz_command(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     now_ist = datetime.now(IST)
-    if scheduled_ist <= now_ist + timedelta(seconds=15):
+    if scheduled_ist <= now_ist + timedelta(seconds=10):
         await message.reply_text(
             f"⚠️ शेड्यूल समय भविष्य (IST) का होना चाहिए।\nवर्तमान IST: `{now_ist.strftime('%Y-%m-%d %H:%M:%S')}`",
             parse_mode="Markdown",
@@ -362,7 +362,7 @@ async def handle_mode_selection_callback(update: Update, context: ContextTypes.D
     card_text = _format_quiz_card(quiz_doc, selected_mode, scheduled_str=formatted_time)
     await query.edit_message_text(
         f"✅ *Quiz Scheduled Successfully!*\n\n{card_text}\n"
-        "⏰ स्टार्ट से 5 मिनट पहले ऑटोमैटिक अलर्ट भेजा जाएगा और ठीक समय पर क्विज़ अपने आप शुरू हो जाएगा!",
+        "⏰ स्टार्ट से 5 मिनट पहले अलर्ट भेजा जाएगा और ठीक समय पर बिना किसी बटन के क्विज़ की घोषणा होकर अपने आप शुरू हो जाएगा!",
         parse_mode="Markdown",
     )
 
@@ -381,7 +381,7 @@ def _register_schedule_jobs(
         return
 
     now_ist = datetime.now(IST)
-    run_at = (now_ist + timedelta(seconds=3)) if scheduled_ist <= now_ist else scheduled_ist
+    run_at = (now_ist + timedelta(seconds=2)) if scheduled_ist <= now_ist else scheduled_ist
 
     payload = {
         "schedule_id": schedule_id,
@@ -471,14 +471,29 @@ async def _job_execute_scheduled_quiz(context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     quiz_doc = await db.get_quiz(data["quiz_id"])
-    if quiz_doc:
-        await _launch_quiz_session(
-            context.application, data["chat_id"], data["creator_id"], quiz_doc, data["mode"]
+    if not quiz_doc:
+        return
+
+    # Automatic scheduled start announcement before launching
+    try:
+        await context.bot.send_message(
+            chat_id=data["chat_id"],
+            text=(
+                f"📢 *सूचना:* निर्धारित समय हो गया है! *'{quiz_doc.get('title', data['quiz_id'])}'* "
+                "क्विज़ अभी शुरू होने जा रहा है—सभी प्रतिभागी तैयार हो जाएँ!"
+            ),
+            parse_mode="Markdown",
         )
+    except TelegramError:
+        pass
+
+    await _launch_quiz_session(
+        context.application, data["chat_id"], data["creator_id"], quiz_doc, data["mode"]
+    )
 
 
 # -----------------------------------------------------------------------------
-# Live Quiz Session Launcher + Persistent Visible Countdown Timer
+# Live Quiz Session Launcher + Continuous Visible Countdown Timer
 # -----------------------------------------------------------------------------
 async def _launch_quiz_session(
     application: Application,
@@ -539,14 +554,16 @@ async def _launch_quiz_session(
         ACTIVE_SESSIONS.pop(chat_id, None)
 
 
-def _render_timer_bar(remaining: int, total: int, answered_count: int) -> str:
-    """Visual countdown bar that remains visible even after a participant clicks a poll option."""
+def _render_timer_text(remaining: int, total: int, answered_count: int) -> str:
+    """Continuous countdown message shown below the poll even after a user clicks an option."""
+    if remaining <= 0:
+        return f"⏰ *00 सेकंड — समय समाप्त!*  |  👥 कुल उत्तर: {answered_count}"
     ratio = max(0.0, min(1.0, remaining / max(1, total)))
     filled = int(round(ratio * 10))
     bar = ("🟩" * filled) + ("⬜" * (10 - filled))
     return (
-        f"⏱️ *Time Left:* `{remaining}s` / {total}s  {bar}\n"
-        f"👥 *Responses:* {answered_count}"
+        f"⏳ *शेष समय: {remaining:02d} सेकंड...* {bar}\n"
+        f"👥 उत्तर दे चुके प्रतिभागी: *{answered_count}*"
     )
 
 
@@ -595,13 +612,11 @@ async def _post_next_question(application: Application, session: ActiveQuizSessi
     session.current_q_start_ts = time.monotonic()
     POLL_TO_CHAT[poll_id] = session.chat_id
 
-    # Post a persistent visible live timer message directly below the poll
-    # so even after a user clicks an option (which hides Telegram's native poll clock),
-    # the live countdown remains clearly visible on screen.
+    # Send continuous live timer message right below the poll
     try:
         timer_msg = await application.bot.send_message(
             chat_id=session.chat_id,
-            text=_render_timer_bar(session.timer, session.timer, 0),
+            text=_render_timer_text(session.timer, session.timer, 0),
             parse_mode="Markdown",
         )
         session.current_timer_message_id = timer_msg.message_id
@@ -609,15 +624,14 @@ async def _post_next_question(application: Application, session: ActiveQuizSessi
         session.current_timer_message_id = None
 
     if application.job_queue:
-        # Repeating 2-second ticker to update the visible countdown bar
+        # Update visible timer every 3 seconds until 00 सेकंड — समय समाप्त!
         application.job_queue.run_repeating(
             callback=_job_tick_visible_timer,
-            interval=2.0,
-            first=2.0,
+            interval=3.0,
+            first=3.0,
             data={"chat_id": session.chat_id, "session_id": session.session_id, "q_index": session.current_index},
             name=f"live_quiz_{session.chat_id}_tick_{session.current_index}",
         )
-        # Question expiry job
         application.job_queue.run_once(
             callback=_job_on_question_timeout,
             when=session.timer + 0.5,
@@ -627,7 +641,6 @@ async def _post_next_question(application: Application, session: ActiveQuizSessi
 
 
 async def _job_tick_visible_timer(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Updates the live countdown message below the poll every 2 seconds."""
     data = context.job.data or {}
     chat_id = data["chat_id"]
     session = ACTIVE_SESSIONS.get(chat_id)
@@ -650,7 +663,7 @@ async def _job_tick_visible_timer(context: ContextTypes.DEFAULT_TYPE) -> None:
         await context.bot.edit_message_text(
             chat_id=chat_id,
             message_id=session.current_timer_message_id,
-            text=_render_timer_bar(remaining, session.timer, len(session.current_q_answered_users)),
+            text=_render_timer_text(remaining, session.timer, len(session.current_q_answered_users)),
             parse_mode="Markdown",
         )
     except BadRequest:
@@ -707,6 +720,8 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     p_state.answered_count += 1
     p_state.total_response_time += elapsed
+    if 0 <= chosen_option < len(q_item["options"]):
+        p_state.chosen_answers_by_orig[orig_q_idx] = q_item["options"][chosen_option]
 
     if is_correct:
         p_state.correct_count += 1
@@ -763,7 +778,6 @@ async def _job_on_question_timeout(context: ContextTypes.DEFAULT_TYPE) -> None:
     if session.current_index != q_idx:
         return
 
-    # Stop ticker job & clean up timer message
     if context.application.job_queue:
         for job in context.application.job_queue.get_jobs_by_name(f"live_quiz_{chat_id}_tick_{q_idx}"):
             job.schedule_removal()
@@ -773,7 +787,7 @@ async def _job_on_question_timeout(context: ContextTypes.DEFAULT_TYPE) -> None:
             await context.bot.edit_message_text(
                 chat_id=chat_id,
                 message_id=session.current_timer_message_id,
-                text=f"⏱️ *Time's Up!* (`0s`) • 👥 *Responses:* {len(session.current_q_answered_users)}",
+                text=_render_timer_text(0, session.timer, len(session.current_q_answered_users)),
                 parse_mode="Markdown",
             )
         except BadRequest:
@@ -894,6 +908,17 @@ async def handle_controller_callback(update: Update, context: ContextTypes.DEFAU
         await context.bot.send_message(chat_id=chat_id, text="▶️ *Quiz Resumed!*", parse_mode="Markdown")
         await _post_next_question(context.application, session)
 
+    elif action == "skip":
+        _clear_chat_jobs(context.application.job_queue, chat_id)
+        if session.current_poll_id:
+            POLL_TO_CHAT.pop(session.current_poll_id, None)
+            session.current_poll_id = None
+        session.paused = False
+        session.current_index += 1
+        await query.answer("⏭ Question Skipped!")
+        await context.bot.send_message(chat_id=chat_id, text="⏭ *Question Skipped by Host.*", parse_mode="Markdown")
+        await _post_next_question(context.application, session)
+
     elif action == "stop":
         session.stopped = True
         _clear_chat_jobs(context.application.job_queue, chat_id)
@@ -933,12 +958,48 @@ async def handle_report_question_callback(update: Update, context: ContextTypes.
     await query.answer("✅ प्रश्न की रिपोर्ट दर्ज कर ली गई है!", show_alert=True)
 
 
+def _format_personal_dm_revision_text(
+    session_title: str,
+    quiz_id: str,
+    raw_questions: List[Dict[str, Any]],
+    wrong_indices: List[int],
+    chosen_map: Dict[int, str],
+) -> str:
+    """Build crisp plain-text/Markdown personalized revision notes for DM."""
+    letters = ["A", "B", "C", "D"]
+    lines = [
+        "📩 *PERSONAL WRONG-QUESTIONS REVISION NOTES*",
+        f"📌 *Quiz:* {session_title} (`{quiz_id}`)",
+        f"🎯 *Total Wrong / Skipped:* {len(wrong_indices)}",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+    ]
+    for count, orig_idx in enumerate(wrong_indices[:15], start=1):
+        if orig_idx < 0 or orig_idx >= len(raw_questions):
+            continue
+        q = raw_questions[orig_idx]
+        opts = q.get("options", [])[:4]
+        c_idx = int(q.get("correct_index", 0))
+        c_idx = c_idx if 0 <= c_idx < len(opts) else 0
+        user_choice = chosen_map.get(orig_idx, "⏭️ Skipped (उत्तर नहीं दिया)")
+        exp = str(q.get("explanation", "") or "No explanation provided.").strip()
+
+        lines.append(
+            f"*{count}. {q.get('question', '').strip()}*\n"
+            f"   ❌ *आपका उत्तर:* {user_choice}\n"
+            f"   ✅ *सही उत्तर:* ({letters[c_idx]}) {opts[c_idx]}\n"
+            f"   💡 *व्याख्या:* {exp}\n"
+        )
+    if len(wrong_indices) > 15:
+        lines.append(f"_(सभी {len(wrong_indices)} गलत प्रश्नों की पूरी सूची संलग्न PDF में दी गई है)_")
+    return "\n".join(lines)[:4000]
+
+
 # -----------------------------------------------------------------------------
 # End-of-Quiz Finalization:
-#   1. Normal Text Ranking in Group (No Download Needed)
-#   2. Customized Explanation Notes PDF in Group
-#   3. Standalone Interactive HTML Notes File in Group
-#   4. Personal Wrong-Questions Explanation PDF sent privately (DM) to each member
+#   1. Instant Plain-Text Group Ranking (Rank 🥇🥈🥉, Score, Right/Wrong/Skipped, Total Time)
+#   2. Personal DM Wrong-Question Revision Notes + Fallback Deep-Link Button in Group
+#   3. Custom Branded Group Explanation PDF
+#   4. Self-Contained Interactive Offline HTML Practice & Revision File in Group
 # -----------------------------------------------------------------------------
 async def _finalize_quiz_session(application: Application, session: ActiveQuizSession) -> None:
     ACTIVE_SESSIONS.pop(session.chat_id, None)
@@ -976,9 +1037,12 @@ async def _finalize_quiz_session(application: Application, session: ActiveQuizSe
     leaderboard_rows: List[Dict[str, Any]] = []
     now_utc = datetime.now(timezone.utc)
     participant_wrong_map: Dict[int, List[int]] = {}
+    participant_chosen_map: Dict[int, Dict[int, str]] = {}
 
     for p in session.participants.values():
+        skipped_count = max(0, total_attempted_qs - (p.correct_count + p.wrong_count))
         accuracy = round((p.correct_count / total_attempted_qs) * 100.0, 2)
+        total_time_sec = round(p.total_response_time, 1)
         avg_time = round(p.total_response_time / max(1, p.answered_count), 2)
 
         unanswered_orig = all_presented_orig_indices - {
@@ -988,6 +1052,7 @@ async def _finalize_quiz_session(application: Application, session: ActiveQuizSe
         }
         wrong_list = sorted(p.wrong_original_indices | unanswered_orig)
         participant_wrong_map[p.user_id] = wrong_list
+        participant_chosen_map[p.user_id] = p.chosen_answers_by_orig
 
         result_doc = {
             "user_id": p.user_id,
@@ -996,8 +1061,10 @@ async def _finalize_quiz_session(application: Application, session: ActiveQuizSe
             "score": round(p.score, 2),
             "accuracy": accuracy,
             "avg_time": avg_time,
+            "total_time": total_time_sec,
             "correct_count": p.correct_count,
             "wrong_count": p.wrong_count,
+            "skipped_count": skipped_count,
             "total_questions": total_attempted_qs,
             "mode": session.mode,
             "timestamp": now_utc,
@@ -1006,14 +1073,14 @@ async def _finalize_quiz_session(application: Application, session: ActiveQuizSe
         await db.upsert_wrong_questions(user_id=p.user_id, quiz_id=session.quiz_id, wrong_indices=wrong_list)
         leaderboard_rows.append(result_doc)
 
-    leaderboard_rows.sort(key=lambda r: (-r["score"], -r["accuracy"], r["avg_time"]))
+    leaderboard_rows.sort(key=lambda r: (-r["score"], -r["accuracy"], r["total_time"]))
     for rank_idx, row in enumerate(leaderboard_rows, start=1):
         row["rank"] = rank_idx
 
-    # 1. Normal Text Ranking in Chat (Zero Download Required)
+    # 1. Instant Plain-Text Group Ranking (No Download Required)
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
     ranking_lines = [
-        "🏁 *QUIZ COMPLETED — LIVE RANKING* 🏁",
+        "🏁 *QUIZ COMPLETED — FINAL LEADERBOARD* 🏁",
         f"📌 *{session.title}* (`{session.quiz_id}`)",
         f"🎮 *Mode:* {MODE_LABELS.get(session.mode, session.mode)} | ❓ *Questions:* {total_attempted_qs}",
         "━━━━━━━━━━━━━━━━━━━━━━",
@@ -1021,29 +1088,78 @@ async def _finalize_quiz_session(application: Application, session: ActiveQuizSe
     for row in leaderboard_rows:
         badge = medals.get(row["rank"], f"#{row['rank']}")
         ranking_lines.append(
-            f"{badge} *{row['user_name']}* — `{row['score']}` pts | "
-            f"✅ {row['correct_count']} | ❌ {row['wrong_count']} | 🎯 {row['accuracy']}% | ⏱️ {row['avg_time']}s"
+            f"{badge} *{row['user_name']}* — Score: `{row['score']}` | "
+            f"✅ {row['correct_count']} | ❌ {row['wrong_count']} | ⏭️ {row['skipped_count']} | "
+            f"⏱️ {row['total_time']}s"
         )
     ranking_lines.append("━━━━━━━━━━━━━━━━━━━━━━")
-    ranking_lines.append("📄 नीचे पूरे क्विज़ की **Custom Explanation PDF** और **Offline HTML Notes** भेजी जा रही है 👇")
+
+    # Add deep-link fallback button so members who haven't started the bot in DM can fetch their wrong notes with 1 click
+    bot_username = getattr(application.bot, "username", "") or ""
+    deep_link_kb = None
+    if bot_username:
+        deep_link_url = f"https://t.me/{bot_username}?start=wrong_{session.quiz_id}"
+        deep_link_kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("📩 अपने गलत प्रश्नों के नोट्स देखें", url=deep_link_url)]]
+        )
 
     try:
         await application.bot.send_message(
             chat_id=session.chat_id,
             text="\n".join(ranking_lines),
             parse_mode="Markdown",
+            reply_markup=deep_link_kb,
         )
     except TelegramError as exc:
-        logger.warning("Failed sending text ranking: %s", exc)
+        logger.warning("Failed sending plain-text group ranking: %s", exc)
 
-    # 2 & 3. Group Custom Explanation PDF + Group Interactive HTML Notes
+    # 2. Send Personal DM Revision Notes (Text + PDF) to each participant
+    quiz_doc = await db.get_quiz(session.quiz_id) or {}
+    raw_questions = quiz_doc.get("questions", [])
+    quiz_custom_branding = quiz_doc.get("pdf_branding") or None
+
     try:
         from generators import generate_custom_pdf, generate_interactive_html
 
-        # Send Customized Branded Explanation PDF in the Group
+        for uid, wrong_indices in participant_wrong_map.items():
+            if not wrong_indices:
+                continue
+            try:
+                dm_text = _format_personal_dm_revision_text(
+                    session_title=session.title,
+                    quiz_id=session.quiz_id,
+                    raw_questions=raw_questions,
+                    wrong_indices=wrong_indices,
+                    chosen_map=participant_chosen_map.get(uid, {}),
+                )
+                await application.bot.send_message(chat_id=uid, text=dm_text, parse_mode="Markdown")
+
+                rev_pdf, rev_fname, rev_cnt = await generate_custom_pdf(
+                    quiz_id=session.quiz_id,
+                    operator_id=session.creator_id,
+                    override_preset=quiz_custom_branding,
+                    user_wrong_only=True,
+                    user_id=uid,
+                )
+                await application.bot.send_document(
+                    chat_id=uid,
+                    document=io.BytesIO(rev_pdf),
+                    filename=rev_fname,
+                    caption=f"📝 *Personal Wrong-Questions PDF:* `{session.quiz_id}` ({rev_cnt} Qs)",
+                    parse_mode="Markdown",
+                )
+                await asyncio.sleep(0.25)
+            except (Forbidden, BadRequest):
+                # User hasn't opened DM yet; they can click the deep-link button posted in the group
+                logger.info("User %s has not initiated DM; deep-link button provided in group.", uid)
+            except Exception as dm_exc:
+                logger.warning("Failed sending DM revision notes to %s: %s", uid, dm_exc)
+
+        # 3. Custom Branded Group Explanation PDF
         pdf_bytes, pdf_filename, q_cnt = await generate_custom_pdf(
             quiz_id=session.quiz_id,
             operator_id=session.creator_id,
+            override_preset=quiz_custom_branding,
         )
         await application.bot.send_document(
             chat_id=session.chat_id,
@@ -1053,50 +1169,22 @@ async def _finalize_quiz_session(application: Application, session: ActiveQuizSe
             parse_mode="Markdown",
         )
 
-        # Send Standalone Offline HTML Notes right after the PDF in the Group
+        # 4. Self-Contained Offline Interactive HTML Practice & Revision File in Group
         html_bytes, html_filename = await generate_interactive_html(
             quiz_id=session.quiz_id,
             operator_id=session.creator_id,
+            override_preset=quiz_custom_branding,
         )
         await application.bot.send_document(
             chat_id=session.chat_id,
             document=io.BytesIO(html_bytes),
             filename=html_filename,
             caption=(
-                f"🌐 *Interactive Offline HTML Notes:* {session.title}\n"
-                "_(इसे मोबाइल ब्राउज़र में खोलकर बिना इंटरनेट के प्रश्नों की प्रैक्टिस और व्याख्या पढ़ें)_"
+                f"🌐 *Interactive Offline Practice & Revision HTML:* {session.title}\n"
+                "_(किसी भी ब्राउज़र में बिना इंटरनेट खोलकर क्लिक-टू-चेक प्रैक्टिस, लाइव स्कोर और व्याख्या देखें)_"
             ),
             parse_mode="Markdown",
         )
-
-        # 4. Send Personal Wrong-Questions Explanation PDF privately (DM) to each member
-        for uid, wrong_indices in participant_wrong_map.items():
-            if not wrong_indices:
-                continue
-            try:
-                rev_pdf, rev_fname, rev_cnt = await generate_custom_pdf(
-                    quiz_id=session.quiz_id,
-                    operator_id=session.creator_id,
-                    user_wrong_only=True,
-                    user_id=uid,
-                )
-                await application.bot.send_document(
-                    chat_id=uid,
-                    document=io.BytesIO(rev_pdf),
-                    filename=rev_fname,
-                    caption=(
-                        f"📝 *Personal Wrong-Questions Revision Notes*\n"
-                        f"📌 क्विज़: *{session.title}* (`{session.quiz_id}`)\n"
-                        f"🎯 इसमें केवल आपके द्वारा गलत किए गए या छोड़े गए *{rev_cnt}* प्रश्न और उनकी पूरी व्याख्या दी गई है।"
-                    ),
-                    parse_mode="Markdown",
-                )
-                await asyncio.sleep(0.3)
-            except (Forbidden, BadRequest):
-                # Participant hasn't started the bot in private chat yet
-                logger.info("User %s has not started bot in DM; personal PDF available via /retest.", uid)
-            except Exception as dm_exc:
-                logger.warning("Could not send personal wrong PDF to user %s: %s", uid, dm_exc)
 
     except Exception as exc:
         logger.exception("Error generating post-quiz PDF/HTML files: %s", exc)
