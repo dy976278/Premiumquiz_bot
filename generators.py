@@ -1,23 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 Visual Scorecard, Top-3 Winner Certificates, Granular Hex-Branded Custom PDF Generator,
-and 3-Mode Self-Contained Interactive Offline HTML WebApp Generator (`generators.py`).
-
-Features:
-  - 3 Explanation PDF Layout Types:
-      * Type 1 (`type_1`): Answer Highlight Only (compact revision sheet, no explanations)
-      * Type 2 (`type_2`): Explanation Just Below Answer (Q + Options + Highlighted Answer + Exp)
-      * Type 3 (`type_3`): Test Series / Mock Paper Style (Part 1: Questions only; Part 2: Answer Key + Exp)
-  - Per-Element Color Customization (Preset Swatches OR Custom 6-digit Hex Codes):
-      * Header Color (`header_hex`)
-      * Title Color (`title_hex`)
-      * Footer Color (`footer_hex`)
-      * Watermark Opacity & Tint (`watermark_hex`, `watermark_opacity`)
-      * Correct Answer Highlight Color (`highlight_hex`)
-  - 3-Mode Offline Interactive HTML File (`localStorage` persisted):
-      * Mode 1: CBT Exam Mode (Timer, Question Palette, Mark for Review, Negative Marking, Scorecard)
-      * Mode 2: Practice Mode (Instant Green/Red option feedback + immediate explanation reveal)
-      * Mode 3: Wrong-Only Retest Mode (Auto-filters & drills only wrong/skipped questions until mastered)
+Interactive `/branding` Studio (`brand_*` callbacks + `/color-picker` WebApp data),
+and 3-Mode Self-Contained Offline HTML WebApp Generator (`generators.py`).
 """
 
 import asyncio
@@ -35,7 +20,7 @@ from zoneinfo import ZoneInfo
 import aiohttp
 from fpdf import FPDF
 from PIL import Image, ImageDraw, ImageFont
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update, WebAppInfo
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -46,7 +31,8 @@ from telegram.ext import (
     filters,
 )
 
-from auth import operator_only
+from auth import is_authorized, operator_only
+from config import config
 from database import db
 
 logger = logging.getLogger("quiz_bot.generators")
@@ -75,33 +61,31 @@ FONT_LATIN_PATH = os.path.join(FONTS_DIR, "NotoSans-Regular.ttf")
 FONT_EMOJI_PATH = os.path.join(FONTS_DIR, "NotoEmoji-Regular.ttf")
 
 (
-    PDF_STATE_MENU,
-    PDF_STATE_EDIT_HEADER,
-    PDF_STATE_EDIT_TITLE,
-    PDF_STATE_EDIT_SUBTITLE,
-    PDF_STATE_EDIT_WATERMARK,
-    PDF_STATE_EDIT_FOOTER,
-    PDF_STATE_EDIT_LOGO,
-    PDF_STATE_EDIT_COLOR,
-    PDF_STATE_EDIT_WM_OPACITY,
-) = range(100, 109)
+    BRAND_STATE_MENU,
+    BRAND_STATE_EDIT_HEADER,
+    BRAND_STATE_EDIT_TITLE,
+    BRAND_STATE_EDIT_SUBTITLE,
+    BRAND_STATE_EDIT_WATERMARK,
+    BRAND_STATE_EDIT_FOOTER,
+    BRAND_STATE_EDIT_LOGO,
+    BRAND_STATE_EDIT_COLOR,
+) = range(100, 108)
 
 LAYOUT_LABELS: Dict[str, str] = {
     "type_1": "Type 1: Answer Highlight Only (Compact)",
     "type_2": "Type 2: Explanation Just Below Answer",
     "type_3": "Type 3: Test Series / Mock Paper Style",
-    # Backward compatibility aliases
     "layout_1": "Type 3: Test Series / Mock Paper Style",
     "layout_2": "Type 1: Answer Highlight Only (Compact)",
     "layout_3": "Type 2: Explanation Just Below Answer",
 }
 
 COLOR_TARGET_LABELS: Dict[str, str] = {
-    "header_hex": "Header Banner Color",
-    "title_hex": "Quiz Title & Heading Color",
-    "footer_hex": "Footer Bar & Text Color",
-    "watermark_hex": "Watermark Tint Color",
-    "highlight_hex": "Correct Answer Highlight Color",
+    "header_color": "Header Banner Color",
+    "title_color": "Quiz Title & Heading Color",
+    "footer_color": "Footer Bar & Text Color",
+    "wm_color": "Watermark Tint Color",
+    "highlight_color": "Correct Answer Highlight Color",
 }
 
 
@@ -118,16 +102,34 @@ def _normalize_layout_code(raw_mode: str) -> str:
 
 
 def _hydrate_branding_defaults(preset: Dict[str, Any]) -> Dict[str, Any]:
-    """Ensure all granular color & layout fields exist with sensible defaults."""
-    hydrated = dict(preset or {})
-    hydrated["layout_mode"] = _normalize_layout_code(hydrated.get("layout_mode", "type_2"))
-    hydrated.setdefault("header_hex", "#1E3A8A")
-    hydrated.setdefault("title_hex", "#0F172A")
-    hydrated.setdefault("footer_hex", "#475569")
-    hydrated.setdefault("watermark_hex", "#64748B")
-    hydrated.setdefault("watermark_opacity", 0.10)
-    hydrated.setdefault("highlight_hex", "#16A34A")
-    return hydrated
+    """Normalize both legacy (`*_hex`) and unified (`*_color`, `wm_opacity`) schema keys."""
+    p = dict(preset or {})
+    p["layout_mode"] = _normalize_layout_code(p.get("layout_mode", "type_2"))
+
+    # Sync legacy *_hex and canonical *_color keys seamlessly
+    p["header_color"] = p.get("header_color") or p.get("header_hex") or "#1E3A8A"
+    p["title_color"] = p.get("title_color") or p.get("title_hex") or "#0F172A"
+    p["footer_color"] = p.get("footer_color") or p.get("footer_hex") or "#475569"
+    p["wm_color"] = p.get("wm_color") or p.get("watermark_hex") or "#64748B"
+    p["highlight_color"] = p.get("highlight_color") or p.get("highlight_hex") or "#16A34A"
+
+    p["header_hex"] = p["header_color"]
+    p["title_hex"] = p["title_color"]
+    p["footer_hex"] = p["footer_color"]
+    p["watermark_hex"] = p["wm_color"]
+    p["highlight_hex"] = p["highlight_color"]
+
+    raw_op = p.get("wm_opacity", p.get("watermark_opacity", 0.10))
+    try:
+        op = float(raw_op)
+        if op > 1.0:
+            op = op / 100.0
+        op = max(0.03, min(0.40, op))
+    except (ValueError, TypeError):
+        op = 0.10
+    p["wm_opacity"] = op
+    p["watermark_opacity"] = op
+    return p
 
 
 async def ensure_fonts() -> Dict[str, str]:
@@ -190,7 +192,7 @@ def hex_to_rgb(hex_color: str, default: Tuple[int, int, int] = (30, 58, 138)) ->
     return (int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
 
 
-def _lighten_rgb(rgb: Tuple[int, int, int], factor: float = 0.86) -> Tuple[int, int, int]:
+def _lighten_rgb(rgb: Tuple[int, int, int], factor: float = 0.87) -> Tuple[int, int, int]:
     r, g, b = rgb
     return (
         int(r + (255 - r) * factor),
@@ -375,17 +377,12 @@ class CustomQuizPDF(FPDF):
         self.preset = _hydrate_branding_defaults(preset)
         self.quiz_meta = quiz_meta
 
-        self.header_rgb = hex_to_rgb(self.preset["header_hex"], (30, 58, 138))
-        self.title_rgb = hex_to_rgb(self.preset["title_hex"], (15, 23, 42))
-        self.footer_rgb = hex_to_rgb(self.preset["footer_hex"], (71, 85, 105))
-        self.wm_rgb = hex_to_rgb(self.preset["watermark_hex"], (100, 116, 139))
-        self.highlight_rgb = hex_to_rgb(self.preset["highlight_hex"], (22, 163, 74))
-
-        try:
-            op = float(self.preset.get("watermark_opacity", 0.10))
-            self.wm_opacity = max(0.03, min(0.35, op))
-        except (ValueError, TypeError):
-            self.wm_opacity = 0.10
+        self.header_rgb = hex_to_rgb(self.preset["header_color"], (30, 58, 138))
+        self.title_rgb = hex_to_rgb(self.preset["title_color"], (15, 23, 42))
+        self.footer_rgb = hex_to_rgb(self.preset["footer_color"], (71, 85, 105))
+        self.wm_rgb = hex_to_rgb(self.preset["wm_color"], (100, 116, 139))
+        self.highlight_rgb = hex_to_rgb(self.preset["highlight_color"], (22, 163, 74))
+        self.wm_opacity = float(self.preset["wm_opacity"])
 
         self.set_auto_page_break(auto=True, margin=18)
 
@@ -403,7 +400,6 @@ class CustomQuizPDF(FPDF):
         self.primary_font = "NotoDeva" if "notodeva" in self.fonts else "NotoSans"
 
     def header(self) -> None:
-        # 1. Diagonal Watermark with custom opacity & tint
         if self.preset.get("watermark_enabled") and self.preset.get("watermark_text"):
             wm_text = str(self.preset["watermark_text"]).strip()[:48]
             if wm_text:
@@ -419,7 +415,6 @@ class CustomQuizPDF(FPDF):
         logo_path = str(self.preset.get("logo_path", "") or "").strip()
 
         if self.page_no() == 1:
-            # Top Header Banner in user's chosen `header_hex`
             banner_top = 8
             banner_height = 22 if (logo_path and os.path.exists(logo_path)) else 15
             self.set_fill_color(hr, hg, hb)
@@ -498,8 +493,8 @@ def _build_pdf_bytes_sync(
     pdf.add_page()
 
     layout_type = hydrated["layout_mode"]  # `type_1`, `type_2`, or `type_3`
-    r, g, b = hex_to_rgb(hydrated["highlight_hex"], (22, 163, 74))
-    tr, tg, tb = hex_to_rgb(hydrated["title_hex"], (15, 23, 42))
+    r, g, b = hex_to_rgb(hydrated["highlight_color"], (22, 163, 74))
+    tr, tg, tb = hex_to_rgb(hydrated["title_color"], (15, 23, 42))
     soft_highlight = _lighten_rgb((r, g, b), 0.87)
     opt_letters = ["A", "B", "C", "D"]
 
@@ -566,7 +561,7 @@ def _build_pdf_bytes_sync(
                 pdf.multi_cell(w=178, h=5.4, text=f"💡 व्याख्या / Explanation: {explanation}")
             pdf.ln(3.5)
 
-    # PART 2 for TYPE 3 (Test Series / Mock Paper Style): Answer Key + Detailed Explanations at End
+    # PART 2 for TYPE 3 (Test Series / Mock Paper Style): Answer Key + Full Explanations at End
     if layout_type == "type_3":
         pdf.add_page()
         pdf.set_x(14)
@@ -647,7 +642,7 @@ async def generate_custom_pdf(
             raise ValueError("No matching revision questions found.")
         base_preset = dict(base_preset)
         base_preset["title_text"] = f"Personal Wrong-Only Revision — {quiz_doc.get('title', quiz_id)}"
-        base_preset["layout_mode"] = "type_2"  # Always show Explanation Just Below Answer for personal revision
+        base_preset["layout_mode"] = "type_2"
         filename_suffix = f"Wrong_Only_Revision_{user_id}"
 
     pdf_bytes = await asyncio.to_thread(_build_pdf_bytes_sync, quiz_doc, selected_questions, base_preset)
@@ -663,14 +658,6 @@ async def generate_interactive_html(
     operator_id: int,
     override_preset: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bytes, str]:
-    """
-    Build a complete, self-contained single-file offline HTML web app with a top mode switcher
-    and `localStorage` tracking:
-      - Mode 1: CBT Exam Mode (Timer, Question Palette, Mark for Review, Negative Marking, Scorecard)
-      - Mode 2: Practice Mode (Instant Green/Red highlight + immediate explanation reveal)
-      - Mode 3: Wrong-Only Retest Mode (Auto-filters & loads only wrong/skipped questions from
-                previous attempts on this HTML file until mastered)
-    """
     quiz_doc = await db.get_quiz(quiz_id)
     if not quiz_doc:
         raise ValueError(f"Quiz '{quiz_id}' not found.")
@@ -682,9 +669,9 @@ async def generate_interactive_html(
         preset.update(override_preset)
     preset = _hydrate_branding_defaults(preset)
 
-    header_hex = preset["header_hex"]
-    highlight_hex = preset["highlight_hex"]
-    footer_hex = preset["footer_hex"]
+    header_hex = preset["header_color"]
+    highlight_hex = preset["highlight_color"]
+    footer_hex = preset["footer_color"]
     header_text = html.escape(str(preset.get("header_text") or "Smart Quiz & CBT Studio"))
     raw_title = str(preset.get("title_text") or quiz_doc.get("title") or quiz_id)
     title_text = html.escape(raw_title)
@@ -757,7 +744,6 @@ async def generate_interactive_html(
       padding: 1px 7px; font-size: 11px; margin-left: 4px;
     }}
 
-    /* CBT Exam Layout */
     .cbt-grid {{ display: grid; grid-template-columns: 1fr 270px; gap: 14px; }}
     @media (max-width: 760px) {{ .cbt-grid {{ grid-template-columns: 1fr; }} }}
     .card {{
@@ -861,8 +847,8 @@ async def generate_interactive_html(
     let cbtTimerInterval = null;
     let cbtSecondsLeft = ALL_QUESTIONS.length * TIMER_PER_Q;
     let cbtIdx = 0;
-    let cbtAnswers = {{}};   // qId -> chosenOptIdx
-    let cbtReview = {{}};    // qId -> bool
+    let cbtAnswers = {{}};
+    let cbtReview = {{}};
     let cbtSubmitted = false;
 
     function getWrongIds() {{
@@ -920,9 +906,6 @@ async def generate_interactive_html(
       }}
     }}
 
-    // -------------------------------------------------------------------------
-    // MODE 1: CBT EXAM MODE
-    // -------------------------------------------------------------------------
     function startCbtTimer() {{
       if (cbtSubmitted) return;
       cbtTimerInterval = setInterval(() => {{
@@ -1007,21 +990,9 @@ async def generate_interactive_html(
       `;
     }}
 
-    function selectCbtOption(qId, optIdx) {{
-      cbtAnswers[qId] = optIdx;
-      renderCbtView();
-    }}
-
-    function clearCbtResponse(qId) {{
-      delete cbtAnswers[qId];
-      renderCbtView();
-    }}
-
-    function toggleReview(qId) {{
-      cbtReview[qId] = !cbtReview[qId];
-      renderCbtView();
-    }}
-
+    function selectCbtOption(qId, optIdx) {{ cbtAnswers[qId] = optIdx; renderCbtView(); }}
+    function clearCbtResponse(qId) {{ delete cbtAnswers[qId]; renderCbtView(); }}
+    function toggleReview(qId) {{ cbtReview[qId] = !cbtReview[qId]; renderCbtView(); }}
     function jumpCbt(i) {{ cbtIdx = i; renderCbtView(); }}
     function prevCbt() {{ if (cbtIdx > 0) {{ cbtIdx--; renderCbtView(); }} }}
     function nextCbt() {{ if (cbtIdx < ALL_QUESTIONS.length - 1) {{ cbtIdx++; renderCbtView(); }} }}
@@ -1103,9 +1074,6 @@ async def generate_interactive_html(
       startCbtTimer();
     }}
 
-    // -------------------------------------------------------------------------
-    // MODE 2: PRACTICE MODE (Instant Feedback + Immediate Explanation Reveal)
-    // -------------------------------------------------------------------------
     function renderPracticeList(qList, headingText) {{
       const root = document.getElementById("appRoot");
       const cards = qList.map((q, i) => `
@@ -1171,9 +1139,6 @@ async def generate_interactive_html(
       }});
     }}
 
-    // -------------------------------------------------------------------------
-    // MODE 3: WRONG-ONLY RETEST MODE (Drills Weak Questions Until Mastered)
-    // -------------------------------------------------------------------------
     function renderWrongRetestView(weakQs) {{
       const root = document.getElementById("appRoot");
       if (!weakQs.length) {{
@@ -1226,7 +1191,6 @@ async def generate_interactive_html(
         .replace(/"/g, "&quot;");
     }}
 
-    // Initialize
     updateWrongBadge();
     switchMode("cbt");
   </script>
@@ -1238,11 +1202,11 @@ async def generate_interactive_html(
 
 
 # -----------------------------------------------------------------------------
-# 5. Interactive Telegram PDF Customization Studio (`/branding`, `/pdf_settings`, `/export_pdf`)
+# 5. Interactive `/branding` Studio (`brand_*` Unified Callback Prefix + Visual Color Picker)
 # -----------------------------------------------------------------------------
 def _format_preset_dashboard(preset: Dict[str, Any], target_quiz_id: Optional[str] = None) -> str:
     p = _hydrate_branding_defaults(preset)
-    wm_status = f"ON ✅ (Opacity: {int(float(p['watermark_opacity']) * 100)}%)" if p.get("watermark_enabled") else "OFF ❌"
+    wm_status = f"ON ✅ (Opacity: {int(float(p['wm_opacity']) * 100)}%)" if p.get("watermark_enabled") else "OFF ❌"
     wm_text = p.get("watermark_text") or "(Not Set)"
     logo_status = "Uploaded ✅" if (p.get("logo_path") and os.path.exists(p["logo_path"])) else "None"
     layout_name = LAYOUT_LABELS.get(p["layout_mode"], "Type 2: Explanation Just Below Answer")
@@ -1255,16 +1219,16 @@ def _format_preset_dashboard(preset: Dict[str, Any], target_quiz_id: Optional[st
         lines.append(f"🎯 *Target Quiz ID:* `{target_quiz_id}`")
     lines.extend(
         [
-            f"🏛️ *Header Text:* {p.get('header_text') or '(None)'} (`{p['header_hex']}`)",
-            f"📌 *PDF Title:* {p.get('title_text') or '(Auto Quiz Title)'} (`{p['title_hex']}`)",
+            f"🏛️ *Header Text:* {p.get('header_text') or '(None)'} (`{p['header_color']}`)",
+            f"📌 *PDF Title:* {p.get('title_text') or '(Auto Quiz Title)'} (`{p['title_color']}`)",
             f"📝 *Subtitle:* {p.get('subtitle_text') or '(Auto Subject/Topic)'}",
-            f"📞 *Footer Text:* {p.get('footer_text') or '(Auto Date)'} (`{p['footer_hex']}`)",
-            f"💧 *Watermark:* {wm_status} — `{wm_text}` (`{p['watermark_hex']}`)",
-            f"✅ *Right Answer Highlight Color:* `{p['highlight_hex']}`",
+            f"📞 *Footer Text:* {p.get('footer_text') or '(Auto Date)'} (`{p['footer_color']}`)",
+            f"💧 *Watermark:* {wm_status} — `{wm_text}` (`{p['wm_color']}`)",
+            f"✅ *Right Answer Highlight:* `{p['highlight_color']}`",
             f"🖼️ *Logo Image:* {logo_status}",
             f"📐 *PDF Layout Type:* {layout_name}",
             "━━━━━━━━━━━━━━━━━━━━━━",
-            "नीचे दिए गए बटनों से लेआउट टाइप या किसी भी हिस्से का रंग (Hex / Swatch) चुनें:",
+            "नीचे दिए गए बटनों से लेआउट टाइप या किसी भी हिस्से का रंग (Visual Picker / Hex / Swatch) चुनें:",
         ]
     )
     return "\n".join(lines)
@@ -1277,78 +1241,78 @@ def _pdf_studio_keyboard(preset: Dict[str, Any], has_target_quiz: bool) -> Inlin
 
     rows = [
         [
-            InlineKeyboardButton("🏛️ Header Text", callback_data="pdfui:edit_header"),
-            InlineKeyboardButton("🎨 Header Color", callback_data="pdfui:pickcolor:header_hex"),
+            InlineKeyboardButton("🏛️ Header Text", callback_data="brand_edit_header"),
+            InlineKeyboardButton("🎨 Header Color", callback_data="brand_pickcolor:header_color"),
         ],
         [
-            InlineKeyboardButton("📌 Title Text", callback_data="pdfui:edit_title"),
-            InlineKeyboardButton("🎨 Title Color", callback_data="pdfui:pickcolor:title_hex"),
+            InlineKeyboardButton("📌 Title Text", callback_data="brand_edit_title"),
+            InlineKeyboardButton("🎨 Title Color", callback_data="brand_pickcolor:title_color"),
         ],
         [
-            InlineKeyboardButton("📞 Footer Text", callback_data="pdfui:edit_footer"),
-            InlineKeyboardButton("🎨 Footer Color", callback_data="pdfui:pickcolor:footer_hex"),
+            InlineKeyboardButton("📞 Footer Text", callback_data="brand_edit_footer"),
+            InlineKeyboardButton("🎨 Footer Color", callback_data="brand_pickcolor:footer_color"),
         ],
         [
-            InlineKeyboardButton("💧 Watermark Text", callback_data="pdfui:edit_wm_text"),
-            InlineKeyboardButton("🎨 WM Tint & Opacity", callback_data="pdfui:pickcolor:watermark_hex"),
+            InlineKeyboardButton("💧 Watermark Text", callback_data="brand_edit_wm_text"),
+            InlineKeyboardButton("🎨 WM Tint & Opacity", callback_data="brand_pickcolor:wm_color"),
         ],
         [
-            InlineKeyboardButton(wm_toggle_label, callback_data="pdfui:toggle_wm"),
-            InlineKeyboardButton("🖼️ Upload Logo", callback_data="pdfui:edit_logo"),
+            InlineKeyboardButton(wm_toggle_label, callback_data="brand_toggle_wm"),
+            InlineKeyboardButton("🖼️ Upload Logo", callback_data="brand_edit_logo"),
         ],
         [
-            InlineKeyboardButton("✅ Answer Highlight Color", callback_data="pdfui:pickcolor:highlight_hex"),
+            InlineKeyboardButton("✅ Answer Highlight Color", callback_data="brand_pickcolor:highlight_color"),
         ],
         [
             InlineKeyboardButton(
                 f"{'🔘' if cur_layout == 'type_1' else '⚪'} Type 1: Answer Highlight Only",
-                callback_data="pdfui:layout:type_1",
+                callback_data="brand_layout:type_1",
             )
         ],
         [
             InlineKeyboardButton(
                 f"{'🔘' if cur_layout == 'type_2' else '⚪'} Type 2: Explanation Below Answer",
-                callback_data="pdfui:layout:type_2",
+                callback_data="brand_layout:type_2",
             )
         ],
         [
             InlineKeyboardButton(
                 f"{'🔘' if cur_layout == 'type_3' else '⚪'} Type 3: Test Series (Key at End)",
-                callback_data="pdfui:layout:type_3",
+                callback_data="brand_layout:type_3",
             )
         ],
     ]
 
     if has_target_quiz:
-        rows.append([InlineKeyboardButton("📥 GENERATE & DOWNLOAD PDF NOW", callback_data="pdfui:generate_now")])
-    rows.append([InlineKeyboardButton("✅ Save & Close", callback_data="pdfui:close")])
+        rows.append([InlineKeyboardButton("📥 GENERATE & DOWNLOAD PDF NOW", callback_data="brand_generate_now")])
+    rows.append([InlineKeyboardButton("✅ Save & Close", callback_data="brand_close")])
     return InlineKeyboardMarkup(rows)
 
 
 def _color_picker_keyboard(target_key: str) -> InlineKeyboardMarkup:
-    rows = [
+    rows: List[List[InlineKeyboardButton]] = [
         [
-            InlineKeyboardButton("🔵 Royal Blue (#1E3A8A)", callback_data=f"pdfui:sethex:{target_key}:#1E3A8A"),
-            InlineKeyboardButton("🟢 Emerald (#16A34A)", callback_data=f"pdfui:sethex:{target_key}:#16A34A"),
+            InlineKeyboardButton("🔵 Royal Blue (#1E3A8A)", callback_data=f"brand_sethex:{target_key}:#1E3A8A"),
+            InlineKeyboardButton("🟢 Emerald (#16A34A)", callback_data=f"brand_sethex:{target_key}:#16A34A"),
         ],
         [
-            InlineKeyboardButton("🟠 Amber (#D97706)", callback_data=f"pdfui:sethex:{target_key}:#D97706"),
-            InlineKeyboardButton("🔴 Crimson (#DC2626)", callback_data=f"pdfui:sethex:{target_key}:#DC2626"),
+            InlineKeyboardButton("🟠 Amber (#D97706)", callback_data=f"brand_sethex:{target_key}:#D97706"),
+            InlineKeyboardButton("🔴 Crimson (#DC2626)", callback_data=f"brand_sethex:{target_key}:#DC2626"),
         ],
         [
-            InlineKeyboardButton("🟣 Purple (#7C3AED)", callback_data=f"pdfui:sethex:{target_key}:#7C3AED"),
-            InlineKeyboardButton("⬛ Slate (#0F172A)", callback_data=f"pdfui:sethex:{target_key}:#0F172A"),
+            InlineKeyboardButton("🟣 Purple (#7C3AED)", callback_data=f"brand_sethex:{target_key}:#7C3AED"),
+            InlineKeyboardButton("⬛ Slate (#0F172A)", callback_data=f"brand_sethex:{target_key}:#0F172A"),
         ],
     ]
-    if target_key == "watermark_hex":
+    if target_key == "wm_color":
         rows.append(
             [
-                InlineKeyboardButton("Opacity 6%", callback_data="pdfui:wmop:0.06"),
-                InlineKeyboardButton("Opacity 10%", callback_data="pdfui:wmop:0.10"),
-                InlineKeyboardButton("Opacity 18%", callback_data="pdfui:wmop:0.18"),
+                InlineKeyboardButton("Opacity 6%", callback_data="brand_wmop:0.06"),
+                InlineKeyboardButton("Opacity 10%", callback_data="brand_wmop:0.10"),
+                InlineKeyboardButton("Opacity 18%", callback_data="brand_wmop:0.18"),
             ]
         )
-    rows.append([InlineKeyboardButton("🔙 Back to PDF Studio", callback_data="pdfui:back_menu")])
+    rows.append([InlineKeyboardButton("🔙 Back to Branding Studio", callback_data="brand_back_menu")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -1377,7 +1341,46 @@ async def pdf_settings_entry(update: Update, context: ContextTypes.DEFAULT_TYPE)
         parse_mode="Markdown",
         reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
     )
-    return PDF_STATE_MENU
+    return BRAND_STATE_MENU
+
+
+async def branding_from_dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """
+    Entry point inside ConversationHandler when user clicks `🎨 PDF Branding (/branding)`
+    (`dash:pdf_settings`) or `📄 Custom PDF` (`dash:pdf:<quiz_id>`).
+    """
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not user:
+        return ConversationHandler.END
+
+    if not await is_authorized(user.id):
+        await query.answer("⛔ आपको इस बॉट को ऑपरेट करने की अनुमति नहीं है।", show_alert=True)
+        return ConversationHandler.END
+
+    await query.answer()
+    data = query.data or ""
+    target_quiz_id: Optional[str] = None
+    if data.startswith("dash:pdf:"):
+        target_quiz_id = data.split(":", 2)[2].strip()
+
+    preset = _hydrate_branding_defaults(await db.get_pdf_preset(user.id))
+    if target_quiz_id:
+        quiz_doc = await db.get_quiz(target_quiz_id)
+        if quiz_doc and quiz_doc.get("pdf_branding"):
+            preset.update(quiz_doc["pdf_branding"])
+            preset = _hydrate_branding_defaults(preset)
+
+    context.user_data["pdf_preset_draft"] = preset
+    context.user_data["pdf_target_quiz_id"] = target_quiz_id
+
+    if query.message:
+        await query.message.reply_text(
+            _format_preset_dashboard(preset, target_quiz_id),
+            parse_mode="Markdown",
+            reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
+        )
+    return BRAND_STATE_MENU
 
 
 async def handle_pdf_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1386,6 +1389,9 @@ async def handle_pdf_menu_callback(update: Update, context: ContextTypes.DEFAULT
     if not query or not user:
         return ConversationHandler.END
 
+    # Acknowledge callback immediately so Telegram never hangs
+    await query.answer()
+
     data = query.data or ""
     preset = _hydrate_branding_defaults(
         context.user_data.get("pdf_preset_draft") or await db.get_pdf_preset(user.id)
@@ -1393,120 +1399,153 @@ async def handle_pdf_menu_callback(update: Update, context: ContextTypes.DEFAULT
     context.user_data["pdf_preset_draft"] = preset
     target_quiz_id = context.user_data.get("pdf_target_quiz_id")
 
-    if data == "pdfui:close":
+    if data == "brand_close":
         await db.save_pdf_preset(user.id, preset)
-        await query.answer("✅ PDF Branding & Layout Saved!")
-        await query.edit_message_text("✅ आपकी PDF ब्रांडिंग और लेआउट सेटिंग्स सुरक्षित कर ली गई हैं।")
+        await query.edit_message_text("✅ Branding & PDF Layout settings saved!", reply_markup=None)
+        if query.message:
+            await query.message.reply_text(
+                "सभी सेटिंग्स सुरक्षित कर ली गई हैं।",
+                reply_markup=ReplyKeyboardRemove(),
+            )
         return ConversationHandler.END
 
-    if data == "pdfui:toggle_wm":
+    if data == "brand_toggle_wm":
         preset["watermark_enabled"] = not bool(preset.get("watermark_enabled", False))
         await db.save_pdf_preset(user.id, preset)
-        await query.answer(f"Watermark {'ON' if preset['watermark_enabled'] else 'OFF'}")
         await query.edit_message_text(
             _format_preset_dashboard(preset, target_quiz_id),
             parse_mode="Markdown",
             reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
         )
-        return PDF_STATE_MENU
+        return BRAND_STATE_MENU
 
-    if data.startswith("pdfui:layout:"):
-        preset["layout_mode"] = data.split(":")[-1]
+    if data.startswith("brand_layout:"):
+        preset["layout_mode"] = data.split(":", 1)[1]
         await db.save_pdf_preset(user.id, preset)
-        await query.answer("📐 PDF Layout Type Updated!")
         await query.edit_message_text(
             _format_preset_dashboard(preset, target_quiz_id),
             parse_mode="Markdown",
             reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
         )
-        return PDF_STATE_MENU
+        return BRAND_STATE_MENU
 
-    if data.startswith("pdfui:pickcolor:"):
-        target_key = data.split(":")[-1]
+    if data.startswith("brand_pickcolor:"):
+        target_key = data.split(":", 1)[1]
         context.user_data["pdf_color_target"] = target_key
         label = COLOR_TARGET_LABELS.get(target_key, target_key)
-        await query.answer()
+        cur_hex = preset.get(target_key, "#1E3A8A")
+        cur_op = int(float(preset.get("wm_opacity", 0.10)) * 100)
+
         await query.edit_message_text(
-            f"🎨 *{label}*\n\n"
-            "नीचे दिए गए प्रीसेट रंग चुनें या चैट में कोई भी 6-अंकों का Hex कोड टाइप करें (जैसे `#1E3A8A`, `#D97706`, `#16A34A`):",
+            f"🎨 *{label}*\n"
+            f"वर्तमान रंग: `{cur_hex}`\n\n"
+            "1️⃣ नीचे दिए गए प्रीसेट रंग चुनें,\n"
+            "2️⃣ या चैट में कोई भी Hex कोड लिखें (जैसे `#1E3A8A`, `#FF5722`, या `0F172A`),\n"
+            "3️⃣ या नीचे **Open Visual Color Picker** बटन दबाकर लाइव कलर व्हील खोलें:",
             parse_mode="Markdown",
             reply_markup=_color_picker_keyboard(target_key),
         )
-        return PDF_STATE_EDIT_COLOR
 
-    if data.startswith("pdfui:sethex:"):
+        # Send WebAppInfo button for `/color-picker` if WEBAPP_URL is configured (private chats support sendData)
+        if config.WEBAPP_URL and update.effective_chat and update.effective_chat.type == "private":
+            picker_url = (
+                f"{config.WEBAPP_URL}/color-picker?field={target_key}"
+                f"&color={cur_hex.lstrip('#')}&opacity={cur_op}"
+            )
+            wa_kb = ReplyKeyboardMarkup(
+                [[KeyboardButton("🎨 Open Visual Color Picker", web_app=WebAppInfo(url=picker_url))]],
+                resize_keyboard=True,
+                one_time_keyboard=True,
+            )
+            if query.message:
+                await query.message.reply_text(
+                    "👇 लाइव HTML5 कलर पिकर खोलने के लिए नीचे बटन दबाएँ:",
+                    reply_markup=wa_kb,
+                )
+
+        return BRAND_STATE_EDIT_COLOR
+
+    if data.startswith("brand_sethex:"):
         parts = data.split(":")
-        if len(parts) == 4:
-            _, _, target_key, hex_code = parts
+        if len(parts) == 3:
+            _, target_key, hex_code = parts
             preset[target_key] = hex_code
+            preset = _hydrate_branding_defaults(preset)
+            context.user_data["pdf_preset_draft"] = preset
             await db.save_pdf_preset(user.id, preset)
-            await query.answer(f"🎨 Color set to {hex_code}")
-        else:
-            await query.answer()
         await query.edit_message_text(
             _format_preset_dashboard(preset, target_quiz_id),
             parse_mode="Markdown",
             reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
         )
-        return PDF_STATE_MENU
+        return BRAND_STATE_MENU
 
-    if data.startswith("pdfui:wmop:"):
-        op_val = float(data.split(":")[-1])
+    if data.startswith("brand_wmop:"):
+        op_val = float(data.split(":", 1)[1])
+        preset["wm_opacity"] = op_val
         preset["watermark_opacity"] = op_val
         await db.save_pdf_preset(user.id, preset)
-        await query.answer(f"💧 Watermark opacity: {int(op_val * 100)}%")
         await query.edit_message_text(
             _format_preset_dashboard(preset, target_quiz_id),
             parse_mode="Markdown",
             reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
         )
-        return PDF_STATE_MENU
+        return BRAND_STATE_MENU
 
-    if data == "pdfui:back_menu":
-        await query.answer()
+    if data == "brand_back_menu":
         await query.edit_message_text(
             _format_preset_dashboard(preset, target_quiz_id),
             parse_mode="Markdown",
             reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
         )
-        return PDF_STATE_MENU
+        return BRAND_STATE_MENU
 
-    if data == "pdfui:edit_header":
-        await query.answer()
-        await query.edit_message_text("🏛️ *Enter Header Text*\nसंस्थान का नाम/पता लिखें (हटाने के लिए `clear` लिखें):", parse_mode="Markdown")
-        return PDF_STATE_EDIT_HEADER
+    if data == "brand_edit_header":
+        await query.edit_message_text(
+            "🏛️ *Enter Header Text*\nअपने संस्थान/कोचिंग/लाइब्रेरी का नाम लिखें (हटाने के लिए `clear` लिखें):",
+            parse_mode="Markdown",
+        )
+        return BRAND_STATE_EDIT_HEADER
 
-    if data == "pdfui:edit_title":
-        await query.answer()
-        await query.edit_message_text("📌 *Enter PDF Title*\nमुख्य शीर्षक लिखें (डिफ़ॉल्ट के लिए `auto` लिखें):", parse_mode="Markdown")
-        return PDF_STATE_EDIT_TITLE
+    if data == "brand_edit_title":
+        await query.edit_message_text(
+            "📌 *Enter PDF Title*\nPDF का मुख्य शीर्षक लिखें (डिफ़ॉल्ट के लिए `auto` लिखें):",
+            parse_mode="Markdown",
+        )
+        return BRAND_STATE_EDIT_TITLE
 
-    if data == "pdfui:edit_subtitle":
-        await query.answer()
-        await query.edit_message_text("📝 *Enter PDF Subtitle*\nसबटाइटल लिखें (डिफ़ॉल्ट के लिए `auto` लिखें):", parse_mode="Markdown")
-        return PDF_STATE_EDIT_SUBTITLE
+    if data == "brand_edit_subtitle":
+        await query.edit_message_text(
+            "📝 *Enter PDF Subtitle*\nसबटाइटल लिखें (डिफ़ॉल्ट के लिए `auto` लिखें):",
+            parse_mode="Markdown",
+        )
+        return BRAND_STATE_EDIT_SUBTITLE
 
-    if data == "pdfui:edit_footer":
-        await query.answer()
-        await query.edit_message_text("📞 *Enter Footer / Contact Info*\nसंपर्क नंबर/पता लिखें (डिफ़ॉल्ट के लिए `clear` लिखें):", parse_mode="Markdown")
-        return PDF_STATE_EDIT_FOOTER
+    if data == "brand_edit_footer":
+        await query.edit_message_text(
+            "📞 *Enter Footer / Contact Info*\nसंपर्क नंबर/पता/लिंक लिखें (डिफ़ॉल्ट के लिए `clear` लिखें):",
+            parse_mode="Markdown",
+        )
+        return BRAND_STATE_EDIT_FOOTER
 
-    if data == "pdfui:edit_wm_text":
-        await query.answer()
-        await query.edit_message_text("💧 *Enter Diagonal Watermark Text*\nवॉटरमार्क टेक्स्ट लिखें:", parse_mode="Markdown")
-        return PDF_STATE_EDIT_WATERMARK
+    if data == "brand_edit_wm_text":
+        await query.edit_message_text(
+            "💧 *Enter Diagonal Watermark Text*\nवॉटरमार्क टेक्स्ट लिखें (हटाने के लिए `clear` लिखें):",
+            parse_mode="Markdown",
+        )
+        return BRAND_STATE_EDIT_WATERMARK
 
-    if data == "pdfui:edit_logo":
-        await query.answer()
-        await query.edit_message_text("🖼️ *Upload Institute / Brand Logo*\nPNG या JPG लोगो भेजें (हटाने के लिए `clear` लिखें):", parse_mode="Markdown")
-        return PDF_STATE_EDIT_LOGO
+    if data == "brand_edit_logo":
+        await query.edit_message_text(
+            "🖼️ *Upload Institute / Brand Logo*\nPNG या JPG लोगो इमेज भेजें (हटाने के लिए `clear` लिखें):",
+            parse_mode="Markdown",
+        )
+        return BRAND_STATE_EDIT_LOGO
 
-    if data == "pdfui:generate_now":
+    if data == "brand_generate_now":
         if not target_quiz_id:
-            await query.answer("⚠️ कोई Target Quiz ID नहीं चुनी गई है।", show_alert=True)
-            return PDF_STATE_MENU
+            return BRAND_STATE_MENU
 
-        await query.answer("⏳ Generating PDF...")
         await db.save_pdf_preset(user.id, preset)
         await query.edit_message_text(f"⏳ Building customized PDF for `{target_quiz_id}`...", parse_mode="Markdown")
 
@@ -1516,33 +1555,38 @@ async def handle_pdf_menu_callback(update: Update, context: ContextTypes.DEFAULT
                 operator_id=user.id,
                 override_preset=preset,
             )
-            await query.message.reply_document(
-                document=io.BytesIO(pdf_bytes),
-                filename=filename,
-                caption=f"📄 *{filename}* | ❓ Questions: {count}",
-                parse_mode="Markdown",
-            )
+            if query.message:
+                await query.message.reply_document(
+                    document=io.BytesIO(pdf_bytes),
+                    filename=filename,
+                    caption=f"📄 *{filename}* | ❓ Questions: {count}",
+                    parse_mode="Markdown",
+                )
         except Exception as exc:
-            await query.message.reply_text(f"❌ PDF generation error: {exc}")
+            if query.message:
+                await query.message.reply_text(f"❌ PDF generation error: {exc}")
 
         return ConversationHandler.END
 
-    return PDF_STATE_MENU
+    return BRAND_STATE_MENU
 
 
-async def _return_to_pdf_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+async def _return_to_pdf_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, remove_rk: bool = False) -> int:
     user = update.effective_user
     preset = _hydrate_branding_defaults(context.user_data["pdf_preset_draft"])
     context.user_data["pdf_preset_draft"] = preset
     target_quiz_id = context.user_data.get("pdf_target_quiz_id")
     await db.save_pdf_preset(user.id, preset)
 
+    if remove_rk and update.effective_message:
+        await update.effective_message.reply_text("✅ Color updated!", reply_markup=ReplyKeyboardRemove())
+
     await update.effective_message.reply_text(
         _format_preset_dashboard(preset, target_quiz_id),
         parse_mode="Markdown",
         reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
     )
-    return PDF_STATE_MENU
+    return BRAND_STATE_MENU
 
 
 async def handle_pdf_edit_header(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1584,33 +1628,64 @@ async def handle_pdf_edit_color_text(update: Update, context: ContextTypes.DEFAU
     raw = (update.effective_message.text or "").strip()
     cleaned = raw if raw.startswith("#") else f"#{raw}"
     if not re.match(r"^#[0-9A-Fa-f]{6}$", cleaned):
-        await update.effective_message.reply_text("⚠️ कृपया सही 6-अंकों का Hex Color कोड लिखें (जैसे `#1E3A8A` या `#16A34A`)।")
-        return PDF_STATE_EDIT_COLOR
-    target_key = context.user_data.get("pdf_color_target", "highlight_hex")
+        await update.effective_message.reply_text(
+            "⚠️ कृपया सही 6-अंकों का Hex Color कोड लिखें (जैसे `#1E3A8A`, `#FF5722`, या `0F172A`)।"
+        )
+        return BRAND_STATE_EDIT_COLOR
+    target_key = context.user_data.get("pdf_color_target", "highlight_color")
     context.user_data["pdf_preset_draft"][target_key] = cleaned.upper()
-    return await _return_to_pdf_menu(update, context)
+    return await _return_to_pdf_menu(update, context, remove_rk=True)
+
+
+async def handle_pdf_edit_color_webapp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Receive JSON payload sent from `/color-picker` via `Telegram.WebApp.sendData(...)`."""
+    message = update.effective_message
+    if not message or not message.web_app_data:
+        return BRAND_STATE_EDIT_COLOR
+
+    try:
+        payload = json.loads(message.web_app_data.data)
+        target_key = str(payload.get("field") or context.user_data.get("pdf_color_target") or "highlight_color")
+        raw_hex = str(payload.get("color") or "").strip()
+        cleaned = raw_hex if raw_hex.startswith("#") else f"#{raw_hex}"
+        if re.match(r"^#[0-9A-Fa-f]{6}$", cleaned):
+            context.user_data["pdf_preset_draft"][target_key] = cleaned.upper()
+
+        if "opacity" in payload:
+            op_pct = float(payload["opacity"])
+            op_val = max(0.03, min(0.40, op_pct / 100.0))
+            context.user_data["pdf_preset_draft"]["wm_opacity"] = op_val
+            context.user_data["pdf_preset_draft"]["watermark_opacity"] = op_val
+    except Exception as exc:
+        logger.warning("Failed parsing color-picker web_app_data: %s", exc)
+
+    return await _return_to_pdf_menu(update, context, remove_rk=True)
 
 
 async def handle_pdf_edit_logo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     message = update.effective_message
     user = update.effective_user
     if not message or not user:
-        return PDF_STATE_EDIT_LOGO
+        return BRAND_STATE_EDIT_LOGO
 
     if message.text and message.text.strip().lower() == "clear":
         context.user_data["pdf_preset_draft"]["logo_path"] = ""
+        context.user_data["pdf_preset_draft"]["logo_file_id"] = ""
         return await _return_to_pdf_menu(update, context)
 
     try:
         from admin_panel import save_persistent_logo_for_user
 
         if message.photo:
-            tg_file = await message.photo[-1].get_file()
+            photo_obj = message.photo[-1]
+            tg_file = await photo_obj.get_file()
+            file_id = photo_obj.file_id
         elif message.document and (message.document.mime_type or "").startswith("image/"):
             tg_file = await message.document.get_file()
+            file_id = message.document.file_id
         else:
             await message.reply_text("⚠️ कृपया PNG/JPG इमेज भेजें या `clear` लिखें।", parse_mode="Markdown")
-            return PDF_STATE_EDIT_LOGO
+            return BRAND_STATE_EDIT_LOGO
 
         buf = io.BytesIO()
         await tg_file.download_to_memory(out=buf)
@@ -1618,43 +1693,62 @@ async def handle_pdf_edit_logo(update: Update, context: ContextTypes.DEFAULT_TYP
         buf.close()
 
         context.user_data["pdf_preset_draft"]["logo_path"] = saved_path
+        context.user_data["pdf_preset_draft"]["logo_file_id"] = file_id
         return await _return_to_pdf_menu(update, context)
     except Exception as exc:
         await message.reply_text(f"❌ Logo upload error: {exc}")
-        return PDF_STATE_EDIT_LOGO
+        return BRAND_STATE_EDIT_LOGO
 
 
 async def cancel_pdf_studio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if update.effective_message:
-        await update.effective_message.reply_text("❌ PDF customization cancelled.")
+        await update.effective_message.reply_text("❌ PDF customization cancelled.", reply_markup=ReplyKeyboardRemove())
     return ConversationHandler.END
 
 
 def build_pdf_studio_handler() -> ConversationHandler:
     return ConversationHandler(
         entry_points=[
+            CommandHandler("branding", pdf_settings_entry),
             CommandHandler("pdf_settings", pdf_settings_entry),
             CommandHandler("export_pdf", pdf_settings_entry),
+            CallbackQueryHandler(branding_from_dashboard_callback, pattern=r"^dash:(?:pdf_settings|pdf:.+)$"),
         ],
         states={
-            PDF_STATE_MENU: [CallbackQueryHandler(handle_pdf_menu_callback, pattern=r"^pdfui:")],
-            PDF_STATE_EDIT_HEADER: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_header)],
-            PDF_STATE_EDIT_TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_title)],
-            PDF_STATE_EDIT_SUBTITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_subtitle)],
-            PDF_STATE_EDIT_FOOTER: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_footer)],
-            PDF_STATE_EDIT_WATERMARK: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_watermark)],
-            PDF_STATE_EDIT_COLOR: [
-                CallbackQueryHandler(handle_pdf_menu_callback, pattern=r"^pdfui:"),
+            BRAND_STATE_MENU: [
+                CallbackQueryHandler(handle_pdf_menu_callback, pattern=r"^brand_"),
+            ],
+            BRAND_STATE_EDIT_HEADER: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_header),
+            ],
+            BRAND_STATE_EDIT_TITLE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_title),
+            ],
+            BRAND_STATE_EDIT_SUBTITLE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_subtitle),
+            ],
+            BRAND_STATE_EDIT_WATERMARK: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_watermark),
+            ],
+            BRAND_STATE_EDIT_FOOTER: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_footer),
+            ],
+            BRAND_STATE_EDIT_COLOR: [
+                CallbackQueryHandler(handle_pdf_menu_callback, pattern=r"^brand_"),
+                MessageHandler(filters.StatusUpdate.WEB_APP_DATA, handle_pdf_edit_color_webapp),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_color_text),
             ],
-            PDF_STATE_EDIT_LOGO: [
+            BRAND_STATE_EDIT_LOGO: [
                 MessageHandler(
                     filters.PHOTO | filters.Document.IMAGE | (filters.TEXT & ~filters.COMMAND),
                     handle_pdf_edit_logo,
                 ),
             ],
         },
-        fallbacks=[CommandHandler("cancel", cancel_pdf_studio)],
+        fallbacks=[
+            CommandHandler("cancel", cancel_pdf_studio),
+            CallbackQueryHandler(handle_pdf_menu_callback, pattern=r"^brand_close$"),
+        ],
         name="pdf_branding_studio",
         persistent=False,
         allow_reentry=True,
