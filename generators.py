@@ -4,10 +4,17 @@ Visual Scorecard, Top-3 Winner Certificates, Granular Hex-Branded Custom PDF Gen
 Interactive `/branding` Studio (`brand_*` callbacks + `/color-picker` WebApp data),
 and 3-Mode Self-Contained Offline HTML WebApp Generator (`generators.py`).
 
-Devanagari HarfBuzz Text Shaping:
-  - Calls `self.set_text_shaping(True)` (wrapped in `try/except`) right after registering the
-    Devanagari TTF font so pre-base `ि` matras render accurately (e.g., "किस", "हिमाचल",
-    "प्रतिरोधकता" instead of "कसि", "हमिाचल").
+Explanation PDF Quality Fixes:
+  1. Enables Devanagari HarfBuzz text shaping via `self.set_text_shaping(True)` (inside
+     `try...except AttributeError: pass`) immediately after loading Devanagari fonts so Hindi
+     matras (`ि`, `ी`, `ु`, `ू`, conjuncts) render accurately.
+  2. Sanitizes garbled / legacy KrutiDev/Chanakya junk glyphs (`LXZ`, `B13हि`, `रउिम्र`,
+     `हृष`, `शंL`, `षC3`, or high ratios of stray non-Devanagari/non-Latin junk symbols)
+     before rendering `question`, `options`, `explanation`, `subject`, or `topic` into PDFs,
+     falling back cleanly to `"General Studies"` / `"Practice Quiz"` when `subject` or `topic`
+     is corrupted gibberish.
+  3. Cleans excessive whitespace/line-wrapping artifacts so long Hindi/English explanations wrap
+     neatly within page margins without cell overflow or overlap.
 """
 
 import asyncio
@@ -73,7 +80,7 @@ FONT_SOURCES: Dict[str, List[str]] = {
     ],
     "NotoEmoji-Regular.ttf": [
         "https://github.com/google/fonts/raw/main/ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf",
-        "https://raw.githubusercontent.com/googlefonts/noto-emoji/main/fonts/NotoEmoji-Regular.ttf",
+        "https://raw.githubusercontent.com/google/fonts/raw/main/ofl/notoemoji/NotoEmoji-Regular.ttf",
     ],
 }
 
@@ -110,6 +117,93 @@ COLOR_TARGET_LABELS: Dict[str, str] = {
     "wm_color": "Watermark Tint Color",
     "highlight_color": "Correct Answer Highlight Color",
 }
+
+# Known garbled / legacy-font junk tokens & mixed ASCII-Devanagari glyph artifacts
+_KNOWN_JUNK_TOKENS_RE = re.compile(
+    r"(?i)\b(?:LXZ|B13हि|रउिम्र|हृष|शंL|षC3|GgJ|PdfXpert|PdfTaskari)\b"
+)
+_MIXED_SCRIPT_JUNK_RE = re.compile(
+    r"(?:[A-Za-z]{1,4}[\u0900-\u097F]{1,4}|[\u0900-\u097F]{1,4}[A-Za-z]{1,4})"
+)
+_STRAY_JUNK_SYMBOLS_RE = re.compile(r"[¤¢½Ðü¦§¨©«»¬®¯°±²³´¶·¸¹º»¼½¾¿]")
+
+
+def _is_garbled_token(token: str) -> bool:
+    """Return True if a whitespace-separated token looks like corrupted encoding or random symbol junk."""
+    t = token.strip()
+    if not t:
+        return False
+    if _KNOWN_JUNK_TOKENS_RE.search(t) or _STRAY_JUNK_SYMBOLS_RE.search(t):
+        return True
+    # Reject short mixed Latin+Devanagari fragments like "शंL", "षC3", "GgJ"
+    if len(t) <= 6 and _MIXED_SCRIPT_JUNK_RE.search(t):
+        return True
+    # Reject tokens with excessive non-letter, non-digit, non-standard-punctuation characters
+    valid_chars = sum(
+        1
+        for ch in t
+        if ("\u0900" <= ch <= "\u097F")
+        or ("a" <= ch <= "z")
+        or ("A" <= ch <= "Z")
+        or ("0" <= ch <= "9")
+        or ch in ".,;:!?()-/—–'\"%+=&"
+    )
+    if len(t) >= 3 and (valid_chars / float(len(t))) < 0.65:
+        return True
+    return False
+
+
+def sanitize_pdf_text(raw_text: Any, fallback: str = "") -> str:
+    """
+    Sanitize `question`, `options`, `explanation`, `subject`, or `topic` before PDF rendering:
+      - Removes control characters and stray legacy font symbols
+      - Strips or cleans garbled tokens/fragments (`LXZ`, `B13हि`, `रउिम्र`, `हृष`, `शंL`, `षC3`, etc.)
+      - Collapses excess whitespace cleanly for smooth wrapping within PDF margins
+    """
+    if raw_text is None:
+        return fallback
+    text = str(raw_text).replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]", "", text)
+    text = _STRAY_JUNK_SYMBOLS_RE.sub("", text)
+    text = _KNOWN_JUNK_TOKENS_RE.sub("", text)
+
+    cleaned_lines: List[str] = []
+    for line in text.split("\n"):
+        tokens = line.split()
+        if not tokens:
+            continue
+        kept_tokens: List[str] = []
+        garbled_count = 0
+        for tok in tokens:
+            if _is_garbled_token(tok):
+                garbled_count += 1
+            else:
+                kept_tokens.append(tok)
+
+        # If more than half of a short/medium line is garbled gibberish, drop the noisy line
+        if tokens and (garbled_count / float(len(tokens))) > 0.5 and len(tokens) <= 12:
+            continue
+
+        joined = re.sub(r"\s{2,}", " ", " ".join(kept_tokens)).strip()
+        if joined:
+            cleaned_lines.append(joined)
+
+    result = "\n".join(cleaned_lines).strip()
+    if not result:
+        return fallback
+    return result
+
+
+def _sanitize_meta_field(raw_val: Any, fallback_label: str) -> str:
+    """Sanitize `subject` or `topic` and fall back cleanly if garbled or empty."""
+    cleaned = sanitize_pdf_text(raw_val, fallback="")
+    if not cleaned:
+        return fallback_label
+    # Ensure at least 2 real letters/Devanagari characters exist; otherwise treat as junk
+    meaningful = re.findall(r"[A-Za-z\u0900-\u097F]", cleaned)
+    if len(meaningful) < 2:
+        return fallback_label
+    return cleaned
 
 
 def _normalize_layout_code(raw_mode: str) -> str:
@@ -266,10 +360,10 @@ def _render_scorecard_sync(quiz_data: Dict[str, Any], leaderboard: List[Dict[str
     f_row_hi = _load_pil_font(FONT_DEVANAGARI_PATH, 23)
     f_small = _load_pil_font(FONT_LATIN_PATH, 18)
 
-    quiz_title = str(quiz_data.get("title", "Live Quiz Scorecard"))[:52]
+    quiz_title = sanitize_pdf_text(quiz_data.get("title", "Live Quiz Scorecard"), "Live Quiz Scorecard")[:52]
     total_qs = quiz_data.get("total_questions", 0)
-    subject = str(quiz_data.get("subject", "General"))
-    topic = str(quiz_data.get("topic", "Mixed"))
+    subject = _sanitize_meta_field(quiz_data.get("subject"), "General Studies")
+    topic = _sanitize_meta_field(quiz_data.get("topic"), "Practice Quiz")
     date_str = datetime.now(IST).strftime("%d %b %Y • %I:%M %p IST")
 
     draw.text((48, 28), "OFFICIAL QUIZ LEADERBOARD", fill=(250, 204, 21), font=f_sub_en)
@@ -295,7 +389,7 @@ def _render_scorecard_sync(quiz_data: Dict[str, Any], leaderboard: List[Dict[str
 
     for idx, row in enumerate(rows):
         rank = int(row.get("rank", idx + 1))
-        name = str(row.get("user_name", "Participant"))[:26]
+        name = sanitize_pdf_text(row.get("user_name", "Participant"), "Participant")[:26]
         score = row.get("score", 0)
         acc = row.get("accuracy", 0.0)
         avg_t = row.get("avg_time", 0.0)
@@ -367,12 +461,12 @@ def _render_single_certificate_sync(quiz_data: Dict[str, Any], winner: Dict[str,
     _center(195, "CERTIFICATE OF ACHIEVEMENT", f_heading, pal["accent"])
     _center(285, "This proud distinction is awarded to", f_body, (71, 85, 105))
 
-    winner_name = str(winner.get("user_name", "Top Performer"))[:34]
+    winner_name = sanitize_pdf_text(winner.get("user_name", "Top Performer"), "Top Performer")[:34]
     _center(355, winner_name, _pick_pil_font_for_text(winner_name, f_name_en, f_name_hi), (15, 23, 42))
     draw.line([(320, 445), (width - 320, 445)], fill=pal["outer"], width=4)
 
     _center(480, "for outstanding performance in", f_body, (71, 85, 105))
-    quiz_title = str(quiz_data.get("title", "Competitive Quiz Challenge"))[:54]
+    quiz_title = sanitize_pdf_text(quiz_data.get("title", "Competitive Quiz Challenge"), "Competitive Quiz Challenge")[:54]
     _center(535, f"“{quiz_title}”", _pick_pil_font_for_text(quiz_title, f_quiz_en, f_quiz_hi), pal["accent"])
 
     stats_line = (
@@ -425,7 +519,7 @@ class CustomQuizPDF(FPDF):
 
         self.set_auto_page_break(auto=True, margin=20)
 
-        # Load Devanagari TTF font and immediately enable HarfBuzz text shaping for proper `ि` matra placement
+        # Load Devanagari Unicode font and immediately enable HarfBuzz text shaping
         if os.path.exists(FONT_DEVANAGARI_PATH):
             self.add_font("NotoDeva", style="", fname=FONT_DEVANAGARI_PATH)
             bold_deva = (
@@ -436,8 +530,8 @@ class CustomQuizPDF(FPDF):
             self.add_font("NotoDeva", style="B", fname=bold_deva)
             try:
                 self.set_text_shaping(True)
-            except Exception as shaping_err:
-                logger.warning("HarfBuzz text shaping initialization warning: %s", shaping_err)
+            except AttributeError:
+                pass
 
         if os.path.exists(FONT_LATIN_PATH):
             self.add_font("NotoSans", style="", fname=FONT_LATIN_PATH)
@@ -453,7 +547,7 @@ class CustomQuizPDF(FPDF):
 
         try:
             self.set_text_shaping(True)
-        except Exception:
+        except AttributeError:
             pass
 
         fallbacks = [
@@ -468,7 +562,7 @@ class CustomQuizPDF(FPDF):
         has_logo = bool(logo_path and os.path.exists(logo_path))
 
         wm_enabled = bool(self.preset.get("watermark_enabled"))
-        wm_text = str(self.preset.get("watermark_text", "") or "").strip()[:48]
+        wm_text = sanitize_pdf_text(self.preset.get("watermark_text", ""), "")[:48]
         has_text_wm = bool(wm_enabled and wm_text)
 
         if not has_logo and not has_text_wm:
@@ -477,7 +571,6 @@ class CustomQuizPDF(FPDF):
         page_center_x = 105.0
         page_center_y = 152.0
 
-        # 1. Large Center Logo Watermark (~82mm / ~235px wide)
         if has_logo:
             logo_opacity = max(0.12, min(0.18, self.wm_opacity))
             wm_w, wm_h = _get_logo_aspect_dimensions(logo_path, target_width_mm=82.0)
@@ -489,7 +582,6 @@ class CustomQuizPDF(FPDF):
             except Exception as logo_err:
                 logger.warning("Could not render center logo watermark: %s", logo_err)
 
-        # 2. Darker, Larger Diagonal (45°) Text Watermark (54pt Bold)
         if has_text_wm:
             text_opacity = max(0.15, min(0.24, self.wm_opacity + 0.04))
             self.set_font(self.primary_font, style="B", size=54)
@@ -505,16 +597,16 @@ class CustomQuizPDF(FPDF):
 
         hr, hg, hb = self.header_rgb
         tr, tg, tb = self.title_rgb
-        header_text = str(self.preset.get("header_text", "") or "").strip()
+        header_text = sanitize_pdf_text(self.preset.get("header_text", ""), "")
         logo_path = str(self.preset.get("logo_path", "") or "").strip()
         has_logo = bool(logo_path and os.path.exists(logo_path))
 
-        # Attractive Boxed & Centered Header Banner (Every Page)
         banner_x = 12.0
         banner_w = 186.0
         banner_top = 8.0
 
-        display_header = header_text or str(self.quiz_meta.get("title", "Smart Quiz & Study Notes")).strip()
+        raw_fallback_title = sanitize_pdf_text(self.quiz_meta.get("title", "Smart Quiz & Study Notes"), "Smart Quiz & Study Notes")
+        display_header = header_text or raw_fallback_title
         soft_header_fill = _lighten_rgb(self.header_rgb, 0.90)
 
         self.set_font(self.primary_font, style="B", size=19)
@@ -556,13 +648,16 @@ class CustomQuizPDF(FPDF):
         cursor_y = banner_top + box_h + 3.0
 
         if self.page_no() == 1:
-            title_text = str(
-                self.preset.get("title_text") or self.quiz_meta.get("title") or "Practice Question Paper"
-            ).strip()
-            subtitle_text = str(
-                self.preset.get("subtitle_text")
-                or f"Subject: {self.quiz_meta.get('subject', 'General')}  |  Topic: {self.quiz_meta.get('topic', 'Mixed')}  |  Quiz ID: {self.quiz_meta.get('quiz_id', '')}"
-            ).strip()
+            title_text = sanitize_pdf_text(
+                self.preset.get("title_text") or self.quiz_meta.get("title") or "Practice Question Paper",
+                "Practice Question Paper",
+            )
+            clean_subj = _sanitize_meta_field(self.quiz_meta.get("subject"), "General Studies")
+            clean_topic = _sanitize_meta_field(self.quiz_meta.get("topic"), "Practice Quiz")
+            default_sub = (
+                f"Subject: {clean_subj}  |  Topic: {clean_topic}  |  Quiz ID: {self.quiz_meta.get('quiz_id', '')}"
+            )
+            subtitle_text = sanitize_pdf_text(self.preset.get("subtitle_text"), default_sub)
 
             soft_title_bg = _lighten_rgb(self.title_rgb, 0.93)
             self.set_fill_color(*soft_title_bg)
@@ -594,7 +689,7 @@ class CustomQuizPDF(FPDF):
         self.set_text_color(fr, fg, fb)
 
         date_str = datetime.now(IST).strftime("%d %b %Y")
-        custom_footer = str(self.preset.get("footer_text", "") or "").strip()
+        custom_footer = sanitize_pdf_text(self.preset.get("footer_text", ""), "")
         left_footer = custom_footer[:68] if custom_footer else f"Generated on {date_str}"
 
         self.set_x(12.0)
@@ -608,7 +703,12 @@ def _build_pdf_bytes_sync(
     preset: Dict[str, Any],
 ) -> bytes:
     hydrated = _hydrate_branding_defaults(preset)
-    pdf = CustomQuizPDF(preset=hydrated, quiz_meta=quiz_doc)
+    sanitized_meta = dict(quiz_doc)
+    sanitized_meta["title"] = sanitize_pdf_text(quiz_doc.get("title", "Practice Quiz"), "Practice Quiz")
+    sanitized_meta["subject"] = _sanitize_meta_field(quiz_doc.get("subject"), "General Studies")
+    sanitized_meta["topic"] = _sanitize_meta_field(quiz_doc.get("topic"), "Practice Quiz")
+
+    pdf = CustomQuizPDF(preset=hydrated, quiz_meta=sanitized_meta)
     pdf.alias_nb_pages()
     pdf.add_page()
 
@@ -619,21 +719,25 @@ def _build_pdf_bytes_sync(
     opt_letters = ["A", "B", "C", "D"]
 
     for idx, q in enumerate(questions, start=1):
-        q_text = str(q.get("question", "")).strip()
-        options = list(q.get("options", []))[:4]
+        q_text = sanitize_pdf_text(q.get("question", ""), "")
+        if not q_text:
+            continue
+        options = [sanitize_pdf_text(o, "") for o in list(q.get("options", []))[:4]]
+        if len(options) < 4 or any(not o for o in options):
+            continue
         c_idx = int(q.get("correct_index", 0))
         if c_idx < 0 or c_idx >= len(options):
             c_idx = 0
-        explanation = str(q.get("explanation", "") or "").strip()
+        explanation = sanitize_pdf_text(q.get("explanation", ""), "")
 
-        if pdf.get_y() > 242:
+        if pdf.get_y() > 240:
             pdf.add_page()
 
         pdf.set_x(12.0)
         pdf.set_font(pdf.primary_font, style="B", size=11)
         pdf.set_text_color(15, 23, 42)
-        pdf.multi_cell(w=186.0, h=6.2, text=f"Q{idx}. {q_text}")
-        pdf.ln(1)
+        pdf.multi_cell(w=186.0, h=6.3, text=f"Q{idx}. {q_text}")
+        pdf.ln(1.2)
 
         # TYPE 1: Answer Highlight Only (Compact Revision Sheet — No Explanations)
         if layout_type == "type_1":
@@ -648,8 +752,8 @@ def _build_pdf_bytes_sync(
                 else:
                     pdf.set_font(pdf.primary_font, style="", size=10.2)
                     pdf.set_text_color(51, 65, 85)
-                    pdf.multi_cell(w=182.0, h=5.8, text=f"   ({opt_letters[o_i]}) {opt_text}")
-            pdf.ln(3)
+                    pdf.multi_cell(w=182.0, h=6.0, text=f"   ({opt_letters[o_i]}) {opt_text}")
+            pdf.ln(3.2)
 
         # TYPE 3: Test Series / Mock Paper Style (Part 1: Questions + Options only)
         elif layout_type == "type_3":
@@ -657,8 +761,8 @@ def _build_pdf_bytes_sync(
                 pdf.set_x(16.0)
                 pdf.set_font(pdf.primary_font, style="", size=10.2)
                 pdf.set_text_color(51, 65, 85)
-                pdf.multi_cell(w=182.0, h=5.8, text=f"({opt_letters[o_i]}) {opt_text}")
-            pdf.ln(3)
+                pdf.multi_cell(w=182.0, h=6.0, text=f"({opt_letters[o_i]}) {opt_text}")
+            pdf.ln(3.2)
 
         # TYPE 2 (Default): Explanation Just Below Answer
         else:
@@ -673,15 +777,15 @@ def _build_pdf_bytes_sync(
                 else:
                     pdf.set_font(pdf.primary_font, style="", size=10.2)
                     pdf.set_text_color(51, 65, 85)
-                    pdf.multi_cell(w=182.0, h=5.8, text=f"   ({opt_letters[o_i]}) {opt_text}")
+                    pdf.multi_cell(w=182.0, h=6.0, text=f"   ({opt_letters[o_i]}) {opt_text}")
 
             if explanation:
-                pdf.ln(1)
+                pdf.ln(1.2)
                 pdf.set_x(16.0)
                 pdf.set_font(pdf.primary_font, style="", size=9.6)
                 pdf.set_text_color(51, 65, 85)
-                pdf.multi_cell(w=182.0, h=5.4, text=f"💡 व्याख्या / Explanation: {explanation}")
-            pdf.ln(3.5)
+                pdf.multi_cell(w=182.0, h=5.6, text=f"💡 व्याख्या / Explanation: {explanation}")
+            pdf.ln(3.8)
 
     # PART 2 for TYPE 3 (Test Series / Mock Paper Style): Answer Key + Full Explanations at End
     if layout_type == "type_3":
@@ -694,13 +798,15 @@ def _build_pdf_bytes_sync(
         pdf.ln(3)
 
         for idx, q in enumerate(questions, start=1):
-            options = list(q.get("options", []))[:4]
+            options = [sanitize_pdf_text(o, "") for o in list(q.get("options", []))[:4]]
+            if len(options) < 4 or any(not o for o in options):
+                continue
             c_idx = int(q.get("correct_index", 0))
             if c_idx < 0 or c_idx >= len(options):
                 c_idx = 0
-            explanation = str(q.get("explanation", "") or "").strip()
+            explanation = sanitize_pdf_text(q.get("explanation", ""), "")
 
-            if pdf.get_y() > 250:
+            if pdf.get_y() > 248:
                 pdf.add_page()
 
             pdf.set_x(12.0)
@@ -719,8 +825,8 @@ def _build_pdf_bytes_sync(
                 pdf.set_x(16.0)
                 pdf.set_font(pdf.primary_font, style="", size=9.5)
                 pdf.set_text_color(71, 85, 105)
-                pdf.multi_cell(w=182.0, h=5.3, text=f"💡 व्याख्या / Explanation: {explanation}")
-            pdf.ln(2)
+                pdf.multi_cell(w=182.0, h=5.5, text=f"💡 व्याख्या / Explanation: {explanation}")
+            pdf.ln(2.2)
 
     output_bytes = bytes(pdf.output())
     gc.collect()
@@ -794,30 +900,34 @@ async def generate_interactive_html(
     header_hex = preset["header_color"]
     highlight_hex = preset["highlight_color"]
     footer_hex = preset["footer_color"]
-    header_text = html.escape(str(preset.get("header_text") or "Smart Quiz & CBT Studio"))
-    raw_title = str(preset.get("title_text") or quiz_doc.get("title") or quiz_id)
+    header_text = html.escape(sanitize_pdf_text(preset.get("header_text") or "Smart Quiz & CBT Studio", "Smart Quiz & CBT Studio"))
+    raw_title = sanitize_pdf_text(preset.get("title_text") or quiz_doc.get("title") or quiz_id, quiz_id)
     title_text = html.escape(raw_title)
-    subject = html.escape(str(quiz_doc.get("subject", "General")))
-    topic = html.escape(str(quiz_doc.get("topic", "Mixed")))
-    footer_text = html.escape(str(preset.get("footer_text") or "Offline 3-Mode CBT & Practice App"))
+    subject = html.escape(_sanitize_meta_field(quiz_doc.get("subject"), "General Studies"))
+    topic = html.escape(_sanitize_meta_field(quiz_doc.get("topic"), "Practice Quiz"))
+    footer_text = html.escape(sanitize_pdf_text(preset.get("footer_text") or "Offline 3-Mode CBT & Practice App", "Offline 3-Mode CBT & Practice App"))
     timer_per_q = int(quiz_doc.get("timer", 30))
     neg_mark = float(quiz_doc.get("negative_marking", 0.0))
 
     raw_questions = quiz_doc.get("questions", [])
     clean_q_payload: List[Dict[str, Any]] = []
     for idx, q in enumerate(raw_questions):
-        opts = [str(o) for o in q.get("options", [])[:4]]
-        if len(opts) < 4:
+        opts = [sanitize_pdf_text(o, "") for o in list(q.get("options", []))[:4]]
+        if len(opts) < 4 or any(not o for o in opts):
             continue
         c_idx = int(q.get("correct_index", 0))
         c_idx = c_idx if 0 <= c_idx < 4 else 0
+        q_clean = sanitize_pdf_text(q.get("question", ""), "")
+        if not q_clean:
+            continue
+        exp_clean = sanitize_pdf_text(q.get("explanation", ""), "") or "No explanation provided."
         clean_q_payload.append(
             {
                 "id": idx,
-                "q": str(q.get("question", "")).strip(),
+                "q": q_clean,
                 "opts": opts,
                 "ans": c_idx,
-                "exp": str(q.get("explanation", "") or "No explanation provided.").strip(),
+                "exp": exp_clean,
             }
         )
 
