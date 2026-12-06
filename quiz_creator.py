@@ -6,10 +6,11 @@ Supports:
   2. CSV (.csv) & Excel (.xlsx)
   3. PDF File (<20MB direct upload) & Google Drive Public Link (20MB–200MB+)
      - 2-column spatial block extraction (`fitz`) + watermark stripping (`Pdf Taskari`, `TG:`, `@...`)
-     - Legacy KrutiDev/Chanakya Hindi font auto-detection (`उ¤र`, `क½`, `Ð`, `ü`, `efvecv`, `JeeÙejme`, `ceW`, `nw?`)
-       and direct Groq `qwen/qwen3.8-27b` (fallback `openai/gpt-oss-120b`) decoding & MCQ extraction
-     - Strict Groq blocklist skipping `orpheus`, `whisper`, `guard`, `safeguard`, `tts`, `embed`
-     - Resilient OCR.space Cloud OCR (`1.5s` pacing + automatic `OCREngine=2` -> `OCREngine=1` fallback on HTTP 429/timeout)
+     - Legacy KrutiDev/Chanakya Hindi font auto-detection (`उ¤र`, `क½`, `Ð`, `ü`, `efvecv`, `JeeÙejme`, `ceW`, `nw?`):
+       Renders each page cleanly at `dpi=200` and runs visual OCR (`OCR.space` with automatic Engine 2 -> 1
+       fallback + local `RapidOCR` 2-column fallback) so exact visually printed Hindi + English words and
+       numbers are read without AI decoding hallucinations, then passes clean OCR text to `qwen/qwen3.8-27b`
+       (fallback `openai/gpt-oss-120b`) strictly for JSON structuring.
      - Keeps user in `WAITING_PDF` state on any failure so they can immediately retry
   4. Photo / Screenshot OCR
   5. AI Topic / Exam Generator
@@ -72,7 +73,7 @@ logger = logging.getLogger("quiz_bot.creator")
 TEMP_PDF_PATH = "/tmp/temp_quiz.pdf"
 MAX_DIRECT_FILE_BYTES = 20 * 1024 * 1024  # 20 MB Telegram Bot API limit
 
-# Groq Text/Repair Model Priority & Strict Blocklist
+# Groq Text/Structuring Model Priority & Strict Blocklist
 _GROQ_PREFERRED_MODELS = (
     "qwen/qwen3.8-27b",
     "openai/gpt-oss-120b",
@@ -86,7 +87,7 @@ _GROQ_BLOCKED_MODEL_SUBSTRINGS = (
     "embed",
 )
 
-# Broken KrutiDev / Chanakya legacy Hindi font markers (including bilingual files where English is readable)
+# Broken KrutiDev / Chanakya legacy Hindi font markers
 _LEGACY_HINDI_FONT_MARKERS = (
     "उ¤र",
     "क½",
@@ -98,11 +99,11 @@ _LEGACY_HINDI_FONT_MARKERS = (
     "nw?",
 )
 
-# OCR.space Cloud OCR configuration
+# Visual OCR configuration for legacy-font & scanned pages (`dpi=200`)
 _OCR_SPACE_URL = "https://api.ocr.space/parse/image"
-_OCR_RENDER_DPI = 130
-_OCR_JPEG_QUALITY = 75
-_OCR_MAX_WIDTH = 1100
+_OCR_RENDER_DPI = 200
+_OCR_JPEG_QUALITY = 85
+_OCR_MAX_WIDTH = 1500
 
 (
     STATE_SOURCE_SELECT,
@@ -325,7 +326,9 @@ def _parse_xlsx_bytes(data: bytes) -> List[Dict[str, Any]]:
 
 
 # -----------------------------------------------------------------------------
-# Enhanced PDF Parsing Helpers (Groq Blocklist, Legacy Hindi Decoder, OCR.space 429 Resilience)
+# Enhanced PDF Parsing Helpers:
+#   1. Visual OCR at dpi=200 (OCR.space + local RapidOCR fallback) for Legacy Hindi Fonts & Scanned Pages
+#   2. Strict JSON Structuring via Groq (`qwen/qwen3.8-27b` -> `openai/gpt-oss-120b`) without word guessing
 # -----------------------------------------------------------------------------
 def _clean_pdf_watermarks(text: str) -> str:
     """Strip noisy Telegram/pirated PDF watermarks (`Pdf Taskari`, `TG:`, `@...`, `click here`)."""
@@ -342,8 +345,8 @@ def _clean_pdf_watermarks(text: str) -> str:
 def _has_broken_legacy_hindi_font(text: str) -> Tuple[bool, List[str]]:
     """
     Detect broken KrutiDev / Chanakya legacy Hindi font glyphs (`उ¤र`, `क½`, `Ð`, `ü`,
-    `efvecv`, `JeeÙejme`, `ceW`, `nw?`) even when English text in the same bilingual file
-    (such as `Biology_VOLUME_II`) is readable.
+    `efvecv`, `JeeÙejme`, `ceW`, `nw?`). When detected, pages are rendered visually at 200 DPI
+    and read via OCR instead of asking an LLM to guess garbled glyphs.
     """
     if not text:
         return False, []
@@ -355,8 +358,7 @@ async def _get_safe_groq_text_models(client: AsyncGroq) -> Tuple[List[str], Opti
     """
     Build an ordered list of safe Groq text models:
       - Always prioritizes `qwen/qwen3.8-27b` first, then `openai/gpt-oss-120b`.
-      - Queries `client.models.list()` to add any active chat models while strictly
-        blocking/skipping any model ID containing `orpheus`, `whisper`, `guard`, `safeguard`, `tts`, or `embed`.
+      - Strictly blocks/skips any model ID containing `orpheus`, `whisper`, `guard`, `safeguard`, `tts`, or `embed`.
     """
     selected: List[str] = list(_GROQ_PREFERRED_MODELS)
     try:
@@ -368,7 +370,6 @@ async def _get_safe_groq_text_models(client: AsyncGroq) -> Tuple[List[str], Opti
         ]
         if available_ids:
             avail_set = set(available_ids)
-            # Keep preferred models that exist on key at the very front
             ordered = [m for m in _GROQ_PREFERRED_MODELS if m in avail_set]
             for mid in available_ids:
                 low = mid.lower()
@@ -382,7 +383,6 @@ async def _get_safe_groq_text_models(client: AsyncGroq) -> Tuple[List[str], Opti
     except Exception as exc:
         logger.warning("Groq models.list() lookup fallback to defaults: %s", exc)
 
-    # Final safety guard ensuring zero blocked models are ever returned
     safe_models = [
         m for m in selected
         if not any(bad in m.lower() for bad in _GROQ_BLOCKED_MODEL_SUBSTRINGS)
@@ -392,36 +392,34 @@ async def _get_safe_groq_text_models(client: AsyncGroq) -> Tuple[List[str], Opti
     return safe_models, None
 
 
-_GROQ_LEGACY_DECODE_SYSTEM_PROMPT = (
-    "You are an expert Indian competitive exam MCQ parser and legacy Hindi font decoder "
-    "(KrutiDev / Chanakya to clean Unicode Devanagari). The input text comes from a 2-column "
-    "bilingual or Hindi exam PDF (such as Ghatna Chakra Purvavlokan or Youth Competition Biology Volume II) "
-    "where English text may be readable while Hindi text contains broken legacy font glyphs "
-    "(such as 'उ¤र', 'क½', 'Ð', 'ü', 'efvecv', 'JeeÙejme', 'ceW', 'nw?').\n"
-    "YOUR TASK:\n"
-    "1. Decode all broken KrutiDev/Chanakya Hindi glyphs into accurate, clean Unicode Devanagari while "
-    "preserving all English questions, options, and explanations intact.\n"
+_GROQ_JSON_STRUCTURE_SYSTEM_PROMPT = (
+    "You are a strict, verbatim Indian competitive exam MCQ JSON formatter "
+    "(Ghatna Chakra Purvavlokan, Drishti NCERT, UPSC, BPSC, UPPSC, SSC, TGT/PGT). "
+    "The user will provide clean OCR text read from an exam PDF page.\n"
+    "STRICT VERBATIM RULES:\n"
+    "1. DO NOT invent, paraphrase, translate, or alter ANY Hindi or English words, names, places, "
+    "years, or numbers from the OCR text. Copy the exact printed text verbatim.\n"
     "2. Preserve exact 2-column reading order (left column top-to-bottom first, then right column) "
     "and strip watermarks ('Pdf Taskari', 'TG:', '@...', 'click here').\n"
     "3. Keep internal numbered statements like '(1) ... (2) ... (3) ... (4)' inside their parent question.\n"
     "4. Return a valid JSON object with a single top-level key `questions` containing a list of objects, "
     "each with:\n"
-    '   - "question": string\n'
+    '   - "question": string (exact verbatim question text)\n'
     '   - "options": array of 4 or 5 strings for (a), (b), (c), (d), [and optional (e)]\n'
     '   - "correct_index": integer (0=a, 1=b, 2=c, 3=d, 4=e)\n'
-    '   - "explanation": string (full explanation; if it says "उपर्युक्त प्रश्न की व्याख्या देखें", '
+    '   - "explanation": string (exact verbatim explanation; if it says "उपर्युक्त प्रश्न की व्याख्या देखें", '
     "copy the explanation from the preceding question)."
 )
 
 
-async def _decode_legacy_hindi_and_extract_via_groq(
-    column_sorted_text: str,
+async def _structure_clean_ocr_text_via_groq(
+    clean_ocr_text: str,
     progress_msg: Optional[Any] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
-    Route 2-column sorted text directly to `qwen/qwen3.8-27b` (fallback `openai/gpt-oss-120b`)
-    with `response_format={"type": "json_object"}` to decode broken KrutiDev/Chanakya Hindi
-    into clean Unicode Devanagari and extract all structured MCQs.
+    Pass clean Unicode OCR text to `qwen/qwen3.8-27b` (fallback `openai/gpt-oss-120b`)
+    ONLY to structure the exact questions, 4–5 options, answers, and explanations into JSON
+    without changing any numbers or words.
     """
     api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not api_key:
@@ -435,13 +433,13 @@ async def _decode_legacy_hindi_and_extract_via_groq(
     if progress_msg is not None:
         try:
             await progress_msg.edit_text(
-                f"🔤 लेगेसी हिंदी फ़ॉन्ट पहचाना गया — `{candidate_models[0]}` से देवनागरी डिकोड और प्रश्न निकाले जा रहे हैं...",
+                f"🧩 `{candidate_models[0]}` से OCR टेक्स्ट को प्रश्नों (JSON) में व्यवस्थित किया जा रहा है...",
                 parse_mode="Markdown",
             )
         except BadRequest:
             pass
 
-    cleaned_input = _clean_pdf_watermarks(column_sorted_text)
+    cleaned_input = _clean_pdf_watermarks(clean_ocr_text)
     chunk_size = 10500
     all_raw_items: List[Dict[str, Any]] = []
     last_err: Optional[str] = None
@@ -455,17 +453,17 @@ async def _decode_legacy_hindi_and_extract_via_groq(
                 completion = await client.chat.completions.create(
                     model=model_name,
                     messages=[
-                        {"role": "system", "content": _GROQ_LEGACY_DECODE_SYSTEM_PROMPT},
+                        {"role": "system", "content": _GROQ_JSON_STRUCTURE_SYSTEM_PROMPT},
                         {
                             "role": "user",
                             "content": (
-                                "Decode any broken KrutiDev/Chanakya Hindi glyphs into Unicode Devanagari, "
-                                "preserve English text, and extract all MCQs as JSON:\n\n" + chunk
+                                "Structure all numbered Hindi/English MCQs from this clean OCR text into JSON "
+                                "verbatim without changing any words or numbers:\n\n" + chunk
                             ),
                         },
                     ],
                     response_format={"type": "json_object"},
-                    temperature=0.1,
+                    temperature=0.0,
                     max_tokens=4096,
                 )
                 content_str = (completion.choices[0].message.content or "").strip()
@@ -488,20 +486,20 @@ async def _decode_legacy_hindi_and_extract_via_groq(
                 last_err = f"{model_name} extracted 0 MCQs"
             except Exception as exc:
                 last_err = f"{model_name} {type(exc).__name__}: {str(exc)[:120]}"
-                logger.warning("Groq legacy Hindi decode failed on %s: %s", model_name, last_err)
+                logger.warning("Groq JSON structuring failed on %s: %s", model_name, last_err)
                 await asyncio.sleep(0.4)
 
         if not chunk_ok and last_err:
-            logger.info("Groq chunk failed: %s", last_err)
+            logger.info("Groq structuring chunk failed: %s", last_err)
 
     normalized = normalize_mcq_dicts(all_raw_items)
     if not normalized:
-        return [], last_err or "Groq legacy Hindi decoder returned 0 valid MCQs"
+        return [], last_err or "Groq JSON structurer returned 0 valid MCQs"
     return normalized, None
 
 
-def _render_page_grayscale_jpeg_sync(pdf_path: str, page_index: int) -> bytes:
-    """Render a single page at 130 DPI grayscale JPEG (max width 1100px) and free memory."""
+def _render_page_200dpi_jpeg_sync(pdf_path: str, page_index: int) -> bytes:
+    """Render a single page cleanly at `dpi=200` Grayscale JPEG and free memory immediately."""
     doc = fitz.open(pdf_path)
     try:
         page = doc.load_page(page_index)
@@ -532,22 +530,135 @@ def _render_page_grayscale_jpeg_sync(pdf_path: str, page_index: int) -> bytes:
         gc.collect()
 
 
-async def _ocr_pdf_via_ocrspace_resilient(
+def _reconstruct_ocrspace_2col_text(parsed_result: Dict[str, Any]) -> str:
+    """Sort OCR.space TextOverlay lines into Left Column then Right Column top-to-bottom."""
+    overlay = parsed_result.get("TextOverlay") or {}
+    lines_data = overlay.get("Lines") or []
+    if not lines_data:
+        return _clean_pdf_watermarks(str(parsed_result.get("ParsedText", "")))
+
+    extracted: List[Tuple[float, float, str]] = []
+    max_right = 0.0
+    for ln in lines_data:
+        txt = str(ln.get("LineText", "")).strip()
+        if not txt:
+            continue
+        top = float(ln.get("MinTop", 0.0))
+        words = ln.get("Words") or []
+        if words:
+            left = min(float(w.get("Left", 0.0)) for w in words)
+            right = max(float(w.get("Left", 0.0)) + float(w.get("Width", 0.0)) for w in words)
+        else:
+            left = 0.0
+            right = 0.0
+        if right > max_right:
+            max_right = right
+        extracted.append((top, left, txt))
+
+    if not extracted:
+        return _clean_pdf_watermarks(str(parsed_result.get("ParsedText", "")))
+
+    split_x = (max_right * 0.48) if max_right > 100 else 500.0
+    left_col = [t for t in extracted if t[1] < split_x]
+    right_col = [t for t in extracted if t[1] >= split_x]
+    left_col.sort(key=lambda t: (round(t[0], 1), round(t[1], 1)))
+    right_col.sort(key=lambda t: (round(t[0], 1), round(t[1], 1)))
+    return _clean_pdf_watermarks("\n".join(t[2] for t in (left_col + right_col)))
+
+
+def _run_local_rapidocr_200dpi_fallback_sync(pdf_path: str) -> Tuple[str, Optional[str]]:
+    """
+    Local 2-column RapidOCR fallback at `dpi=200` (downscaled to max 1000px width)
+    when OCR.space is unavailable or rate-limited.
+    """
+    try:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore
+    except Exception as imp_err:
+        return "", f"RapidOCR not installed ({imp_err})"
+
+    try:
+        import numpy as np  # type: ignore
+    except Exception:
+        np = None
+
+    try:
+        engine = RapidOCR()
+    except Exception as init_err:
+        return "", f"RapidOCR init failed: {init_err}"
+
+    doc = fitz.open(pdf_path)
+    all_pages: List[str] = []
+    try:
+        for p_idx in range(len(doc)):
+            page = doc.load_page(p_idx)
+            try:
+                pix = page.get_pixmap(dpi=_OCR_RENDER_DPI, colorspace=fitz.csGRAY, alpha=False)
+                w, h = pix.width, pix.height
+                img = Image.frombytes("L", (w, h), pix.samples)
+                del pix
+
+                if w > 1000:
+                    scale = 1000.0 / float(w)
+                    new_h = max(1, int(round(h * scale)))
+                    resized = img.resize((1000, new_h), Image.Resampling.BILINEAR)
+                    img.close()
+                    img = resized
+                    w, h = 1000, new_h
+
+                mid_x = w // 2
+                page_lines: List[str] = []
+                for crop_box in ((0, 0, mid_x, h), (mid_x, 0, w, h)):
+                    crop = img.crop(crop_box)
+                    try:
+                        inp: Any = np.array(crop) if np is not None else None
+                        if inp is None:
+                            b = io.BytesIO()
+                            crop.save(b, format="PNG")
+                            inp = b.getvalue()
+                        res, _ = engine(inp)
+                        if res:
+                            items = [
+                                (float(r[0][0][1]), float(r[0][0][0]), str(r[1]).strip())
+                                for r in res
+                                if r and len(r) >= 2 and str(r[1]).strip()
+                            ]
+                            items.sort(key=lambda t: (round(t[0], 1), round(t[1], 1)))
+                            page_lines.extend(t[2] for t in items)
+                    finally:
+                        crop.close()
+                        gc.collect()
+                img.close()
+                cleaned_pg = _clean_pdf_watermarks("\n".join(page_lines))
+                if cleaned_pg:
+                    all_pages.append(cleaned_pg)
+            finally:
+                page = None
+                gc.collect()
+    finally:
+        doc.close()
+        gc.collect()
+
+    combined = "\n\n".join(all_pages).strip()
+    if not combined:
+        return "", "Local RapidOCR extracted 0 characters"
+    return combined, None
+
+
+async def _ocr_pdf_200dpi_resilient(
     pdf_path: str,
     page_count: int,
     progress_msg: Optional[Any] = None,
 ) -> Tuple[str, Optional[str]]:
     """
-    Resilient OCR.space Cloud OCR for scanned/image-only PDFs (`char_count < 100`):
-      - Uses `os.getenv("OCR_SPACE_API_KEY", "helloworld")`
-      - Sleeps `1.5s` (`await asyncio.sleep(1.5)`) between pages to avoid rate limits
-      - Automatically falls back from `OCREngine=2` to `OCREngine=1` on `HTTP 429` or timeout
+    Render each page at `dpi=200` and extract exact visually printed Hindi + English text
+    using `OCR_SPACE_API_KEY` (with 1.5s pacing and `OCREngine=2` -> `OCREngine=1` fallback),
+    falling back to local 2-column `RapidOCR` if OCR.space fails or hits rate limits.
     """
     api_key = os.getenv("OCR_SPACE_API_KEY", "helloworld").strip() or "helloworld"
     all_pages_text: List[str] = []
     last_err: Optional[str] = None
 
-    timeout = httpx.Timeout(connect=15.0, read=45.0, write=30.0, pool=15.0)
+    timeout = httpx.Timeout(connect=15.0, read=50.0, write=30.0, pool=15.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         for p_idx in range(page_count):
             if p_idx > 0:
@@ -556,12 +667,12 @@ async def _ocr_pdf_via_ocrspace_resilient(
             if progress_msg is not None:
                 try:
                     await progress_msg.edit_text(
-                        f"☁️ Cloud OCR (OCR.space): पेज {p_idx + 1}/{page_count} पढ़ा जा रहा है..."
+                        f"👁️ Visual OCR (200 DPI): पेज {p_idx + 1}/{page_count} से सटीक हिंदी/अंग्रेज़ी टेक्स्ट पढ़ा जा रहा है..."
                     )
                 except BadRequest:
                     pass
 
-            jpeg_bytes = await asyncio.to_thread(_render_page_grayscale_jpeg_sync, pdf_path, p_idx)
+            jpeg_bytes = await asyncio.to_thread(_render_page_200dpi_jpeg_sync, pdf_path, p_idx)
             page_text_extracted = ""
 
             try:
@@ -572,13 +683,14 @@ async def _ocr_pdf_via_ocrspace_resilient(
                             "apikey": api_key,
                             "language": "hin",
                             "OCREngine": engine_num,
+                            "isOverlayRequired": "true",
                             "scale": "true",
                         }
                         resp = await client.post(_OCR_SPACE_URL, data=data, files=files)
 
                         if resp.status_code == 429:
                             last_err = f"OCR.space HTTP 429 rate-limit on Engine {engine_num} (page {p_idx + 1})"
-                            logger.warning("%s — falling back to OCREngine=1 after backoff", last_err)
+                            logger.warning("%s — falling back to OCREngine=1", last_err)
                             await asyncio.sleep(1.5)
                             continue
 
@@ -594,8 +706,7 @@ async def _ocr_pdf_via_ocrspace_resilient(
 
                         parsed_results = payload.get("ParsedResults") or []
                         if parsed_results:
-                            raw_ocr = str(parsed_results[0].get("ParsedText", "")).strip()
-                            cleaned_ocr = _clean_pdf_watermarks(raw_ocr)
+                            cleaned_ocr = _reconstruct_ocrspace_2col_text(parsed_results[0])
                             if cleaned_ocr:
                                 page_text_extracted = cleaned_ocr
                                 break
@@ -612,9 +723,22 @@ async def _ocr_pdf_via_ocrspace_resilient(
                 all_pages_text.append(page_text_extracted)
 
     combined = "\n\n".join(all_pages_text).strip()
-    if not combined:
-        return "", last_err or "OCR.space returned 0 characters across all pages"
-    return combined, None
+    if combined:
+        return combined, None
+
+    # Fallback to local 2-column RapidOCR if OCR.space returned empty/rate-limited
+    logger.info("OCR.space yielded empty text (%s); trying local 200-DPI RapidOCR fallback...", last_err)
+    if progress_msg is not None:
+        try:
+            await progress_msg.edit_text("🔍 लोकल RapidOCR (200 DPI) से पेज पढ़े जा रहे हैं...")
+        except BadRequest:
+            pass
+
+    local_ocr_text, rapid_err = await asyncio.to_thread(_run_local_rapidocr_200dpi_fallback_sync, pdf_path)
+    if local_ocr_text:
+        return local_ocr_text, None
+
+    return "", f"{last_err or 'OCR.space empty'} -> {rapid_err or 'RapidOCR empty'}"
 
 
 async def _run_upgraded_pdf_pipeline(
@@ -624,13 +748,15 @@ async def _run_upgraded_pdf_pipeline(
     """
     Integrated PDF extraction pipeline inside `quiz_creator.py`:
       1. Extracts 2-column spatially sorted text (`fitz`) and strips `Pdf Taskari`, `TG:`, `@...`.
-      2. Checks for broken KrutiDev/Chanakya legacy Hindi glyphs (`उ¤र`, `क½`, `Ð`, `ü`,
-         `efvecv`, `JeeÙejme`, `ceW`, `nw?`) — even when English text in the same bilingual file is readable —
-         and routes directly to `qwen/qwen3.8-27b` (fallback `openai/gpt-oss-120b`) to decode and extract MCQs.
-      3. If clean Unicode text (`>= 100` chars) with no legacy font corruption, runs local State-Machine parser first.
-      4. If scanned/image-only PDF (`< 100` chars), runs resilient OCR.space (`1.5s` delay + Engine 2 -> Engine 1 fallback)
-         followed by State-Machine / Groq text extraction.
-      5. Delegates to `pdf_parser.parse_pdf_file` as final backup if needed.
+      2. If broken KrutiDev/Chanakya legacy Hindi glyphs (`उ¤र`, `क½`, `Ð`, `ü`, `efvecv`,
+         `JeeÙejme`, `ceW`, `nw?`) are detected OR `char_count < 100`:
+         - Renders each page cleanly at `dpi=200` and runs visual OCR (`OCR.space` / `RapidOCR`)
+           so exact visually printed Hindi + English words and numbers are read without hallucination.
+         - Parses the clean OCR text via State-Machine parser first, and if needed passes the
+           clean OCR text to `qwen/qwen3.8-27b` (fallback `openai/gpt-oss-120b`) ONLY to structure
+           into JSON verbatim without changing any words or numbers.
+      3. If clean Unicode text (`>= 100` chars) with no legacy font corruption, runs local State-Machine
+         parser first (with `qwen/qwen3.8-27b` JSON structuring backup).
     """
     doc = fitz.open(pdf_path)
     page_count = len(doc)
@@ -658,64 +784,67 @@ async def _run_upgraded_pdf_pipeline(
     column_sorted_text = _clean_pdf_watermarks("\n\n".join(page_texts))
     diag_notes: List[str] = []
 
-    # Case A: Legacy KrutiDev / Chanakya Hindi Font Detected (even in bilingual English+Hindi PDFs)
     has_legacy_hindi, found_markers = _has_broken_legacy_hindi_font(column_sorted_text or raw_combined)
-    if char_count >= 100 and has_legacy_hindi:
-        logger.info("Broken legacy Hindi font glyphs detected %s; routing to Groq qwen/qwen3.8-27b...", found_markers)
-        decoded_qs, groq_err = await _decode_legacy_hindi_and_extract_via_groq(
-            column_sorted_text=column_sorted_text or raw_combined,
-            progress_msg=progress_msg,
+
+    # Case A: Legacy Hindi Font OR Scanned Image PDF -> Visual 200-DPI OCR First (Zero Hallucination)
+    if char_count < 100 or has_legacy_hindi:
+        trigger_label = (
+            f"LegacyHindiFont({','.join(found_markers)})"
+            if has_legacy_hindi
+            else f"ScannedPDF({char_count} chars)"
         )
-        if decoded_qs:
-            return decoded_qs, None
-        if groq_err:
-            diag_notes.append(f"LegacyHindiDecode({','.join(found_markers)}): {groq_err}")
+        logger.info("%s detected — rendering at 200 DPI for visual OCR...", trigger_label)
 
-    # Case B: Clean Unicode Text Layer (`>= 100` chars) -> Local 2-Column State-Machine Parser First
-    if char_count >= 100 and not has_legacy_hindi:
-        local_qs, local_note = parse_mcqs_state_machine(column_sorted_text)
-        if local_qs:
-            return local_qs, None
-        diag_notes.append(f"LocalParser: {local_note}")
-
-        # Try Groq active text model repair when text exists but regex found 0 MCQs
-        repaired_qs, groq_err = await _decode_legacy_hindi_and_extract_via_groq(
-            column_sorted_text=column_sorted_text,
-            progress_msg=progress_msg,
-        )
-        if repaired_qs:
-            return repaired_qs, None
-        if groq_err:
-            diag_notes.append(f"GroqRepair: {groq_err}")
-
-    # Case C: Scanned / Image-Only PDF (`< 100` chars) -> Resilient OCR.space (1.5s delay + Engine 2 -> Engine 1)
-    if char_count < 100:
-        ocr_text, ocr_err = await _ocr_pdf_via_ocrspace_resilient(
+        ocr_text, ocr_err = await _ocr_pdf_200dpi_resilient(
             pdf_path=pdf_path,
             page_count=page_count,
             progress_msg=progress_msg,
         )
         if ocr_text:
+            # Try deterministic State-Machine parser on clean OCR text first
             ocr_qs, ocr_note = parse_mcqs_state_machine(ocr_text)
             if ocr_qs:
                 return ocr_qs, None
-            repaired_ocr_qs, groq_err = await _decode_legacy_hindi_and_extract_via_groq(
-                column_sorted_text=ocr_text,
+
+            # Pass clean OCR text to qwen/qwen3.8-27b ONLY to structure verbatim into JSON
+            structured_qs, groq_err = await _structure_clean_ocr_text_via_groq(
+                clean_ocr_text=ocr_text,
                 progress_msg=progress_msg,
             )
-            if repaired_ocr_qs:
-                return repaired_ocr_qs, None
-            diag_notes.append(f"OCR+Parse: {ocr_note} | {groq_err or ''}".strip(" |"))
-        elif ocr_err:
-            diag_notes.append(f"OCR.space: {ocr_err}")
+            if structured_qs:
+                return structured_qs, None
 
-    # Final backup via existing `pdf_parser.parse_pdf_file`
-    backup_qs, backup_diag = await parse_pdf_file(pdf_path, progress_msg=progress_msg)
-    if backup_qs:
-        return backup_qs, None
+            diag_notes.append(f"{trigger_label}->OCR->Parse: {ocr_note} | {groq_err or ''}".strip(" |"))
+            column_sorted_text = ocr_text
+        elif ocr_err:
+            diag_notes.append(f"{trigger_label}->OCR: {ocr_err}")
+
+    # Case B: Clean Unicode Text Layer (`>= 100` chars, no legacy font corruption)
+    else:
+        local_qs, local_note = parse_mcqs_state_machine(column_sorted_text)
+        if local_qs:
+            return local_qs, None
+        diag_notes.append(f"LocalParser: {local_note}")
+
+        repaired_qs, groq_err = await _structure_clean_ocr_text_via_groq(
+            clean_ocr_text=column_sorted_text,
+            progress_msg=progress_msg,
+        )
+        if repaired_qs:
+            return repaired_qs, None
+        if groq_err:
+            diag_notes.append(f"GroqStructurer: {groq_err}")
+
+    # Final backup via existing `pdf_parser.parse_pdf_file` (only when not broken legacy Hindi)
+    if not has_legacy_hindi:
+        backup_qs, backup_diag = await parse_pdf_file(pdf_path, progress_msg=progress_msg)
+        if backup_qs:
+            return backup_qs, None
+        if backup_diag and not diag_notes:
+            diag_notes.append(backup_diag)
 
     sample_120 = re.sub(r"\s+", " ", (column_sorted_text or raw_combined)).strip()[:120] or "EMPTY"
-    combined_reason = " -> ".join(diag_notes) if diag_notes else (backup_diag or "No valid MCQs found")
+    combined_reason = " -> ".join(diag_notes) if diag_notes else "No valid MCQs found"
     return [], (
         f"(Reason: Pages={page_count} | ExtractedChars={char_count} | "
         f"Error={combined_reason} | Sample={sample_120})"
@@ -924,7 +1053,7 @@ async def handle_spreadsheet_input(update: Update, context: ContextTypes.DEFAULT
 
 
 # -----------------------------------------------------------------------------
-# Source 3: PDF Handler (Upgraded Legacy Hindi Decoder + Resilient OCR.space)
+# Source 3: PDF Handler (200-DPI Visual OCR for Legacy Fonts + Verbatim Groq Structuring)
 # -----------------------------------------------------------------------------
 async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     message = update.effective_message
