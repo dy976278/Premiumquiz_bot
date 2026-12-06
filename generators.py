@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-Visual Scorecard, Top-3 Winner Certificates, Granular Hex-Branded Custom PDF Generator,
+Visual Scorecard, Top-3 Winner Certificates, Granular Hex-Branded Custom PDF Generator
+(with Crash-Proof WeasyPrint HTML-to-PDF + Automatic FPDF Fallback),
 Interactive `/branding` Studio (`brand_*` callbacks + `/color-picker` WebApp data),
 and 3-Mode Self-Contained Offline HTML WebApp Generator (`generators.py`).
 """
 
 import asyncio
+import base64
 import gc
 import html
 import io
@@ -13,6 +15,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -44,6 +47,16 @@ from config import config
 from database import db
 
 logger = logging.getLogger("quiz_bot.generators")
+
+# Crash-proof optional WeasyPrint import (never crashes startup if system Pango/Cairo libs are absent)
+try:
+    import weasyprint  # type: ignore
+
+    WEASYPRINT_AVAILABLE = True
+except Exception as _wp_import_err:
+    weasyprint = None  # type: ignore
+    WEASYPRINT_AVAILABLE = False
+    logger.warning("WeasyPrint unavailable at startup; using FPDF fallback: %s", _wp_import_err)
 
 IST = ZoneInfo("Asia/Kolkata")
 FONTS_DIR = "./fonts"
@@ -119,6 +132,11 @@ _DEVANAGARI_COMBINING_MARKS_RE = re.compile(
 _GARBLED_META_EXACT = {"ha", "ka", "ha db", "ggj", "na", "n/a", "none", "null", "unknown"}
 
 
+def _nfc(text: str) -> str:
+    """Normalize text to Unicode NFC so Devanagari matras and conjuncts render cleanly."""
+    return unicodedata.normalize("NFC", text) if text else ""
+
+
 def _is_garbled_segment(segment: str) -> bool:
     """Detect whether a line or trailing sentence segment contains corrupted KrutiDev/legacy font junk."""
     seg = segment.strip()
@@ -161,12 +179,12 @@ def _is_garbled_segment(segment: str) -> bool:
 def sanitize_explanation(raw_explanation: Any) -> str:
     """
     Clean corrupted or garbled lines/trailing segments in `explanation` after opening lines
-    while keeping clean Hindi and English explanation text intact.
+    while keeping clean Hindi and English explanation text intact (Unicode NFC normalized).
     """
     if not raw_explanation:
         return ""
 
-    text = str(raw_explanation).replace("\r\n", "\n").replace("\r", "\n")
+    text = _nfc(str(raw_explanation)).replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]", "", text)
     text = _STRAY_JUNK_SYMBOLS_RE.sub("", text).strip()
     if not text:
@@ -197,24 +215,23 @@ def sanitize_explanation(raw_explanation: Any) -> str:
         if hit_corruption:
             break
 
-    return "\n".join(kept_lines).strip()
+    return _nfc("\n".join(kept_lines).strip())
 
 
 def sanitize_pdf_text(raw_text: Any, fallback: str = "") -> str:
     """
     Sanitize `question`, `options`, `explanation`, `subject`, or `topic` before PDF rendering:
+      - Normalizes to Unicode NFC
       - Removes control characters and stray legacy font symbols
-      - Splits by newline/sentence and strips out any line or trailing segment containing
-        garbled KrutiDev/legacy font junk
-      - Collapses excess whitespace cleanly for smooth wrapping within PDF margins
+      - Strips out any line or trailing segment containing garbled KrutiDev/legacy font junk
     """
     if raw_text is None:
-        return fallback
-    text = str(raw_text).replace("\r\n", "\n").replace("\r", "\n")
+        return _nfc(fallback)
+    text = _nfc(str(raw_text)).replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]", "", text)
     text = _STRAY_JUNK_SYMBOLS_RE.sub("", text).strip()
     if not text:
-        return fallback
+        return _nfc(fallback)
 
     cleaned_lines: List[str] = []
     for raw_line in text.split("\n"):
@@ -235,9 +252,9 @@ def sanitize_pdf_text(raw_text: Any, fallback: str = "") -> str:
         if rejoined and not _is_garbled_segment(rejoined):
             cleaned_lines.append(rejoined)
 
-    result = "\n".join(cleaned_lines).strip()
+    result = _nfc("\n".join(cleaned_lines).strip())
     if not result:
-        return fallback
+        return _nfc(fallback)
     return result
 
 
@@ -246,7 +263,7 @@ def _sanitize_meta_field(raw_val: Any, fallback_label: str) -> str:
     If `subject` or `topic` is garbled/short legacy junk (like "Ha", "Ka", "Ha db", "GgJ"),
     replace it cleanly with `"General Studies"` / `"Practice Set"`.
     """
-    val = re.sub(r"\s+", " ", str(raw_val or "")).strip()
+    val = _nfc(re.sub(r"\s+", " ", str(raw_val or "")).strip())
     if not val:
         return fallback_label
     if val.lower() in _GARBLED_META_EXACT:
@@ -370,6 +387,10 @@ def _lighten_rgb(rgb: Tuple[int, int, int], factor: float = 0.87) -> Tuple[int, 
         int(g + (255 - g) * factor),
         int(b + (255 - b) * factor),
     )
+
+
+def _rgb_to_hex(rgb: Tuple[int, int, int]) -> str:
+    return f"#{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}"
 
 
 def _get_logo_aspect_dimensions(logo_path: str, target_width_mm: float = 82.0) -> Tuple[float, float]:
@@ -557,7 +578,326 @@ async def generate_winner_certificates(
 
 
 # -----------------------------------------------------------------------------
-# 3. Granular Color & 3-Layout Custom Printable PDF Builder (`fpdf2` + `uharfbuzz`)
+# 3A. WeasyPrint HTML-to-PDF Engine (HarfBuzz/Pango Native Devanagari Shaping)
+# -----------------------------------------------------------------------------
+def _logo_to_data_uri(logo_path: str) -> str:
+    """Convert local logo file into base64 data URI for WeasyPrint offline rendering."""
+    if not logo_path or not os.path.exists(logo_path):
+        return ""
+    try:
+        ext = os.path.splitext(logo_path)[1].lower().lstrip(".")
+        mime = "image/jpeg" if ext in ("jpg", "jpeg") else "image/png"
+        with open(logo_path, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+    except Exception:
+        return ""
+
+
+def _build_weasyprint_pdf_bytes_sync(
+    quiz_doc: Dict[str, Any],
+    questions: List[Dict[str, Any]],
+    preset: Dict[str, Any],
+) -> bytes:
+    """
+    Render Explanation Notes PDF via WeasyPrint with Unicode NFC normalization,
+    explicit `"Noto Sans Devanagari", "DejaVu Sans", sans-serif` font stacks,
+    boxed centered header, bold footer, center logo & diagonal watermarks,
+    and all 3 layout types (`type_1`, `type_2`, `type_3`).
+    """
+    if not WEASYPRINT_AVAILABLE or weasyprint is None:
+        raise RuntimeError("WeasyPrint is not available in this runtime environment.")
+
+    hydrated = _hydrate_branding_defaults(preset)
+    layout_type = hydrated["layout_mode"]
+
+    header_color = hydrated["header_color"]
+    title_color = hydrated["title_color"]
+    footer_color = hydrated["footer_color"]
+    wm_color = hydrated["wm_color"]
+    highlight_color = hydrated["highlight_color"]
+    wm_opacity = float(hydrated["wm_opacity"])
+
+    soft_header_bg = _rgb_to_hex(_lighten_rgb(hex_to_rgb(header_color, (30, 58, 138)), 0.90))
+    soft_title_bg = _rgb_to_hex(_lighten_rgb(hex_to_rgb(title_color, (15, 23, 42)), 0.93))
+    soft_highlight_bg = _rgb_to_hex(_lighten_rgb(hex_to_rgb(highlight_color, (22, 163, 74)), 0.88))
+
+    raw_quiz_title = sanitize_pdf_text(quiz_doc.get("title", "Practice Quiz"), "Practice Quiz")
+    header_text = sanitize_pdf_text(hydrated.get("header_text", ""), "") or raw_quiz_title
+    title_text = sanitize_pdf_text(hydrated.get("title_text") or raw_quiz_title, raw_quiz_title)
+
+    clean_subj = _sanitize_meta_field(quiz_doc.get("subject"), "General Studies")
+    clean_topic = _sanitize_meta_field(quiz_doc.get("topic"), "Practice Set")
+    default_sub = f"Subject: {clean_subj}  |  Topic: {clean_topic}  |  Quiz ID: {quiz_doc.get('quiz_id', '')}"
+    subtitle_text = sanitize_pdf_text(hydrated.get("subtitle_text"), default_sub)
+
+    date_str = datetime.now(IST).strftime("%d %b %Y")
+    custom_footer = sanitize_pdf_text(hydrated.get("footer_text", ""), "")
+    left_footer = custom_footer[:72] if custom_footer else f"Generated on {date_str}"
+
+    logo_path = str(hydrated.get("logo_path", "") or "").strip()
+    logo_uri = _logo_to_data_uri(logo_path)
+    wm_enabled = bool(hydrated.get("watermark_enabled"))
+    wm_text = sanitize_pdf_text(hydrated.get("watermark_text", ""), "")[:48]
+
+    font_face_css = ""
+    if os.path.exists(FONT_DEVANAGARI_PATH):
+        font_face_css += f"""
+        @font-face {{
+          font-family: 'Noto Sans Devanagari';
+          src: url('file://{os.path.abspath(FONT_DEVANAGARI_PATH)}');
+          font-weight: 400;
+        }}
+        """
+    if os.path.exists(FONT_DEVANAGARI_BOLD_PATH):
+        font_face_css += f"""
+        @font-face {{
+          font-family: 'Noto Sans Devanagari';
+          src: url('file://{os.path.abspath(FONT_DEVANAGARI_BOLD_PATH)}');
+          font-weight: 700;
+        }}
+        """
+    if os.path.exists(FONT_LATIN_PATH):
+        font_face_css += f"""
+        @font-face {{
+          font-family: 'Noto Sans';
+          src: url('file://{os.path.abspath(FONT_LATIN_PATH)}');
+          font-weight: 400;
+        }}
+        """
+
+    # Fixed running page background watermarks (Logo + Diagonal Text)
+    wm_html_parts: List[str] = []
+    if logo_uri:
+        logo_op = max(0.12, min(0.18, wm_opacity))
+        top_offset = "36%" if (wm_enabled and wm_text) else "44%"
+        wm_html_parts.append(
+            f'<img src="{logo_uri}" style="position:fixed;left:50%;top:{top_offset};'
+            f'transform:translate(-50%,-50%);width:240px;opacity:{logo_op:.2f};z-index:-2;" />'
+        )
+    if wm_enabled and wm_text:
+        txt_op = max(0.15, min(0.24, wm_opacity + 0.04))
+        top_txt = "56%" if logo_uri else "50%"
+        wm_html_parts.append(
+            f'<div style="position:fixed;left:50%;top:{top_txt};'
+            f'transform:translate(-50%,-50%) rotate(-42deg);font-size:48pt;font-weight:700;'
+            f'color:{wm_color};opacity:{txt_op:.2f};white-space:nowrap;z-index:-1;">'
+            f'{html.escape(_nfc(wm_text))}</div>'
+        )
+    watermark_layer_html = "\n".join(wm_html_parts)
+
+    logo_badge_html = (
+        f'<img src="{logo_uri}" style="height:36px;width:36px;object-fit:contain;border-radius:6px;margin-right:10px;vertical-align:middle;" />'
+        if logo_uri
+        else ""
+    )
+
+    opt_letters = ["A", "B", "C", "D"]
+    question_blocks_html: List[str] = []
+    answer_key_blocks_html: List[str] = []
+
+    for idx, q in enumerate(questions, start=1):
+        q_text = sanitize_pdf_text(q.get("question", ""), "")
+        if not q_text:
+            continue
+        options = [sanitize_pdf_text(o, "") for o in list(q.get("options", []))[:4]]
+        if len(options) < 4 or any(not o for o in options):
+            continue
+        c_idx = int(q.get("correct_index", 0))
+        if c_idx < 0 or c_idx >= len(options):
+            c_idx = 0
+        clean_exp = sanitize_explanation(q.get("explanation", ""))
+
+        q_esc = html.escape(_nfc(q_text))
+        opts_html_list: List[str] = []
+
+        for o_i, opt_text in enumerate(options):
+            opt_esc = html.escape(_nfc(opt_text))
+            if layout_type in ("type_1", "type_2") and o_i == c_idx:
+                opts_html_list.append(
+                    f'<div class="opt opt-correct">✓ ({opt_letters[o_i]}) {opt_esc}</div>'
+                )
+            else:
+                opts_html_list.append(
+                    f'<div class="opt">({opt_letters[o_i]}) {opt_esc}</div>'
+                )
+
+        exp_html = ""
+        if layout_type == "type_2" and clean_exp:
+            exp_html = (
+                f'<div class="exp-box"><strong>💡 व्याख्या / Explanation:</strong> '
+                f'{html.escape(_nfc(clean_exp))}</div>'
+            )
+
+        question_blocks_html.append(
+            f'<div class="q-block">'
+            f'<div class="q-stem">Q{idx}. {q_esc}</div>'
+            f'{"".join(opts_html_list)}'
+            f'{exp_html}'
+            f'</div>'
+        )
+
+        if layout_type == "type_3":
+            ans_esc = html.escape(_nfc(options[c_idx]))
+            part2_exp = (
+                f'<div class="exp-box"><strong>💡 व्याख्या / Explanation:</strong> '
+                f'{html.escape(_nfc(clean_exp))}</div>'
+                if clean_exp
+                else ""
+            )
+            answer_key_blocks_html.append(
+                f'<div class="q-block">'
+                f'<div class="opt opt-correct">Q{idx}. Correct Answer: ({opt_letters[c_idx]}) {ans_esc}</div>'
+                f'{part2_exp}'
+                f'</div>'
+            )
+
+    part2_section_html = ""
+    if layout_type == "type_3" and answer_key_blocks_html:
+        part2_section_html = (
+            '<div style="page-break-before: always;"></div>'
+            f'<div class="part2-banner">PART 2 — ANSWER KEY &amp; DETAILED EXPLANATIONS</div>'
+            f'{"".join(answer_key_blocks_html)}'
+        )
+
+    safe_header_css_str = _nfc(header_text).replace('"', '\\"')
+    safe_footer_css_str = _nfc(left_footer).replace('"', '\\"')
+
+    full_html = f"""<!DOCTYPE html>
+<html lang="hi">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    {font_face_css}
+    @page {{
+      size: A4 portrait;
+      margin: 26mm 13mm 20mm 13mm;
+      @top-center {{
+        content: "{safe_header_css_str}";
+        font-family: "Noto Sans Devanagari", "Noto Sans", "DejaVu Sans", sans-serif;
+        font-size: 15pt;
+        font-weight: 700;
+        color: {header_color};
+        background-color: {soft_header_bg};
+        border: 1.5px solid {header_color};
+        border-top: 4px solid {header_color};
+        border-radius: 6px;
+        padding: 5px 14px;
+        width: 100%;
+        text-align: center;
+      }}
+      @bottom-left {{
+        content: "{safe_footer_css_str}";
+        font-family: "Noto Sans Devanagari", "Noto Sans", "DejaVu Sans", sans-serif;
+        font-size: 11pt;
+        font-weight: 700;
+        color: {footer_color};
+        border-top: 1px solid {footer_color};
+        padding-top: 4px;
+      }}
+      @bottom-right {{
+        content: "Page " counter(page) " of " counter(pages);
+        font-family: "Noto Sans Devanagari", "Noto Sans", "DejaVu Sans", sans-serif;
+        font-size: 11pt;
+        font-weight: 700;
+        color: {footer_color};
+        border-top: 1px solid {footer_color};
+        padding-top: 4px;
+      }}
+    }}
+    body {{
+      font-family: "Noto Sans Devanagari", "Noto Sans", "DejaVu Sans", sans-serif;
+      font-size: 10.5pt;
+      line-height: 1.58;
+      color: #0f172a;
+      margin: 0;
+      padding: 0;
+    }}
+    .title-card {{
+      background: {soft_title_bg};
+      border: 1px solid {title_color};
+      border-radius: 7px;
+      padding: 9px 12px;
+      text-align: center;
+      margin-bottom: 14px;
+    }}
+    .title-main {{
+      font-size: 13.5pt;
+      font-weight: 700;
+      color: {title_color};
+      margin-bottom: 3px;
+    }}
+    .title-sub {{
+      font-size: 9.8pt;
+      color: #475569;
+    }}
+    .q-block {{
+      margin-bottom: 12px;
+      page-break-inside: avoid;
+    }}
+    .q-stem {{
+      font-weight: 700;
+      font-size: 10.8pt;
+      line-height: 1.58;
+      margin-bottom: 5px;
+      white-space: pre-line;
+    }}
+    .opt {{
+      margin-left: 12px;
+      padding: 3px 8px;
+      font-size: 10.2pt;
+      line-height: 1.5;
+      color: #334155;
+    }}
+    .opt-correct {{
+      background: {soft_highlight_bg};
+      border: 1px solid {highlight_color};
+      color: {highlight_color};
+      font-weight: 700;
+      border-radius: 5px;
+      margin-top: 2px;
+      margin-bottom: 2px;
+    }}
+    .exp-box {{
+      margin-left: 12px;
+      margin-top: 5px;
+      padding: 6px 10px;
+      background: #f8fafc;
+      border-left: 3px solid {highlight_color};
+      font-size: 9.8pt;
+      line-height: 1.56;
+      color: #334155;
+      white-space: pre-line;
+    }}
+    .part2-banner {{
+      background: {title_color};
+      color: #ffffff;
+      font-weight: 700;
+      font-size: 12pt;
+      padding: 7px 12px;
+      border-radius: 5px;
+      margin-bottom: 12px;
+    }}
+  </style>
+</head>
+<body>
+  {watermark_layer_html}
+  <div class="title-card">
+    <div class="title-main">{logo_badge_html}{html.escape(_nfc(title_text))}</div>
+    <div class="title-sub">{html.escape(_nfc(subtitle_text))}</div>
+  </div>
+  {"".join(question_blocks_html)}
+  {part2_section_html}
+</body>
+</html>"""
+
+    pdf_bytes = weasyprint.HTML(string=full_html).write_pdf()
+    gc.collect()
+    return bytes(pdf_bytes)
+
+
+# -----------------------------------------------------------------------------
+# 3B. FPDF Fallback Printable PDF Builder (`fpdf2` + `uharfbuzz`)
 # -----------------------------------------------------------------------------
 class CustomQuizPDF(FPDF):
     def __init__(self, preset: Dict[str, Any], quiz_meta: Dict[str, Any]) -> None:
@@ -574,7 +914,6 @@ class CustomQuizPDF(FPDF):
 
         self.set_auto_page_break(auto=True, margin=20)
 
-        # Load Devanagari TTF font and immediately enable HarfBuzz text shaping
         if os.path.exists(FONT_DEVANAGARI_PATH):
             self.add_font("NotoDeva", style="", fname=FONT_DEVANAGARI_PATH)
             bold_deva = (
@@ -626,7 +965,6 @@ class CustomQuizPDF(FPDF):
         page_center_x = 105.0
         page_center_y = 152.0
 
-        # 1. Large Center Logo Watermark (~82mm / ~235px wide)
         if has_logo:
             logo_opacity = max(0.12, min(0.18, self.wm_opacity))
             wm_w, wm_h = _get_logo_aspect_dimensions(logo_path, target_width_mm=82.0)
@@ -638,7 +976,6 @@ class CustomQuizPDF(FPDF):
             except Exception as logo_err:
                 logger.warning("Could not render center logo watermark: %s", logo_err)
 
-        # 2. Darker, Larger Diagonal (45°) Text Watermark (54pt Bold)
         if has_text_wm:
             text_opacity = max(0.15, min(0.24, self.wm_opacity + 0.04))
             self.set_font(self.primary_font, style="B", size=54)
@@ -756,7 +1093,7 @@ class CustomQuizPDF(FPDF):
         self.cell(w=52.0, h=7.0, text=f"Page {self.page_no()} of {{nb}}", align="R")
 
 
-def _build_pdf_bytes_sync(
+def _build_fpdf_bytes_sync(
     quiz_doc: Dict[str, Any],
     questions: List[Dict[str, Any]],
     preset: Dict[str, Any],
@@ -776,7 +1113,7 @@ def _build_pdf_bytes_sync(
     pdf.alias_nb_pages()
     pdf.add_page()
 
-    layout_type = hydrated["layout_mode"]  # `type_1`, `type_2`, or `type_3`
+    layout_type = hydrated["layout_mode"]
     r, g, b = hex_to_rgb(hydrated["highlight_color"], (22, 163, 74))
     tr, tg, tb = hex_to_rgb(hydrated["title_color"], (15, 23, 42))
     soft_highlight = _lighten_rgb((r, g, b), 0.87)
@@ -803,7 +1140,6 @@ def _build_pdf_bytes_sync(
         pdf.multi_cell(w=186.0, h=6.3, text=f"Q{idx}. {q_text}")
         pdf.ln(1.2)
 
-        # TYPE 1: Answer Highlight Only (Compact Revision Sheet — No Explanations)
         if layout_type == "type_1":
             for o_i, opt_text in enumerate(options):
                 pdf.set_x(16.0)
@@ -819,7 +1155,6 @@ def _build_pdf_bytes_sync(
                     pdf.multi_cell(w=182.0, h=6.0, text=f"   ({opt_letters[o_i]}) {opt_text}")
             pdf.ln(3.2)
 
-        # TYPE 3: Test Series / Mock Paper Style (Part 1: Questions + Options only)
         elif layout_type == "type_3":
             for o_i, opt_text in enumerate(options):
                 pdf.set_x(16.0)
@@ -828,7 +1163,6 @@ def _build_pdf_bytes_sync(
                 pdf.multi_cell(w=182.0, h=6.0, text=f"({opt_letters[o_i]}) {opt_text}")
             pdf.ln(3.2)
 
-        # TYPE 2 (Default): Explanation Just Below Answer
         else:
             for o_i, opt_text in enumerate(options):
                 pdf.set_x(16.0)
@@ -855,7 +1189,6 @@ def _build_pdf_bytes_sync(
                 pdf.multi_cell(w=182.0, h=5.6, text=f"💡 व्याख्या / Explanation: {clean_exp}")
             pdf.ln(3.8)
 
-    # PART 2 for TYPE 3 (Test Series / Mock Paper Style): Answer Key + Full Explanations at End
     if layout_type == "type_3":
         pdf.add_page()
         pdf.set_x(12.0)
@@ -903,6 +1236,26 @@ def _build_pdf_bytes_sync(
     output_bytes = bytes(pdf.output())
     gc.collect()
     return output_bytes
+
+
+def _build_pdf_bytes_sync(
+    quiz_doc: Dict[str, Any],
+    questions: List[Dict[str, Any]],
+    preset: Dict[str, Any],
+) -> bytes:
+    """
+    Crash-proof Explanation Notes PDF builder:
+      1. Attempts WeasyPrint HTML-to-PDF rendering first when `WEASYPRINT_AVAILABLE` is True.
+      2. If WeasyPrint is missing, fails system library loading, or raises any runtime/memory
+         exception, logs the error cleanly and immediately falls back to `_build_fpdf_bytes_sync`.
+    """
+    if WEASYPRINT_AVAILABLE:
+        try:
+            return _build_weasyprint_pdf_bytes_sync(quiz_doc, questions, preset)
+        except Exception as wp_err:
+            logger.exception("WeasyPrint PDF rendering failed; falling back to FPDF: %s", wp_err)
+
+    return _build_fpdf_bytes_sync(quiz_doc, questions, preset)
 
 
 async def generate_custom_pdf(
