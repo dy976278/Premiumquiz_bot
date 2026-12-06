@@ -1,47 +1,57 @@
 # -*- coding: utf-8 -*-
 """
-Crash-Proof Local 2-Column PyMuPDF (`fitz`) + Isolated Subprocess RapidOCR
-+ Anchor-Based State-Machine MCQ Parser (`pdf_parser.py`).
+2-Column PyMuPDF (`fitz`) + Anchor-Based State-Machine + Groq Vision API MCQ Parser (`pdf_parser.py`).
 
-Key Render Free Tier (512 MB RAM) Memory & Crash Protections:
-  1. Direct PyMuPDF 2-column block extraction runs first (zero OCR overhead for clean Unicode PDFs).
-  2. When legacy Hindi font glyphs (`¤`, `¢`, `½`, `Ð`, `ü`, `उ¤र`), scanned pages (`< 100` chars),
-     or missing `उत्तर`/`Ans` tags are detected:
-       - Runs RapidOCR inside an isolated child subprocess (`asyncio.create_subprocess_exec` with
-         `sys.executable -m pdf_parser ...`) with a 90-second timeout per page/job.
-       - If the child process hits an OOM kill (`returncode == -9` / `!= 0`) or times out, the main
-         Telegram bot container NEVER crashes and immediately captures the exit code/stderr as `Error`.
-       - Renders each page at `120 DPI` in **Grayscale** (`colorspace=fitz.csGRAY`), downscales any
-         page wider than `1000 px` to `<= 1000 px`, crops Left Column (`0..w//2`) and Right Column
-         (`w//2..w`), runs RapidOCR sequentially, deletes pixmaps/images, and calls `gc.collect()`.
-       - Updates the Telegram status message live as each page completes (`⏳ पेज 1/2 पढ़ा जा रहा है...`).
-  3. Always formats the exact diagnostic reason on 0 MCQs or failure:
-     `(Reason: Pages={page_count} | ExtractedChars={char_count} | OCR_Text_Sample={sample_80_chars} | Error={exact_reason})`
+Execution Pipeline:
+  1. Primary Clean Local Text Extraction (`fitz`):
+       - Extracts 2-column text per page (Left column `x0 < width * 0.48`, Right column `x0 >= width * 0.48`),
+         sorts each column top-to-bottom (`y0`), strips noisy watermarks (`TG:`, `@...`, `click here`,
+         `PdfXpert`, `G-11`, `B-13`, `CA-10`), and parses MCQs with the State-Machine parser
+         (`उत्तर` / `Ans` anchor line + backwards `(a)`–`(e)` options + forward explanation).
+       - If clean Unicode text yields >= 1 valid MCQ, returns immediately with zero external API calls.
+  2. Groq Vision API for Legacy Hindi Fonts (`उ¤र–`, `क½`, `¤`, `¢`, `½`, `Ð`, `ü`) & Scanned PDFs:
+       - If extracted text is empty (`< 100` chars), contains corrupted legacy font glyphs, or yields 0 MCQs:
+         * Renders each page at `130 DPI` Grayscale JPEG (`quality=80`), encodes to base64, and sends to
+           **Groq Vision API** (`os.getenv("GROQ_API_KEY")`, model `meta-llama/llama-4-scout-17b-16e-instruct`
+           with fallback `llama-3.2-90b-vision-preview`) using `response_format={"type": "json_object"}`.
+         * Extracts every numbered Hindi/English MCQ in exact 2-column reading order (left column
+           top-to-bottom, then right column top-to-bottom), keeps internal `(1) (2) (3)` statements
+           inside the parent question, supports 4–5 options `(a)`–`(e)`, resolves
+           `"उपर्युक्त प्रश्न की व्याख्या देखें"` from the previous question's explanation, and ignores
+           watermarks.
+         * Deletes intermediate image/base64 buffers and calls `gc.collect()` after every page.
+  3. Guaranteed Diagnostic Reason on Failure:
+       - Catches missing `GROQ_API_KEY`, 0 extracted MCQs, or API errors cleanly so `quiz_creator.py`
+         keeps the user in `WAITING_PDF` and replies with:
+         `⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।`
+         `(Reason: Pages={page_count} | ExtractedChars={char_count} | Error={exact_reason})`
 """
 
 import asyncio
+import base64
 import gc
-import io
 import json
 import logging
 import os
 import re
-import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
-from PIL import Image
+from groq import AsyncGroq
 from pydantic import BaseModel, Field, ValidationError
 from telegram.error import BadRequest
 
 logger = logging.getLogger("quiz_bot.pdf_parser")
 
+# Keep exported constants for compatibility with quiz_creator.py imports
 PRIMARY_GEMINI_MODEL = "gemini-4-hydrogen"
 FALLBACK_GEMINI_MODEL = "gemini-3.8-flash"
 
-OCR_SUBPROCESS_TIMEOUT_SEC = 90
-MAX_OCR_PAGE_WIDTH = 1000
-OCR_RENDER_DPI = 120
+PRIMARY_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+FALLBACK_GROQ_VISION_MODEL = "llama-3.2-90b-vision-preview"
+
+VISION_RENDER_DPI = 130
+VISION_JPEG_QUALITY = 80
 
 # Corrupted legacy Hindi font glyph markers (KrutiDev / Chanakya mapped into Latin-1)
 CORRUPTED_GLYPH_MARKERS = ("¤", "¢", "½", "Ð", "ü", "उ¤र")
@@ -81,14 +91,6 @@ class ParsedMCQBatch(BaseModel):
     questions: List[ParsedMCQ] = Field(default_factory=list)
 
 
-def _sanitize_sample(text: str, max_len: int = 80) -> str:
-    """Produce a compact single-line 80-char sample safe for Telegram replies."""
-    compact = re.sub(r"\s+", " ", (text or "")).strip()
-    if not compact:
-        return "EMPTY"
-    return compact[:max_len]
-
-
 def _filter_noise_lines(raw_text: str) -> str:
     """Remove watermark lines and stray handles line-by-line while preserving question text."""
     if not raw_text:
@@ -109,9 +111,9 @@ def _filter_noise_lines(raw_text: str) -> str:
     return "\n".join(cleaned_lines)
 
 
-def _needs_ocr_fallback(text: str) -> Tuple[bool, str]:
+def _needs_vision_fallback(text: str) -> Tuple[bool, str]:
     """
-    Check if direct PyMuPDF extracted text needs Local Offline RapidOCR:
+    Determine if direct PyMuPDF extracted text requires Groq Vision API:
       1. Empty / scanned image PDF (`len(text.strip()) < 100`)
       2. Contains corrupted legacy Hindi font glyphs (`¤`, `¢`, `½`, `Ð`, `ü`, `उ¤र`)
       3. Has zero matches for `उत्तर` or `Ans`
@@ -173,6 +175,7 @@ def normalize_mcq_dicts(raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     """
     normalized: List[Dict[str, Any]] = []
     last_valid_explanation = ""
+    letter_map = {"a": 0, "b": 1, "c": 2, "d": 3, "e": 4}
 
     for item in raw_items:
         try:
@@ -181,17 +184,25 @@ def normalize_mcq_dicts(raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                 continue
 
             raw_opts = item.get("options", [])
-            opts = [str(o).strip() for o in raw_opts if str(o).strip()]
+            if isinstance(raw_opts, dict):
+                opts = [
+                    str(raw_opts.get(k, "")).strip()
+                    for k in ("a", "b", "c", "d", "e", "A", "B", "C", "D", "E")
+                    if str(raw_opts.get(k, "")).strip()
+                ]
+            else:
+                opts = [str(o).strip() for o in raw_opts if str(o).strip()]
+
             if len(opts) < 4:
                 continue
 
-            c_idx = int(
-                item.get(
-                    "correct_index",
-                    item.get("correct_option_index", 0),
-                )
-            )
+            raw_ans = item.get("correct_index", item.get("correct_option_index", 0))
+            if isinstance(raw_ans, str) and raw_ans.strip().lower() in letter_map:
+                c_idx = letter_map[raw_ans.strip().lower()]
+            else:
+                c_idx = int(raw_ans)
 
+            # Handle 5-option BPSC/Ghatna Chakra questions `(a)-(e)` cleanly within 4-option limit
             if len(opts) >= 5:
                 if c_idx == 4:
                     opts = [opts[0], opts[1], opts[2], opts[4]]
@@ -227,7 +238,7 @@ def normalize_mcq_dicts(raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
 
 # -----------------------------------------------------------------------------
-# Anchor-Based Line-by-Line State-Machine MCQ Parser
+# Primary Local Anchor-Based State-Machine MCQ Parser
 # -----------------------------------------------------------------------------
 def parse_mcqs_state_machine(full_text: str) -> Tuple[List[Dict[str, Any]], str]:
     """
@@ -393,189 +404,161 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
 
 
 # -----------------------------------------------------------------------------
-# Isolated Single-Page OCR Subprocess Worker (Crash-Proof Against Render 512MB OOM)
+# Groq Vision API Extractor for Legacy Hindi Fonts & Scanned PDFs
 # -----------------------------------------------------------------------------
-def _ocr_single_page_worker(pdf_path: str, page_index: int) -> Dict[str, Any]:
+_GROQ_VISION_SYSTEM_PROMPT = (
+    "You are an expert Indian competitive exam MCQ extractor (Ghatna Chakra Purvavlokan, Drishti NCERT, "
+    "UPSC, BPSC, UPPSC, SSC, TGT/PGT). Extract EVERY numbered Hindi/English MCQ from the provided "
+    "page image into a valid JSON object with a single top-level key `questions` containing a list of objects.\n"
+    "Each object in `questions` MUST have:\n"
+    '  - "question": string (full question text in exact Hindi/English)\n'
+    '  - "options": array of 4 or 5 strings for options (a), (b), (c), (d), and optional (e)\n'
+    '  - "correct_index": integer (0 for a, 1 for b, 2 for c, 3 for d, 4 for e)\n'
+    '  - "explanation": string (full explanation / व्याख्या)\n'
+    "STRICT EXTRACTION RULES:\n"
+    "1. Exact 2-Column Reading Order: Read the entire Left Column top-to-bottom first, then the Right "
+    "Column top-to-bottom. Ignore watermarks (`TG:`, `@...`, `click here`, `PdfXpert`, `G-11`, `B-13`).\n"
+    "2. Multi-Statement Questions: Keep internal numbered statements like `(1) ... (2) ... (3) ... (4)` "
+    "inside the parent `question` string—never split them into separate questions.\n"
+    "3. Multi-Answer & Star Keys: For answers like `(c&d)` or `(a&b)`, set `correct_index` to the "
+    "first valid option index (`c` -> 2, `a` -> 0) and write `(c & d)` at the start of `explanation`. "
+    "For `(*)`, set `correct_index` to 0 and note `विवादित प्रश्न (*)` in `explanation`.\n"
+    "4. Cross-Referenced Explanations: If an explanation says 'उपर्युक्त प्रश्न की व्याख्या देखें', copy "
+    "the explanation from the immediately preceding question."
+)
+
+
+async def _extract_pdf_via_groq_vision(
+    pdf_path: str,
+    progress_msg: Optional[Any] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
-    Executed inside an isolated child OS process via `python -m pdf_parser <pdf_path> <page_index>`:
-      1. Renders `page_index` at `120 DPI` in **Grayscale** (`colorspace=fitz.csGRAY`).
-      2. Downscales cleanly if width > `1000 px` so width <= `1000 px`.
-      3. Crops Left Column (`0` to `w // 2`) and Right Column (`w // 2` to `w`).
-      4. Runs `RapidOCR` sequentially on Left Column then Right Column, freeing memory after each.
-      5. Prints a single JSON payload to stdout.
+    Render each PDF page at `130 DPI` Grayscale JPEG (`quality=80`), encode to base64,
+    and send to Groq Vision API (`meta-llama/llama-4-scout-17b-16e-instruct` with
+    fallback `llama-3.2-90b-vision-preview`) using `response_format={"type": "json_object"}`.
+    Deletes intermediate image buffers and calls `gc.collect()` after every page.
     """
-    try:
-        from rapidocr_onnxruntime import RapidOCR  # type: ignore
-    except Exception as imp_err:
-        return {"ok": False, "text": "", "error": f"rapidocr-onnxruntime missing: {imp_err}"}
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        return [], "GROQ_API_KEY is not set in environment variables"
+
+    client = AsyncGroq(api_key=api_key)
+    all_raw_items: List[Dict[str, Any]] = []
+    last_err: Optional[str] = None
+
+    doc = fitz.open(pdf_path)
+    total_pages = len(doc)
 
     try:
-        import numpy as np  # type: ignore
-    except Exception:
-        np = None
+        for p_idx in range(total_pages):
+            if progress_msg is not None:
+                try:
+                    await progress_msg.edit_text(
+                        f"🔍 Groq Vision OCR: पेज {p_idx + 1}/{total_pages} पढ़ा जा रहा है...\n"
+                        f"📊 अब तक निकाले गए प्रश्न: {len(all_raw_items)}"
+                    )
+                except BadRequest:
+                    pass
 
-    doc = None
-    try:
-        ocr_engine = RapidOCR()
-        doc = fitz.open(pdf_path)
-        if page_index < 0 or page_index >= len(doc):
-            return {"ok": False, "text": "", "error": f"Invalid page_index={page_index}"}
-
-        page = doc.load_page(page_index)
-        try:
-            # Render at 120 DPI in Grayscale to minimize RAM footprint
-            pix = page.get_pixmap(dpi=OCR_RENDER_DPI, colorspace=fitz.csGRAY, alpha=False)
-            w, h = pix.width, pix.height
-            gray_img = Image.frombytes("L", (w, h), pix.samples)
-            del pix
-            gc.collect()
-        finally:
-            page = None
-
-        doc.close()
-        doc = None
-        gc.collect()
-
-        # Downscale cleanly if rendered width exceeds 1000 px
-        if w > MAX_OCR_PAGE_WIDTH:
-            scale = MAX_OCR_PAGE_WIDTH / float(w)
-            new_w = MAX_OCR_PAGE_WIDTH
-            new_h = max(1, int(round(h * scale)))
-            resized = gray_img.resize((new_w, new_h), Image.Resampling.BILINEAR)
-            gray_img.close()
-            gray_img = resized
-            w, h = new_w, new_h
-            gc.collect()
-
-        mid_x = w // 2
-        col_texts: List[str] = []
-
-        for crop_box in ((0, 0, mid_x, h), (mid_x, 0, w, h)):
-            col_crop = gray_img.crop(crop_box)
+            page = doc.load_page(p_idx)
+            pix = None
+            jpeg_bytes = None
+            b64_str = None
             try:
-                if np is not None:
-                    img_input: Any = np.array(col_crop)
-                else:
-                    buf = io.BytesIO()
-                    col_crop.save(buf, format="PNG")
-                    img_input = buf.getvalue()
+                # Render page at 130 DPI Grayscale JPEG (quality=80)
+                pix = page.get_pixmap(dpi=VISION_RENDER_DPI, colorspace=fitz.csGRAY, alpha=False)
+                jpeg_bytes = pix.tobytes("jpeg", jpg_quality=VISION_JPEG_QUALITY)
+                del pix
+                pix = None
 
-                result, _ = ocr_engine(img_input)
-                del img_input
-                if result:
-                    items: List[Tuple[float, float, str]] = []
-                    for entry in result:
-                        if not entry or len(entry) < 2:
+                b64_str = base64.b64encode(jpeg_bytes).decode("ascii")
+                del jpeg_bytes
+                jpeg_bytes = None
+
+                data_url = f"data:image/jpeg;base64,{b64_str}"
+                del b64_str
+                b64_str = None
+
+                page_extracted = False
+                for model_name in (PRIMARY_GROQ_VISION_MODEL, FALLBACK_GROQ_VISION_MODEL):
+                    try:
+                        completion = await client.chat.completions.create(
+                            model=model_name,
+                            messages=[
+                                {"role": "system", "content": _GROQ_VISION_SYSTEM_PROMPT},
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {
+                                            "type": "text",
+                                            "text": (
+                                                f"Extract all numbered Hindi/English MCQs from page {p_idx + 1} "
+                                                "in strict 2-column reading order (left column top-to-bottom, "
+                                                "then right column top-to-bottom) as JSON."
+                                            ),
+                                        },
+                                        {
+                                            "type": "image_url",
+                                            "image_url": {"url": data_url},
+                                        },
+                                    ],
+                                },
+                            ],
+                            response_format={"type": "json_object"},
+                            temperature=0.1,
+                            max_tokens=4096,
+                        )
+
+                        content_str = (completion.choices[0].message.content or "").strip()
+                        if not content_str:
+                            last_err = f"{model_name} returned empty content on page {p_idx + 1}"
                             continue
-                        box, txt = entry[0], entry[1]
-                        line_str = str(txt or "").strip()
-                        if not line_str:
-                            continue
-                        y0 = float(box[0][1]) if box and len(box) > 0 else 0.0
-                        x0 = float(box[0][0]) if box and len(box) > 0 else 0.0
-                        items.append((y0, x0, line_str))
-                    items.sort(key=lambda t: (round(t[0], 1), round(t[1], 1)))
-                    col_texts.extend(t[2] for t in items)
+
+                        parsed_obj = json.loads(content_str)
+                        if isinstance(parsed_obj, dict):
+                            items = parsed_obj.get("questions", [])
+                        elif isinstance(parsed_obj, list):
+                            items = parsed_obj
+                        else:
+                            items = []
+
+                        if items:
+                            all_raw_items.extend(items)
+                            page_extracted = True
+                            break
+                        last_err = f"{model_name} returned 0 items on page {p_idx + 1}"
+                    except Exception as model_exc:
+                        last_err = f"{model_name} {type(model_exc).__name__}: {str(model_exc)[:120]}"
+                        logger.warning("Groq Vision error on %s (page %d): %s", model_name, p_idx + 1, last_err)
+                        await asyncio.sleep(0.4)
+
+                del data_url
+                if not page_extracted and last_err:
+                    logger.info("Page %d yielded no items via Groq Vision (%s)", p_idx + 1, last_err)
+
             finally:
-                col_crop.close()
+                if pix is not None:
+                    del pix
+                if jpeg_bytes is not None:
+                    del jpeg_bytes
+                if b64_str is not None:
+                    del b64_str
+                page = None
                 gc.collect()
 
-        gray_img.close()
-        gc.collect()
+            await asyncio.sleep(0.2)
 
-        cleaned = _filter_noise_lines("\n".join(col_texts))
-        return {"ok": True, "text": cleaned, "error": ""}
-
-    except Exception as exc:
-        return {"ok": False, "text": "", "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+    except Exception as outer_exc:
+        last_err = f"{type(outer_exc).__name__}: {str(outer_exc)[:140]}"
+        logger.exception("Groq Vision pipeline error:")
     finally:
-        if doc is not None:
-            try:
-                doc.close()
-            except Exception:
-                pass
+        doc.close()
         gc.collect()
 
-
-async def _run_isolated_ocr_across_pages(
-    pdf_path: str,
-    page_count: int,
-    progress_msg: Optional[Any] = None,
-) -> Tuple[str, Optional[str]]:
-    """
-    Runs each page's OCR inside a separate subprocess with a 90-second timeout
-    and live Telegram progress updates (`⏳ पेज 1/2 पढ़ा जा रहा है...`).
-    If any page child process is killed by OOM (`returncode == -9`) or times out,
-    the main Telegram bot survives intact and returns the exact exit code / stderr.
-    """
-    page_outputs: List[str] = []
-    module_path = os.path.abspath(__file__)
-
-    for p_idx in range(page_count):
-        if progress_msg is not None:
-            try:
-                await progress_msg.edit_text(
-                    f"⏳ पेज {p_idx + 1}/{page_count} पढ़ा जा रहा है... (Offline OCR)"
-                )
-            except BadRequest:
-                pass
-
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            module_path,
-            pdf_path,
-            str(p_idx),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=OCR_SUBPROCESS_TIMEOUT_SEC,
-            )
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
-            return (
-                "\n\n".join(page_outputs),
-                f"OCR subprocess timed out after {OCR_SUBPROCESS_TIMEOUT_SEC}s on page {p_idx + 1}/{page_count}",
-            )
-
-        if proc.returncode != 0:
-            stderr_tail = stderr_bytes.decode("utf-8", errors="replace").strip().splitlines()
-            last_stderr = stderr_tail[-1][:140] if stderr_tail else "No stderr"
-            oom_hint = " (OOM killed by container RAM limit)" if proc.returncode in (-9, 137) else ""
-            return (
-                "\n\n".join(page_outputs),
-                f"OCR subprocess exited with code {proc.returncode}{oom_hint} on page {p_idx + 1}/{page_count}: {last_stderr}",
-            )
-
-        raw_stdout = stdout_bytes.decode("utf-8", errors="replace").strip()
-        try:
-            # Parse the last JSON line from stdout
-            json_line = raw_stdout.splitlines()[-1] if raw_stdout else "{}"
-            payload = json.loads(json_line)
-        except Exception as json_err:
-            return (
-                "\n\n".join(page_outputs),
-                f"Invalid OCR worker JSON output on page {p_idx + 1}: {json_err}",
-            )
-
-        if not payload.get("ok"):
-            return (
-                "\n\n".join(page_outputs),
-                payload.get("error") or f"OCR worker failed on page {p_idx + 1}",
-            )
-
-        page_txt = str(payload.get("text", "")).strip()
-        if page_txt:
-            page_outputs.append(page_txt)
-
-    return "\n\n".join(page_outputs), None
+    normalized = normalize_mcq_dicts(all_raw_items)
+    if not normalized:
+        return [], last_err or "Groq Vision returned 0 valid MCQs"
+    return normalized, None
 
 
 # -----------------------------------------------------------------------------
@@ -586,14 +569,15 @@ async def parse_pdf_file(
     progress_msg: Optional[Any] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
-    1. Extracts column-sorted text via PyMuPDF (`fitz`) across all pages.
-    2. Checks if text is empty (< 100 chars), contains corrupted legacy Hindi font glyphs
-       (`¤`, `¢`, `½`, `Ð`, `ü`, `उ¤र`), or has zero `उत्तर`/`Ans` matches.
-    3. If so, runs crash-proof isolated subprocess RapidOCR (120 DPI Grayscale, <=1000px width,
-       Left/Right column split) with live Telegram progress updates.
-    4. Runs the State-Machine MCQ parser on the resulting clean Unicode text.
-    5. Always returns the exact diagnostic string on failure or 0 MCQs:
-       `(Reason: Pages={page_count} | ExtractedChars={char_count} | OCR_Text_Sample={sample_80_chars} | Error={exact_reason})`
+    1. Extracts 2-column text per page via `fitz` (Left column `x0 < width * 0.48`,
+       Right column `x0 >= width * 0.48`), strips watermarks, and parses MCQs with the
+       State-Machine parser. If clean Unicode text yields >= 1 valid MCQ, returns immediately.
+    2. If extracted text is empty (`< 100` chars), contains corrupted legacy font glyphs
+       (`¤`, `¢`, `½`, `Ð`, `ü`, `उ¤र`), or yields 0 MCQs:
+       Sends 130-DPI Grayscale JPEG page images to **Groq Vision API**
+       (`meta-llama/llama-4-scout-17b-16e-instruct` -> `llama-3.2-90b-vision-preview`).
+    3. On failure or 0 MCQs, returns the exact diagnostic string:
+       `(Reason: Pages={page_count} | ExtractedChars={char_count} | Error={exact_reason})`
     """
     doc = fitz.open(pdf_path)
     page_count = len(doc)
@@ -628,9 +612,9 @@ async def parse_pdf_file(
     char_count = len(raw_combined.strip())
     full_column_sorted_text = "\n\n".join(page_texts)
 
-    trigger_ocr, ocr_trigger_reason = _needs_ocr_fallback(full_column_sorted_text or raw_combined)
+    needs_vision, vision_reason = _needs_vision_fallback(full_column_sorted_text or raw_combined)
 
-    if not trigger_ocr:
+    if not needs_vision:
         direct_questions, parse_note = parse_mcqs_state_machine(full_column_sorted_text)
         if len(direct_questions) >= 1:
             logger.info(
@@ -640,52 +624,23 @@ async def parse_pdf_file(
                 page_count,
             )
             return direct_questions, None
-        ocr_trigger_reason = parse_note
+        vision_reason = parse_note
 
-    # Run crash-proof isolated OCR subprocess page-by-page
-    logger.info("Launching isolated OCR subprocess (%s)...", ocr_trigger_reason)
-    ocr_text, subproc_err = await _run_isolated_ocr_across_pages(
+    # Legacy Hindi font (`उ¤र–`, `क½`) or Scanned PDF -> Groq Vision API
+    logger.info("Switching to Groq Vision API (%s)...", vision_reason)
+    vision_questions, groq_err = await _extract_pdf_via_groq_vision(
         pdf_path=pdf_path,
-        page_count=page_count,
         progress_msg=progress_msg,
     )
-
-    ocr_char_count = len(ocr_text.strip())
-    sample_80 = _sanitize_sample(ocr_text or raw_combined, max_len=80)
-
-    if subproc_err:
-        diag_str = (
-            f"(Reason: Pages={page_count} | ExtractedChars={ocr_char_count} | "
-            f"OCR_Text_Sample={sample_80} | Error={ocr_trigger_reason} -> {subproc_err})"
-        )
-        logger.warning("PDF OCR subprocess failed: %s", diag_str)
-        return [], diag_str
-
-    ocr_questions, ocr_parse_note = parse_mcqs_state_machine(ocr_text)
-    if len(ocr_questions) >= 1:
+    if len(vision_questions) >= 1:
         logger.info(
-            "✅ Isolated RapidOCR extracted %d MCQs (%d OCR chars across %d pages).",
-            len(ocr_questions),
-            ocr_char_count,
+            "✅ Groq Vision extracted %d MCQs across %d pages.",
+            len(vision_questions),
             page_count,
         )
-        return ocr_questions, None
+        return vision_questions, None
 
-    diag_str = (
-        f"(Reason: Pages={page_count} | ExtractedChars={ocr_char_count} | "
-        f"OCR_Text_Sample={sample_80} | Error={ocr_parse_note})"
-    )
-    logger.warning("PDF parse yielded 0 MCQs after OCR: %s", diag_str)
+    exact_reason = f"{vision_reason} -> {groq_err}" if groq_err else vision_reason
+    diag_str = f"(Reason: Pages={page_count} | ExtractedChars={char_count} | Error={exact_reason})"
+    logger.warning("PDF parse yielded 0 MCQs: %s", diag_str)
     return [], diag_str
-
-
-# -----------------------------------------------------------------------------
-# Subprocess Entry Point (`python /path/to/pdf_parser.py <pdf_path> <page_index>`)
-# -----------------------------------------------------------------------------
-if __name__ == "__main__":
-    if len(sys.argv) >= 3:
-        target_pdf = sys.argv[1]
-        target_page = int(sys.argv[2])
-        res_payload = _ocr_single_page_worker(target_pdf, target_page)
-        sys.stdout.write(json.dumps(res_payload, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
