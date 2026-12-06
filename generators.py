@@ -68,7 +68,7 @@ FONT_SOURCES: Dict[str, List[str]] = {
     ],
     "NotoEmoji-Regular.ttf": [
         "https://github.com/google/fonts/raw/main/ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf",
-        "https://raw.githubusercontent.com/google/fonts/raw/main/ofl/notoemoji/NotoEmoji-Regular.ttf",
+        "https://raw.githubusercontent.com/notofonts/noto-emoji/main/fonts/NotoEmoji-Regular.ttf",
     ],
 }
 
@@ -108,11 +108,14 @@ COLOR_TARGET_LABELS: Dict[str, str] = {
 
 # Known garbled / legacy-font junk tokens & KrutiDev fragments
 _KNOWN_JUNK_TOKENS_RE = re.compile(
-    r"(?:फं-|चहडे|भ्हBइश्व|रगिंभ|9हचइस्त्प्रेश|X\s*इहान|NWत्महीं|Dğह|"
+    r"(?:Aो|002ो|NWी|1C22|फं-|चहडे|भ्हBइश्व|रगिंभ|9हचइस्त्प्रेश|X\s*इहान|NWत्महीं|Dğह|"
     r"शधउच|तिषभुज्|RNइ|इस्त्|षीभा|त्लई|LXZ|B13हि|रउिम्र|हृष|शंL|षC3|GgJ|PdfXpert|PdfTaskari)",
     re.IGNORECASE,
 )
 _STRAY_JUNK_SYMBOLS_RE = re.compile(r"[¤¢½Ðü¦§¨©«»¬®¯°±²³´¶·¸¹º»¼½¾¿]")
+_DEVANAGARI_COMBINING_MARKS_RE = re.compile(
+    r"[\u0900-\u0903\u093A-\u094F\u0951-\u0957\u0962-\u0963]"
+)
 _GARBLED_META_EXACT = {"ha", "ka", "ha db", "ggj", "na", "n/a", "none", "null", "unknown"}
 
 
@@ -133,7 +136,10 @@ def _is_garbled_segment(segment: str) -> bool:
         has_ascii_alpha = bool(re.search(r"[A-Za-z]", tok))
         has_deva = bool(re.search(r"[\u0900-\u097F]", tok))
         has_digit = bool(re.search(r"\d", tok))
-        if (has_ascii_alpha and has_deva) or (has_digit and has_deva and len(tok) >= 3):
+        if (has_ascii_alpha and has_deva) or (has_digit and has_deva and len(tok) >= 2):
+            corrupt_tokens += 1
+            continue
+        if re.fullmatch(r"[A-Za-z]*\d+[A-Za-z0-9]*", tok) and len(tok) >= 3 and not has_deva:
             corrupt_tokens += 1
             continue
         if re.fullmatch(r"[A-Z]{2,5}", tok) and any(re.search(r"[\u0900-\u097F]", t) for t in tokens):
@@ -141,12 +147,57 @@ def _is_garbled_segment(segment: str) -> bool:
             continue
         if "/" in tok and has_deva and len(tok) <= 10:
             corrupt_tokens += 1
+            continue
+        if _DEVANAGARI_COMBINING_MARKS_RE.fullmatch(tok):
+            corrupt_tokens += 1
 
-    if len(tokens) >= 2 and (corrupt_tokens / float(len(tokens))) >= 0.30:
+    if len(tokens) >= 2 and (corrupt_tokens / float(len(tokens))) >= 0.25:
         return True
     if len(tokens) == 1 and corrupt_tokens == 1:
         return True
     return False
+
+
+def sanitize_explanation(raw_explanation: Any) -> str:
+    """
+    Clean corrupted or garbled lines/trailing segments in `explanation` after opening lines
+    while keeping clean Hindi and English explanation text intact.
+    """
+    if not raw_explanation:
+        return ""
+
+    text = str(raw_explanation).replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]", "", text)
+    text = _STRAY_JUNK_SYMBOLS_RE.sub("", text).strip()
+    if not text:
+        return ""
+
+    kept_lines: List[str] = []
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        if _is_garbled_segment(line):
+            break
+
+        segments = re.split(r"(?<=[।\.])\s+", line)
+        valid_segments: List[str] = []
+        hit_corruption = False
+        for seg in segments:
+            if _is_garbled_segment(seg):
+                hit_corruption = True
+                break
+            valid_segments.append(seg.strip())
+
+        cleaned_line = re.sub(r"\s{2,}", " ", " ".join(valid_segments)).strip()
+        if cleaned_line and not _is_garbled_segment(cleaned_line):
+            kept_lines.append(cleaned_line)
+
+        if hit_corruption:
+            break
+
+    return "\n".join(kept_lines).strip()
 
 
 def sanitize_pdf_text(raw_text: Any, fallback: str = "") -> str:
@@ -154,8 +205,7 @@ def sanitize_pdf_text(raw_text: Any, fallback: str = "") -> str:
     Sanitize `question`, `options`, `explanation`, `subject`, or `topic` before PDF rendering:
       - Removes control characters and stray legacy font symbols
       - Splits by newline/sentence and strips out any line or trailing segment containing
-        garbled KrutiDev/legacy font junk (`फं-`, `चहडे`, `भ्हBइश्व`, `रगिंभ`, `9हचइस्त्प्रेश`,
-        `X इहान`, `NWत्महीं`, `Dğह`, etc.)
+        garbled KrutiDev/legacy font junk
       - Collapses excess whitespace cleanly for smooth wrapping within PDF margins
     """
     if raw_text is None:
@@ -186,7 +236,9 @@ def sanitize_pdf_text(raw_text: Any, fallback: str = "") -> str:
             cleaned_lines.append(rejoined)
 
     result = "\n".join(cleaned_lines).strip()
-    return result if result else fallback
+    if not result:
+        return fallback
+    return result
 
 
 def _sanitize_meta_field(raw_val: Any, fallback_label: str) -> str:
@@ -740,7 +792,7 @@ def _build_pdf_bytes_sync(
         c_idx = int(q.get("correct_index", 0))
         if c_idx < 0 or c_idx >= len(options):
             c_idx = 0
-        explanation = sanitize_pdf_text(q.get("explanation", ""), "")
+        clean_exp = sanitize_explanation(q.get("explanation", ""))
 
         if pdf.get_y() > 240:
             pdf.add_page()
@@ -791,12 +843,16 @@ def _build_pdf_bytes_sync(
                     pdf.set_text_color(51, 65, 85)
                     pdf.multi_cell(w=182.0, h=6.0, text=f"   ({opt_letters[o_i]}) {opt_text}")
 
-            if explanation:
+            if clean_exp:
+                try:
+                    pdf.set_text_shaping(True)
+                except Exception:
+                    pass
                 pdf.ln(1.2)
                 pdf.set_x(16.0)
                 pdf.set_font(pdf.primary_font, style="", size=9.6)
                 pdf.set_text_color(51, 65, 85)
-                pdf.multi_cell(w=182.0, h=5.6, text=f"💡 व्याख्या / Explanation: {explanation}")
+                pdf.multi_cell(w=182.0, h=5.6, text=f"💡 व्याख्या / Explanation: {clean_exp}")
             pdf.ln(3.8)
 
     # PART 2 for TYPE 3 (Test Series / Mock Paper Style): Answer Key + Full Explanations at End
@@ -816,7 +872,7 @@ def _build_pdf_bytes_sync(
             c_idx = int(q.get("correct_index", 0))
             if c_idx < 0 or c_idx >= len(options):
                 c_idx = 0
-            explanation = sanitize_pdf_text(q.get("explanation", ""), "")
+            clean_exp = sanitize_explanation(q.get("explanation", ""))
 
             if pdf.get_y() > 248:
                 pdf.add_page()
@@ -833,11 +889,15 @@ def _build_pdf_bytes_sync(
                 border=1,
                 fill=True,
             )
-            if explanation:
+            if clean_exp:
+                try:
+                    pdf.set_text_shaping(True)
+                except Exception:
+                    pass
                 pdf.set_x(16.0)
                 pdf.set_font(pdf.primary_font, style="", size=9.5)
                 pdf.set_text_color(71, 85, 105)
-                pdf.multi_cell(w=182.0, h=5.5, text=f"💡 व्याख्या / Explanation: {explanation}")
+                pdf.multi_cell(w=182.0, h=5.5, text=f"💡 व्याख्या / Explanation: {clean_exp}")
             pdf.ln(2.2)
 
     output_bytes = bytes(pdf.output())
@@ -885,7 +945,9 @@ async def generate_custom_pdf(
         if not selected_questions:
             raise ValueError("No matching revision questions found.")
         base_preset = dict(base_preset)
-        base_preset["title_text"] = f"Personal Wrong-Only Revision — {sanitize_pdf_text(quiz_doc.get('title', quiz_id), quiz_id)}"
+        base_preset["title_text"] = (
+            f"Personal Wrong-Only Revision — {sanitize_pdf_text(quiz_doc.get('title', quiz_id), quiz_id)}"
+        )
         base_preset["layout_mode"] = "type_2"
         filename_suffix = f"Wrong_Only_Revision_{user_id}"
 
@@ -916,12 +978,19 @@ async def generate_interactive_html(
     header_hex = preset["header_color"]
     highlight_hex = preset["highlight_color"]
     footer_hex = preset["footer_color"]
-    header_text = html.escape(sanitize_pdf_text(preset.get("header_text") or "Smart Quiz & CBT Studio", "Smart Quiz & CBT Studio"))
+    header_text = html.escape(
+        sanitize_pdf_text(preset.get("header_text") or "Smart Quiz & CBT Studio", "Smart Quiz & CBT Studio")
+    )
     raw_title = sanitize_pdf_text(preset.get("title_text") or quiz_doc.get("title") or quiz_id, quiz_id)
     title_text = html.escape(raw_title)
     subject = html.escape(_sanitize_meta_field(quiz_doc.get("subject"), "General Studies"))
     topic = html.escape(_sanitize_meta_field(quiz_doc.get("topic"), "Practice Set"))
-    footer_text = html.escape(sanitize_pdf_text(preset.get("footer_text") or "Offline 3-Mode CBT & Practice App", "Offline 3-Mode CBT & Practice App"))
+    footer_text = html.escape(
+        sanitize_pdf_text(
+            preset.get("footer_text") or "Offline 3-Mode CBT & Practice App",
+            "Offline 3-Mode CBT & Practice App",
+        )
+    )
     timer_per_q = int(quiz_doc.get("timer", 30))
     neg_mark = float(quiz_doc.get("negative_marking", 0.0))
 
@@ -936,7 +1005,7 @@ async def generate_interactive_html(
         q_clean = sanitize_pdf_text(q.get("question", ""), "")
         if not q_clean:
             continue
-        exp_clean = sanitize_pdf_text(q.get("explanation", ""), "") or "No explanation provided."
+        exp_clean = sanitize_explanation(q.get("explanation", "")) or "No explanation provided."
         clean_q_payload.append(
             {
                 "id": idx,
