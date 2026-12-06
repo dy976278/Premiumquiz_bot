@@ -5,8 +5,9 @@ Supports:
   1. Bulk Copy-Paste Raw Text (1 to 100+ MCQs)
   2. CSV (.csv) & Excel (.xlsx)
   3. PDF File (<20MB direct upload) & Google Drive Public Link (20MB–200MB+)
-     - Uses `pdf_parser.parse_pdf_file` (2-column spatial block sorting + direct PDF bytes Gemini + Regex fallback)
-     - Keeps user in WAITING_PDF (`STATE_AWAIT_PDF_OR_LINK`) on failure or 0 MCQs with exact retry message
+     - Uses `pdf_parser.parse_pdf_file` (100% local 2-column PyMuPDF + OCR + State-Machine parser)
+     - Keeps user in `WAITING_PDF` state on 0 MCQs or error and always displays the exact
+       diagnostic line `(Reason: Extracted {char_count} chars across {page_count} pages | ...)`
   4. Photo / Screenshot OCR
   5. AI Topic / Exam Generator
   6. Interactive Custom Branded Explanation PDF Setup during Quiz Creation
@@ -83,7 +84,6 @@ MAX_DIRECT_FILE_BYTES = 20 * 1024 * 1024  # 20 MB Telegram Bot API limit
     STATE_CUSTOM_PDF_FOOTER,
 ) = range(24)
 
-# Alias for backward compatibility
 STATE_AWAIT_PDF_OR_LINK = WAITING_PDF
 
 
@@ -97,7 +97,6 @@ async def _extract_mcqs_ai(contents: List[Any], system_instruction: str) -> List
         system_instruction=system_instruction,
         response_mime_type="application/json",
         response_schema=ParsedMCQBatch,
-        temperature=0.15,
     )
 
     for model_name in (PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL):
@@ -398,7 +397,7 @@ async def handle_source_selection(update: Update, context: ContextTypes.DEFAULT_
 
 
 # -----------------------------------------------------------------------------
-# Source 1: Raw Text Handler
+# Source 1: Raw Text Handler (Local Regex First, AI Fallback)
 # -----------------------------------------------------------------------------
 async def handle_raw_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     message = update.effective_message
@@ -408,35 +407,35 @@ async def handle_raw_text_input(update: Update, context: ContextTypes.DEFAULT_TY
     raw_text = message.text.strip()
     status_msg = await message.reply_text("⏳ प्रश्नों को पार्स किया जा रहा है...")
 
-    system_prompt = (
-        "Extract ALL multiple-choice questions from the user's raw text into strict JSON. "
-        "Preserve Hindi (Devanagari), English, Bilingual text, and emojis accurately. "
-        "Each question must have 4 options and `correct_index` (0-3)."
-    )
+    # Try local state-machine parser first so raw text works offline too
+    all_mcqs = parse_mcqs_with_regex(raw_text)
 
-    try:
-        chunk_size = 12000
-        all_mcqs: List[Dict[str, Any]] = []
-        for i in range(0, len(raw_text), chunk_size):
-            segment = raw_text[i : i + chunk_size]
-            mcqs = await _extract_mcqs_ai([segment], system_prompt)
-            if not mcqs:
-                mcqs = parse_mcqs_with_regex(segment)
-            all_mcqs.extend(mcqs)
-
-        if not all_mcqs:
-            await status_msg.edit_text(
-                "⚠️ इस टेक्स्ट से कोई वैध MCQ नहीं निकाला जा सका। कृपया स्पष्ट टेक्स्ट दोबारा भेजें।"
-            )
+    if not all_mcqs:
+        system_prompt = (
+            "Extract ALL multiple-choice questions from the user's raw text into strict JSON. "
+            "Preserve Hindi (Devanagari), English, Bilingual text, and emojis accurately. "
+            "Each question must have 4 options and `correct_index` (0-3)."
+        )
+        try:
+            chunk_size = 12000
+            for i in range(0, len(raw_text), chunk_size):
+                segment = raw_text[i : i + chunk_size]
+                mcqs = await _extract_mcqs_ai([segment], system_prompt)
+                all_mcqs.extend(mcqs)
+        except Exception as exc:
+            logger.exception("Raw text AI fallback failed:")
+            await status_msg.edit_text(f"⚠️ टेक्स्ट पार्सिंग त्रुटि: {exc}\nकृपया दोबारा भेजें।")
             return STATE_AWAIT_RAW_TEXT
 
-        context.user_data.setdefault("quiz_draft", {})["questions"] = all_mcqs
-        await status_msg.edit_text(f"✅ सफलतापूर्वक *{len(all_mcqs)}* प्रश्न निकाल लिए गए हैं!", parse_mode="Markdown")
-        return await _prompt_quiz_id(message)
-    except Exception as exc:
-        logger.exception("Raw text extraction failed:")
-        await status_msg.edit_text(f"⚠️ टेक्स्ट पार्सिंग त्रुटि: {exc}\nकृपया दोबारा भेजें।")
+    if not all_mcqs:
+        await status_msg.edit_text(
+            "⚠️ इस टेक्स्ट से कोई वैध MCQ नहीं निकाला जा सका। कृपया स्पष्ट टेक्स्ट दोबारा भेजें।"
+        )
         return STATE_AWAIT_RAW_TEXT
+
+    context.user_data.setdefault("quiz_draft", {})["questions"] = all_mcqs
+    await status_msg.edit_text(f"✅ सफलतापूर्वक *{len(all_mcqs)}* प्रश्न निकाल लिए गए हैं!", parse_mode="Markdown")
+    return await _prompt_quiz_id(message)
 
 
 # -----------------------------------------------------------------------------
@@ -480,7 +479,7 @@ async def handle_spreadsheet_input(update: Update, context: ContextTypes.DEFAULT
 
 
 # -----------------------------------------------------------------------------
-# Source 3: Bulletproof PDF Handler (Keeps User in WAITING_PDF on Failure)
+# Source 3: Bulletproof PDF Handler with Detailed Diagnostic Reason
 # -----------------------------------------------------------------------------
 async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     message = update.effective_message
@@ -500,14 +499,14 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
             if "pdf" not in mime and not fname.endswith(".pdf"):
                 await status_msg.edit_text(
                     "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n"
-                    "(Reason: Uploaded document is not a PDF file)"
+                    "(Reason: Extracted 0 chars across 0 pages | Local blocks found: 0 | Error/Note: Uploaded file is not a PDF)"
                 )
                 return WAITING_PDF
 
             if doc.file_size and doc.file_size > MAX_DIRECT_FILE_BYTES:
                 await status_msg.edit_text(
                     "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n"
-                    "(Reason: File exceeds 20MB Telegram direct limit — please upload to Google Drive and share its public link)"
+                    "(Reason: Extracted 0 chars across 0 pages | Local blocks found: 0 | Error/Note: File >20MB — upload to Google Drive and share public link)"
                 )
                 return WAITING_PDF
 
@@ -525,16 +524,16 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
         else:
             await status_msg.edit_text(
                 "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n"
-                "(Please send a PDF document or a valid Google Drive share link)"
+                "(Reason: Extracted 0 chars across 0 pages | Local blocks found: 0 | Error/Note: Please send a PDF document or Google Drive link)"
             )
             return WAITING_PDF
 
-        questions, diag_hint = await parse_pdf_file(TEMP_PDF_PATH, progress_msg=status_msg)
+        questions, diag_reason = await parse_pdf_file(TEMP_PDF_PATH, progress_msg=status_msg)
 
         if not questions:
-            base_err = "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।"
-            full_err = f"{base_err}\n{diag_hint}" if diag_hint else base_err
-            await status_msg.edit_text(full_err)
+            base_msg = "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।"
+            full_msg = f"{base_msg}\n{diag_reason}" if diag_reason else base_msg
+            await status_msg.edit_text(full_msg)
             return WAITING_PDF
 
         context.user_data.setdefault("quiz_draft", {})["questions"] = questions
@@ -546,7 +545,7 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
 
     except Exception as exc:
         logger.exception("PDF extraction exception in handle_pdf_or_link_input:")
-        diag = f"(Reason: {type(exc).__name__}: {str(exc)[:100]} — check logs)"
+        diag = f"(Reason: Extracted 0 chars across 0 pages | Local blocks found: 0 | Error/Note: {type(exc).__name__}: {str(exc)[:110]})"
         await status_msg.edit_text(
             f"⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n{diag}"
         )
