@@ -1,55 +1,45 @@
 # -*- coding: utf-8 -*-
 """
-100% Local 2-Column PyMuPDF (`fitz`) + Anchor-Based State-Machine MCQ Parser (`pdf_parser.py`).
+100% Local 2-Column PyMuPDF (`fitz`) + Optional Local OCR (`pytesseract` / `rapidocr_onnxruntime`)
++ Anchor-Based State-Machine MCQ Parser (`pdf_parser.py`).
 
-Designed specifically for Ghatna Chakra Purvavlokan, Drishti NCERT, Youth Competition Times,
-and single-column Hindi/English MCQ PDFs—with zero dependency on external AI APIs:
-  1. 2-Column Spatial Extraction (`fitz`):
-       - Extracts `page.get_text("blocks")`
-       - Filters noisy watermark lines (`TG`, `TG: @Po`, `click here - @freepdfhall`,
-         `@PdfTaskari`, `PdfXpert`, `G-11`, `B-13`, `CA-10`)
-       - Splits blocks into Left Column (`x0 < page.rect.width * 0.48`) and Right Column
-         (`x0 >= page.rect.width * 0.48`), sorts each column by `y0`, and joins Left then Right.
-  2. Anchor-Based Line-by-Line State-Machine Parser:
-       - Locates each `उत्तर` / `Ans` anchor line FIRST using
-         `re.search(r'(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E\*])', line)`
-       - Scans backwards from that anchor to extract options matching
-         `\(([a-eA-E])\)\s*(.*?)(?=\s*\([a-eA-E]\)|$)`, cleanly splitting same-line pairs
-         such as `(a) निचले पूर्वपाषाण काल में (b) मध्य पूर्वपाषाण काल में`
-       - Extracts the question stem above `(a)` starting from the outer question header
-         `^(?:Q\s*)?\d+[\.\)]\s+` (preserving inner `1.`, `2.`, `3.` statement lists)
-       - Collects everything after the `उत्तर` line up to the next question number as `explanation`,
-         copying the preceding question's explanation when `"उपर्युक्त प्रश्न की व्याख्या देखें"` appears
-       - Handles `उत्तर-(*)` by setting `correct_index = 0` and adding `"विवादित प्रश्न (*)"`
-         to the explanation instead of dropping the question.
-  3. Silent Optional Fallback & Clean Retry Guidance:
-       - Any optional Gemini fallback is wrapped in a silent `try/except` so location errors
-         (`400 FAILED_PRECONDITION`) never log noisy tracebacks.
+Features:
+  1. Checks `char_count = len(raw_text.strip())` across all pages.
+  2. If `char_count < 100` (Scanned / Image-Only PDF):
+       - Renders each page at 150 DPI via `fitz` (`page.get_pixmap(dpi=150)`)
+       - Attempts local offline OCR using `pytesseract` (`lang="hin+eng"`) or `rapidocr_onnxruntime`
+       - If neither OCR library is installed in the container, reports
+         `"Scanned image PDF detected — OCR library not installed"` in the diagnostic reason.
+  3. 2-Column Spatial Extraction (`fitz` / OCR bounding boxes):
+       - Separates Left Column (`x0 < width * 0.48`) and Right Column (`x0 >= width * 0.48`)
+       - Sorts each column top-to-bottom (`y0`), strips noisy watermarks (`TG:`, `@...`,
+         `click here`, `PdfXpert`, `G-11`, `B-13`, `CA-10`), and joins Left then Right text.
+  4. Anchor-Based State-Machine MCQ Parser:
+       - Detects `उत्तर` / `Ans` anchor lines, scans backwards for `\([a-eA-E]\)` options
+         (including same-line pairs like `(a) ... (b) ...`), extracts the question stem above `(a)`,
+         and collects everything after `उत्तर`/`Ans` up to the next question as `explanation`.
+  5. Always returns exact diagnostic metrics `(Extracted {char_count} chars across {page_count} pages
+     | Local blocks found: {block_count} | Error/Note: {exact_reason})` whenever 0 MCQs are found.
 """
 
 import asyncio
 import gc
-import json
+import io
 import logging
-import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
-from google import genai
-from google.genai import types
+from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 from telegram.error import BadRequest
 
-from config import config
-
 logger = logging.getLogger("quiz_bot.pdf_parser")
 
-PDF_BATCH_SIZE = 3
 PRIMARY_GEMINI_MODEL = "gemini-4-hydrogen"
 FALLBACK_GEMINI_MODEL = "gemini-3.8-flash"
 
-# Line-level watermark & page-code filter matching Ghatna Chakra / Drishti PDFs
+# Line-level watermark & running header/footer filters
 NOISE_LINE_RE = re.compile(
     r"(?i)(click\s+here|@freepdf|@pdftaskari|@pdfxpert|@po|ig:@|search\s+on\s+tg"
     r"|^tg:?$|^pdfxpert$|^pert$|^kert$|^b-\d+$|^g-\d+$|^ca-\d+$"
@@ -67,7 +57,7 @@ INLINE_OPTION_RE = re.compile(r"\(([a-eA-E])\)\s*(.*?)(?=\s*\([a-eA-E]\)|$)")
 # Outer question start pattern at line start
 QUESTION_START_RE = re.compile(r"^(?:Q\s*)?\d{1,4}[\.\)]\s+")
 
-# Exam citation line pattern (e.g., `U.P.P.C.S. (Mains) 2006`, `66th B.P.S.C. Re-Exam 2020`)
+# Exam citation line pattern
 EXAM_TAG_RE = re.compile(
     r"^(?:U\.P\.|6\dth|Uttarakhand|Chhattisgarh|TGT|UP\s+PGT|UPPSC|UK\s+PSC|NVS|I\.A\.S\.|B\.P\.S\.C\.|M\.P\.|R\.A\.S\.)"
 )
@@ -95,7 +85,6 @@ def _filter_noise_lines(raw_text: str) -> str:
             continue
         if NOISE_LINE_RE.search(stripped):
             continue
-        # Strip inline watermark tags without deleting valid text on the same line
         line = re.sub(r"(?i)\b(?:TG|IG)\s*:\s*@[A-Za-z0-9_]*", "", stripped)
         line = re.sub(r"(?i)click\s+here\s*[-–:]?\s*@?[A-Za-z0-9_]*", "", line)
         line = re.sub(r"(?i)@(?:freepdfhall|pdftaskari|pdfxpert)[A-Za-z0-9_]*", "", line)
@@ -105,19 +94,20 @@ def _filter_noise_lines(raw_text: str) -> str:
     return "\n".join(cleaned_lines)
 
 
-def extract_column_aware_page_text(page: fitz.Page) -> str:
+def extract_column_aware_page_text(page: fitz.Page) -> Tuple[str, int]:
     """
-    Step 1: 2-Column Spatial Extraction (`fitz`).
-    Extracts `page.get_text("blocks")`, filters watermark lines, splits blocks into
-    Left Column (`x0 < page.rect.width * 0.48`) and Right Column (`x0 >= page.rect.width * 0.48`),
-    sorts each column top-to-bottom (`y0`), and combines Left then Right text.
+    2-Column Spatial Extraction (`fitz`).
+    Extracts `page.get_text("blocks")`, separates Left Column (`x0 < width * 0.48`)
+    and Right Column (`x0 >= width * 0.48`), sorts each column top-to-bottom (`y0`),
+    strips watermarks, and returns `(cleaned_text, raw_text_block_count)`.
     """
     blocks = page.get_text("blocks")
     text_blocks = [
         b for b in blocks if len(b) >= 7 and b[6] == 0 and str(b[4]).strip()
     ]
+    block_count = len(text_blocks)
     if not text_blocks:
-        return _filter_noise_lines(page.get_text("text"))
+        return _filter_noise_lines(page.get_text("text")), 0
 
     split_x = float(page.rect.width or 595.0) * 0.48
 
@@ -136,14 +126,135 @@ def extract_column_aware_page_text(page: fitz.Page) -> str:
 
     merged_blocks = left_col + right_col
     raw_joined = "\n".join(str(b[4]).strip() for b in merged_blocks)
-    return _filter_noise_lines(raw_joined)
+    return _filter_noise_lines(raw_joined), block_count
+
+
+def _run_local_ocr_on_pdf_sync(pdf_path: str) -> Tuple[str, int, Optional[str]]:
+    """
+    Local offline OCR fallback for scanned image-only PDFs (`char_count < 100`).
+    Renders each page at 150 DPI via `fitz` (`page.get_pixmap(dpi=150)`) and extracts text
+    using `pytesseract` (`lang="hin+eng"`) or `rapidocr_onnxruntime` (whichever is installed).
+    Splits OCR bounding boxes into Left Column (`x0 < width * 0.48`) and Right Column (`x0 >= width * 0.48`).
+    Returns `(ocr_text, ocr_block_count, ocr_error_or_none)`.
+    """
+    tesseract_mod = None
+    rapid_engine = None
+
+    try:
+        import pytesseract  # type: ignore
+
+        # Verify tesseract binary is callable
+        pytesseract.get_tesseract_version()
+        tesseract_mod = pytesseract
+    except Exception:
+        tesseract_mod = None
+
+    if tesseract_mod is None:
+        try:
+            from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+            rapid_engine = RapidOCR()
+        except Exception:
+            rapid_engine = None
+
+    if tesseract_mod is None and rapid_engine is None:
+        return "", 0, "Scanned image PDF detected — OCR library not installed"
+
+    doc = fitz.open(pdf_path)
+    all_ocr_pages: List[str] = []
+    total_ocr_blocks = 0
+
+    try:
+        for p_idx in range(len(doc)):
+            page = doc.load_page(p_idx)
+            try:
+                pix = page.get_pixmap(dpi=150, alpha=False)
+                img_width = float(pix.width)
+                split_x = img_width * 0.48
+                png_bytes = pix.tobytes("png")
+                del pix
+
+                left_items: List[Tuple[float, float, str]] = []
+                right_items: List[Tuple[float, float, str]] = []
+
+                if tesseract_mod is not None:
+                    pil_img = Image.open(io.BytesIO(png_bytes))
+                    try:
+                        # Try hin+eng first, fallback to eng if hin traineddata is missing
+                        try:
+                            data = tesseract_mod.image_to_data(
+                                pil_img, lang="hin+eng", output_type=tesseract_mod.Output.DICT
+                            )
+                        except Exception:
+                            data = tesseract_mod.image_to_data(
+                                pil_img, lang="eng", output_type=tesseract_mod.Output.DICT
+                            )
+
+                        # Group recognized words by (block_num, par_num, line_num)
+                        line_groups: Dict[Tuple[int, int, int], List[Tuple[float, float, str]]] = {}
+                        n_items = len(data.get("text", []))
+                        for i in range(n_items):
+                            word = str(data["text"][i] or "").strip()
+                            if not word:
+                                continue
+                            key = (
+                                int(data["block_num"][i]),
+                                int(data["par_num"][i]),
+                                int(data["line_num"][i]),
+                            )
+                            x0 = float(data["left"][i])
+                            y0 = float(data["top"][i])
+                            line_groups.setdefault(key, []).append((x0, y0, word))
+
+                        for words in line_groups.values():
+                            words.sort(key=lambda w: w[0])
+                            line_x0 = words[0][0]
+                            line_y0 = words[0][1]
+                            line_str = " ".join(w[2] for w in words)
+                            total_ocr_blocks += 1
+                            if line_x0 < split_x:
+                                left_items.append((line_y0, line_x0, line_str))
+                            else:
+                                right_items.append((line_y0, line_x0, line_str))
+                    finally:
+                        pil_img.close()
+
+                elif rapid_engine is not None:
+                    result, _ = rapid_engine(png_bytes)
+                    if result:
+                        for box, txt, _score in result:
+                            line_str = str(txt or "").strip()
+                            if not line_str:
+                                continue
+                            line_x0 = float(box[0][0])
+                            line_y0 = float(box[0][1])
+                            total_ocr_blocks += 1
+                            if line_x0 < split_x:
+                                left_items.append((line_y0, line_x0, line_str))
+                            else:
+                                right_items.append((line_y0, line_x0, line_str))
+
+                left_items.sort(key=lambda t: (round(t[0], 1), round(t[1], 1)))
+                right_items.sort(key=lambda t: (round(t[0], 1), round(t[1], 1)))
+                merged_lines = [t[2] for t in (left_items + right_items)]
+                cleaned_page = _filter_noise_lines("\n".join(merged_lines))
+                if cleaned_page:
+                    all_ocr_pages.append(cleaned_page)
+            finally:
+                page = None
+                gc.collect()
+    finally:
+        doc.close()
+        gc.collect()
+
+    return "\n\n".join(all_ocr_pages), total_ocr_blocks, None
 
 
 def normalize_mcq_dicts(raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Normalize parsed MCQs into canonical 4-option schema:
       `{"question": str, "options": list[str] (4 items), "correct_index": int (0..3), "explanation": str}`
-    Copies previous question's explanation whenever `"उपर्युक्त प्रश्न की व्याख्या देखें"` appears.
+    Resolves `"उपर्युक्त प्रश्न की व्याख्या देखें"` from the immediately preceding question's explanation.
     """
     normalized: List[Dict[str, Any]] = []
     last_valid_explanation = ""
@@ -166,7 +277,6 @@ def normalize_mcq_dicts(raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                 )
             )
 
-            # Handle 5-option BPSC/Ghatna Chakra questions `(a)-(e)` cleanly within 4-option limit
             if len(opts) >= 5:
                 if c_idx == 4:
                     opts = [opts[0], opts[1], opts[2], opts[4]]
@@ -202,29 +312,22 @@ def normalize_mcq_dicts(raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
 
 # -----------------------------------------------------------------------------
-# Step 2: Line-by-Line Anchor-Based State-Machine MCQ Parser
+# Anchor-Based Line-by-Line State-Machine MCQ Parser
 # -----------------------------------------------------------------------------
-def parse_mcqs_state_machine(full_text: str) -> List[Dict[str, Any]]:
+def parse_mcqs_state_machine(full_text: str) -> Tuple[List[Dict[str, Any]], str]:
     """
-    Anchor-based state-machine parser tailored for Ghatna Chakra & Drishti NCERT:
-      1. Finds every `उत्तर` / `Ans` anchor line matching
-         `(?:उत्तर|Ans\.?)\s*[-–:ः]?\s*\(?([a-eA-E\*])`
-      2. Looks backwards from the anchor line (up to the previous question's explanation end)
-         to extract options via `\(([a-eA-E])\)\s*(.*?)(?=\s*\([a-eA-E]\)|$)`
-      3. Collects the question stem above `(a)` starting from `^(?:Q\s*)?\d+[\.\)]\s+`
-         (keeping inner `1.`, `2.`, `3.` statement lists intact!)
-      4. Collects everything after the `उत्तर` line up to the next question start as `explanation`
-         (resolving `"उपर्युक्त प्रश्न की व्याख्या देखें"` and handling `उत्तर-(*)`).
+    Anchor-based state-machine parser tailored for Ghatna Chakra, Drishti NCERT,
+    and single-column Hindi/English MCQ sheets.
+    Returns `(normalized_questions, diagnostic_note)`.
     """
     cleaned = _filter_noise_lines(full_text)
     if not cleaned:
-        return []
+        return [], "No readable text left after cleaning watermarks"
 
     lines = [ln.strip() for ln in cleaned.split("\n") if ln.strip()]
     if not lines:
-        return []
+        return [], "Text contained 0 non-empty lines"
 
-    # Step A: Identify all `उत्तर` / `Ans` anchor line indices
     anchor_indices: List[Tuple[int, re.Match[str]]] = []
     for idx, line in enumerate(lines):
         m = ANSWER_ANCHOR_RE.search(line)
@@ -232,12 +335,11 @@ def parse_mcqs_state_machine(full_text: str) -> List[Dict[str, Any]]:
             anchor_indices.append((idx, m))
 
     if not anchor_indices:
-        return []
+        sample_preview = " | ".join(lines[:3])[:110]
+        return [], f"No 'उत्तर-' or 'Ans:' answer lines matched (Sample: {sample_preview})"
 
     letter_to_idx = {"a": 0, "b": 1, "c": 2, "d": 3, "e": 4, "*": 0}
     raw_questions: List[Dict[str, Any]] = []
-
-    # Track where the previous question's explanation ended so we never bleed into prior questions
     prev_explanation_end_line = 0
 
     for a_pos, (ans_line_idx, ans_match) in enumerate(anchor_indices):
@@ -247,10 +349,6 @@ def parse_mcqs_state_machine(full_text: str) -> List[Dict[str, Any]]:
             else len(lines)
         )
 
-        # ---------------------------------------------------------------------
-        # 1. Scan backwards from `ans_line_idx` to locate options & question stem
-        # ---------------------------------------------------------------------
-        # Find the first line at or after `prev_explanation_end_line` that starts an outer question
         q_start_line_idx: Optional[int] = None
         for scan_idx in range(prev_explanation_end_line, ans_line_idx):
             if QUESTION_START_RE.match(lines[scan_idx]):
@@ -260,10 +358,7 @@ def parse_mcqs_state_machine(full_text: str) -> List[Dict[str, Any]]:
         if q_start_line_idx is None:
             q_start_line_idx = prev_explanation_end_line
 
-        # Slice lines belonging to this question's stem + options
         pre_anchor_lines = lines[q_start_line_idx:ans_line_idx]
-
-        # If the `उत्तर` line itself had trailing option text before `उत्तर`, include that prefix
         ans_line_prefix = lines[ans_line_idx][: ans_match.start()].strip()
         if ans_line_prefix:
             pre_anchor_lines = pre_anchor_lines + [ans_line_prefix]
@@ -271,7 +366,6 @@ def parse_mcqs_state_machine(full_text: str) -> List[Dict[str, Any]]:
         if not pre_anchor_lines:
             continue
 
-        # Find the first line where option `(a)` appears
         first_opt_line_idx: Optional[int] = None
         for rel_i, ln in enumerate(pre_anchor_lines):
             if re.search(r"\([aA]\)\s*", ln):
@@ -281,7 +375,6 @@ def parse_mcqs_state_machine(full_text: str) -> List[Dict[str, Any]]:
         if first_opt_line_idx is None:
             continue
 
-        # Question stem = everything from `q_start_line_idx` up to `(a)`
         stem_lines = list(pre_anchor_lines[:first_opt_line_idx])
         first_opt_line = pre_anchor_lines[first_opt_line_idx]
         opt_a_pos = re.search(r"\([aA]\)\s*", first_opt_line)
@@ -294,21 +387,17 @@ def parse_mcqs_state_machine(full_text: str) -> List[Dict[str, Any]]:
             opt_lines = pre_anchor_lines[first_opt_line_idx:]
 
         raw_stem = "\n".join(stem_lines).strip()
-        # Strip only the leading outer question number (`4.`, `13.`, `Q1.`)
         question_stem = QUESTION_START_RE.sub("", raw_stem, count=1).strip()
 
-        # Parse options `(a)`..`(e)` across `opt_lines` (handles 2 options per line & wrapped lines)
         options_dict: Dict[str, str] = {}
         current_opt_key: Optional[str] = None
 
         for o_line in opt_lines:
-            # Skip exam citation lines accidentally sitting above `उत्तर`
             if EXAM_TAG_RE.match(o_line) and len(options_dict) >= 4:
                 continue
 
             matches = list(INLINE_OPTION_RE.finditer(o_line))
             if matches:
-                # If text appeared before the first `(x)` on this line, append to previous option
                 leading_text = o_line[: matches[0].start()].strip()
                 if leading_text and current_opt_key and current_opt_key in options_dict:
                     options_dict[current_opt_key] = (
@@ -321,7 +410,6 @@ def parse_mcqs_state_machine(full_text: str) -> List[Dict[str, Any]]:
                     options_dict[key] = val
                     current_opt_key = key
             else:
-                # Continuation line for the active option
                 if current_opt_key and current_opt_key in options_dict:
                     options_dict[current_opt_key] = (
                         options_dict[current_opt_key] + " " + o_line
@@ -333,16 +421,10 @@ def parse_mcqs_state_machine(full_text: str) -> List[Dict[str, Any]]:
 
         options_list = [options_dict[k] for k in ordered_keys]
 
-        # ---------------------------------------------------------------------
-        # 2. Determine Answer Index (handles `उत्तर-(d)`, `(c&d)`, `उत्तर-(*)`)
-        # ---------------------------------------------------------------------
         primary_char = ans_match.group(1).lower()
         secondary_char = (ans_match.group(2) or "").lower()
         correct_idx = letter_to_idx.get(primary_char, 0)
 
-        # ---------------------------------------------------------------------
-        # 3. Collect Explanation after `उत्तर` line up to the next question start
-        # ---------------------------------------------------------------------
         exp_lines: List[str] = []
         ans_line_suffix = lines[ans_line_idx][ans_match.end() :].strip()
         ans_line_suffix = re.sub(r"^[:\-–]+\s*", "", ans_line_suffix).strip()
@@ -352,10 +434,7 @@ def parse_mcqs_state_machine(full_text: str) -> List[Dict[str, Any]]:
         exp_end_line = next_ans_line_idx
         for scan_idx in range(ans_line_idx + 1, next_ans_line_idx):
             cand = lines[scan_idx]
-            # Stop explanation as soon as the next outer question starts
             if QUESTION_START_RE.match(cand):
-                # Verify an option `(a)` appears before `next_ans_line_idx` so we don't stop on
-                # a year/number inside an explanation
                 has_upcoming_opt_a = any(
                     re.search(r"\([aA]\)\s*", lines[k])
                     for k in range(scan_idx, min(scan_idx + 15, next_ans_line_idx + 1))
@@ -387,86 +466,16 @@ def parse_mcqs_state_machine(full_text: str) -> List[Dict[str, Any]]:
             }
         )
 
-    return normalize_mcq_dicts(raw_questions)
+    normalized = normalize_mcq_dicts(raw_questions)
+    if not normalized:
+        return [], f"Found {len(anchor_indices)} answer tags but could not align 4 valid (a)-(d) options"
+    return normalized, "OK"
 
 
-# Backward-compatible alias for any callers importing `parse_mcqs_with_regex`
 def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
-    return parse_mcqs_state_machine(full_text)
-
-
-# -----------------------------------------------------------------------------
-# Step 3: Silent Optional Gemini Fallback (Never Logs Raw Location Tracebacks)
-# -----------------------------------------------------------------------------
-def _silent_gemini_fallback_sync(pdf_path: str) -> List[Dict[str, Any]]:
-    """
-    Only invoked if local 2-column PyMuPDF + state-machine parser returns 0 MCQs.
-    Silently catches `400 FAILED_PRECONDITION` (unsupported server IP location)
-    and all API errors without printing tracebacks.
-    """
-    api_key = os.getenv("GEMINI_API_KEY", "").strip() or (config.GEMINI_API_KEY or "")
-    if not api_key:
-        return []
-
-    try:
-        client = genai.Client(api_key=api_key)
-        gen_config = types.GenerateContentConfig(
-            system_instruction=(
-                "Extract all MCQs from the provided PDF pages into JSON. "
-                "Read left column top-to-bottom first, then right column top-to-bottom. "
-                "Ignore watermarks. Keep internal (1)(2)(3) statements inside parent question."
-            ),
-            response_mime_type="application/json",
-            response_schema=ParsedMCQBatch,
-        )
-
-        all_items: List[Dict[str, Any]] = []
-        doc = fitz.open(pdf_path)
-        try:
-            total_pages = len(doc)
-            for start_idx in range(0, total_pages, PDF_BATCH_SIZE):
-                end_idx = min(start_idx + PDF_BATCH_SIZE, total_pages)
-                mini_doc = fitz.open()
-                try:
-                    mini_doc.insert_pdf(doc, from_page=start_idx, to_page=end_idx - 1)
-                    batch_bytes = mini_doc.tobytes(garbage=3, deflate=True)
-                finally:
-                    mini_doc.close()
-
-                contents: List[Any] = [
-                    f"Extract MCQs from pages {start_idx + 1}–{end_idx}:",
-                    types.Part.from_bytes(data=batch_bytes, mime_type="application/pdf"),
-                ]
-                del batch_bytes
-
-                for model_name in (PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL):
-                    try:
-                        response = client.models.generate_content(
-                            model=model_name,
-                            contents=contents,
-                            config=gen_config,
-                        )
-                        raw_text = (response.text or "").strip()
-                        if raw_text:
-                            parsed = json.loads(raw_text)
-                            items = parsed.get("questions", []) if isinstance(parsed, dict) else parsed
-                            norm = normalize_mcq_dicts(items)
-                            if norm:
-                                all_items.extend(norm)
-                                break
-                    except Exception:
-                        # Silently abort on location block or API error
-                        return normalize_mcq_dicts(all_items)
-
-                del contents
-                gc.collect()
-        finally:
-            doc.close()
-            gc.collect()
-
-        return normalize_mcq_dicts(all_items)
-    except Exception:
-        return []
+    """Backward-compatible wrapper returning only the parsed MCQ list."""
+    qs, _ = parse_mcqs_state_machine(full_text)
+    return qs
 
 
 # -----------------------------------------------------------------------------
@@ -477,30 +486,38 @@ async def parse_pdf_file(
     progress_msg: Optional[Any] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
-    1. Extracts 2-column spatially sorted text via PyMuPDF (`fitz`) across all pages.
-    2. Parses MCQs locally using `parse_mcqs_state_machine` (zero external API calls).
-    3. Only if local extraction yields 0 MCQs (e.g., scanned image PDF), runs silent
-       optional Gemini fallback.
-    4. If still 0 MCQs, returns `([], None)` so `quiz_creator.py` keeps the user in
-       the PDF upload state and displays the exact retry prompt.
+    1. Extracts column-sorted text via PyMuPDF (`fitz`) across all pages.
+    2. Checks `char_count = len(raw_text.strip())`:
+       - If `char_count < 100` (Scanned Image PDF): renders each page at 150 DPI via `fitz`
+         and runs local OCR (`pytesseract` `lang="hin+eng"` or `rapidocr_onnxruntime`).
+    3. Splits Left Column (`x0 < width * 0.48`) and Right Column (`x0 >= width * 0.48`),
+       strips watermarks, and parses MCQs via `parse_mcqs_state_machine`.
+    4. When 0 MCQs are extracted, ALWAYS returns the exact diagnostic string:
+       `(Reason: Extracted {char_count} chars across {page_count} pages | Local blocks found: {block_count} | Error/Note: {exact_reason})`
     """
     doc = fitz.open(pdf_path)
-    total_pages = len(doc)
+    page_count = len(doc)
     page_texts: List[str] = []
+    raw_text_chunks: List[str] = []
+    block_count = 0
 
     try:
         if progress_msg is not None:
             try:
                 await progress_msg.edit_text(
-                    f"⏳ PDF के {total_pages} पेजों से प्रश्न निकाले जा रहे हैं..."
+                    f"⏳ PDF के {page_count} पेजों से प्रश्न निकाले जा रहे हैं..."
                 )
             except BadRequest:
                 pass
 
-        for p_num in range(total_pages):
+        for p_num in range(page_count):
             page = doc.load_page(p_num)
             try:
-                col_text = extract_column_aware_page_text(page)
+                raw_page_txt = page.get_text("text") or ""
+                raw_text_chunks.append(raw_page_txt)
+
+                col_text, page_blocks = extract_column_aware_page_text(page)
+                block_count += page_blocks
                 if col_text:
                     page_texts.append(col_text)
             finally:
@@ -509,21 +526,52 @@ async def parse_pdf_file(
         doc.close()
         gc.collect()
 
-    full_column_sorted_text = "\n\n".join(page_texts)
+    raw_combined = "\n".join(raw_text_chunks)
+    char_count = len(raw_combined.strip())
+    exact_reason = "No valid MCQ pattern matched"
 
-    # Run 100% local 2-column state-machine MCQ parser first
-    local_questions = parse_mcqs_state_machine(full_column_sorted_text)
+    # Branch A: Scanned / Image-Only PDF (`char_count < 100`) -> Local 150-DPI OCR
+    if char_count < 100:
+        if progress_msg is not None:
+            try:
+                await progress_msg.edit_text(
+                    f"🖼️ स्कैन की गई इमेज PDF मिली ({char_count} chars) — लोकल 150-DPI OCR चलाया जा रहा है..."
+                )
+            except BadRequest:
+                pass
+
+        ocr_text, ocr_blocks, ocr_err = await asyncio.to_thread(_run_local_ocr_on_pdf_sync, pdf_path)
+        if ocr_err:
+            exact_reason = ocr_err
+            diag_str = (
+                f"(Reason: Extracted {char_count} chars across {page_count} pages | "
+                f"Local blocks found: {block_count} | Error/Note: {exact_reason})"
+            )
+            logger.warning("PDF parse failed: %s", diag_str)
+            return [], diag_str
+
+        char_count = len(ocr_text.strip())
+        block_count = ocr_blocks
+        full_column_sorted_text = ocr_text
+    else:
+        full_column_sorted_text = "\n\n".join(page_texts)
+
+    # Branch B: Parse column-sorted text using Anchor State-Machine parser
+    local_questions, parse_note = parse_mcqs_state_machine(full_column_sorted_text)
     if len(local_questions) >= 1:
         logger.info(
-            "✅ Local 2-column state-machine parser extracted %d MCQs from %d pages.",
+            "✅ Local 2-column parser extracted %d MCQs (%d chars across %d pages, %d blocks).",
             len(local_questions),
-            total_pages,
+            char_count,
+            page_count,
+            block_count,
         )
         return local_questions, None
 
-    # Silent fallback only if local text extraction yielded 0 MCQs (scanned image PDF)
-    vision_questions = await asyncio.to_thread(_silent_gemini_fallback_sync, pdf_path)
-    if len(vision_questions) >= 1:
-        return vision_questions, None
-
-    return [], None
+    exact_reason = parse_note or exact_reason
+    diag_str = (
+        f"(Reason: Extracted {char_count} chars across {page_count} pages | "
+        f"Local blocks found: {block_count} | Error/Note: {exact_reason})"
+    )
+    logger.warning("PDF parse yielded 0 MCQs: %s", diag_str)
+    return [], diag_str
