@@ -106,43 +106,45 @@ COLOR_TARGET_LABELS: Dict[str, str] = {
     "highlight_color": "Correct Answer Highlight Color",
 }
 
-# Known garbled / legacy-font junk tokens & mixed ASCII-Devanagari glyph artifacts
+# Known garbled / legacy-font junk tokens & KrutiDev fragments
 _KNOWN_JUNK_TOKENS_RE = re.compile(
-    r"(?i)\b(?:LXZ|B13हि|रउिम्र|हृष|शंL|षC3|GgJ|RNइ|इस्त्|षीभा|त्लई|सथ|PdfXpert|PdfTaskari)\b"
-)
-_MIXED_SCRIPT_JUNK_RE = re.compile(
-    r"(?:[A-Za-z]{1,4}[\u0900-\u097F]{1,4}|[\u0900-\u097F]{1,4}[A-Za-z]{1,4})"
+    r"(?:फं-|चहडे|भ्हBइश्व|रगिंभ|9हचइस्त्प्रेश|X\s*इहान|NWत्महीं|Dğह|"
+    r"शधउच|तिषभुज्|RNइ|इस्त्|षीभा|त्लई|LXZ|B13हि|रउिम्र|हृष|शंL|षC3|GgJ|PdfXpert|PdfTaskari)",
+    re.IGNORECASE,
 )
 _STRAY_JUNK_SYMBOLS_RE = re.compile(r"[¤¢½Ðü¦§¨©«»¬®¯°±²³´¶·¸¹º»¼½¾¿]")
+_GARBLED_META_EXACT = {"ha", "ka", "ha db", "ggj", "na", "n/a", "none", "null", "unknown"}
 
 
-def _is_garbled_token(token: str) -> bool:
-    """Return True if a whitespace-separated token looks like corrupted encoding or random symbol junk."""
-    t = token.strip()
-    if not t:
-        return False
-    if _KNOWN_JUNK_TOKENS_RE.search(t) or _STRAY_JUNK_SYMBOLS_RE.search(t):
+def _is_garbled_segment(segment: str) -> bool:
+    """Detect whether a line or trailing sentence segment contains corrupted KrutiDev/legacy font junk."""
+    seg = segment.strip()
+    if not seg:
         return True
-    has_ascii_alpha = bool(re.search(r"[A-Za-z]", t))
-    has_deva = bool(re.search(r"[\u0900-\u097F]", t))
-    if has_ascii_alpha and has_deva:
+    if _KNOWN_JUNK_TOKENS_RE.search(seg) or _STRAY_JUNK_SYMBOLS_RE.search(seg):
         return True
-    if len(t) <= 6 and _MIXED_SCRIPT_JUNK_RE.search(t):
+
+    tokens = seg.split()
+    if not tokens:
         return True
-    if re.fullmatch(r"[A-Z]{2,5}", t):
+
+    corrupt_tokens = 0
+    for tok in tokens:
+        has_ascii_alpha = bool(re.search(r"[A-Za-z]", tok))
+        has_deva = bool(re.search(r"[\u0900-\u097F]", tok))
+        has_digit = bool(re.search(r"\d", tok))
+        if (has_ascii_alpha and has_deva) or (has_digit and has_deva and len(tok) >= 3):
+            corrupt_tokens += 1
+            continue
+        if re.fullmatch(r"[A-Z]{2,5}", tok) and any(re.search(r"[\u0900-\u097F]", t) for t in tokens):
+            corrupt_tokens += 1
+            continue
+        if "/" in tok and has_deva and len(tok) <= 10:
+            corrupt_tokens += 1
+
+    if len(tokens) >= 2 and (corrupt_tokens / float(len(tokens))) >= 0.30:
         return True
-    if t.count("/") >= 1 and len(t) <= 10:
-        return True
-    valid_chars = sum(
-        1
-        for ch in t
-        if ("\u0900" <= ch <= "\u097F")
-        or ("a" <= ch <= "z")
-        or ("A" <= ch <= "Z")
-        or ("0" <= ch <= "9")
-        or ch in ".,;:!?()-/—–'\"%+=&"
-    )
-    if len(t) >= 3 and (valid_chars / float(len(t))) < 0.65:
+    if len(tokens) == 1 and corrupt_tokens == 1:
         return True
     return False
 
@@ -151,51 +153,60 @@ def sanitize_pdf_text(raw_text: Any, fallback: str = "") -> str:
     """
     Sanitize `question`, `options`, `explanation`, `subject`, or `topic` before PDF rendering:
       - Removes control characters and stray legacy font symbols
-      - Strips or cleans garbled tokens/fragments (`LXZ`, `B13हि`, `रउिम्र`, `हृष`, `शंL`, `षC3`, `RNइ`, etc.)
+      - Splits by newline/sentence and strips out any line or trailing segment containing
+        garbled KrutiDev/legacy font junk (`फं-`, `चहडे`, `भ्हBइश्व`, `रगिंभ`, `9हचइस्त्प्रेश`,
+        `X इहान`, `NWत्महीं`, `Dğह`, etc.)
       - Collapses excess whitespace cleanly for smooth wrapping within PDF margins
     """
     if raw_text is None:
         return fallback
     text = str(raw_text).replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]", "", text)
-    text = _STRAY_JUNK_SYMBOLS_RE.sub("", text)
-    text = _KNOWN_JUNK_TOKENS_RE.sub("", text)
+    text = _STRAY_JUNK_SYMBOLS_RE.sub("", text).strip()
+    if not text:
+        return fallback
 
     cleaned_lines: List[str] = []
-    for line in text.split("\n"):
-        tokens = line.split()
-        if not tokens:
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if not line:
             continue
-        kept_tokens: List[str] = []
-        garbled_count = 0
-        for tok in tokens:
-            if _is_garbled_token(tok):
-                garbled_count += 1
-            else:
-                kept_tokens.append(tok)
-
-        if len(tokens) >= 3 and (garbled_count / float(len(tokens))) > 0.45:
+        if _is_garbled_segment(line):
             continue
 
-        joined = re.sub(r"\s{2,}", " ", " ".join(kept_tokens)).strip()
-        if joined:
-            cleaned_lines.append(joined)
+        parts = re.split(r"(?<=[।\.])\s+", line)
+        kept_parts: List[str] = []
+        for part in parts:
+            if _is_garbled_segment(part):
+                break
+            kept_parts.append(part.strip())
+
+        rejoined = re.sub(r"\s{2,}", " ", " ".join(kept_parts)).strip()
+        if rejoined and not _is_garbled_segment(rejoined):
+            cleaned_lines.append(rejoined)
 
     result = "\n".join(cleaned_lines).strip()
-    if not result:
-        return fallback
-    return result
+    return result if result else fallback
 
 
 def _sanitize_meta_field(raw_val: Any, fallback_label: str) -> str:
-    """Sanitize `subject` or `topic` and fall back cleanly if garbled or empty."""
-    cleaned = sanitize_pdf_text(raw_val, fallback="")
-    if not cleaned:
+    """
+    If `subject` or `topic` is garbled/short legacy junk (like "Ha", "Ka", "Ha db", "GgJ"),
+    replace it cleanly with `"General Studies"` / `"Practice Set"`.
+    """
+    val = re.sub(r"\s+", " ", str(raw_val or "")).strip()
+    if not val:
         return fallback_label
-    meaningful = re.findall(r"[A-Za-z\u0900-\u097F]", cleaned)
-    if len(meaningful) < 2:
+    if val.lower() in _GARBLED_META_EXACT:
         return fallback_label
-    return cleaned
+    if _is_garbled_segment(val):
+        return fallback_label
+    if re.fullmatch(r"[A-Za-z]{1,2}(?:\s+[A-Za-z]{1,3})?", val):
+        return fallback_label
+    meaningful = re.findall(r"[A-Za-z\u0900-\u097F]", val)
+    if len(meaningful) < 3:
+        return fallback_label
+    return val
 
 
 def _normalize_layout_code(raw_mode: str) -> str:
@@ -355,7 +366,7 @@ def _render_scorecard_sync(quiz_data: Dict[str, Any], leaderboard: List[Dict[str
     quiz_title = sanitize_pdf_text(quiz_data.get("title", "Live Quiz Scorecard"), "Live Quiz Scorecard")[:52]
     total_qs = quiz_data.get("total_questions", 0)
     subject = _sanitize_meta_field(quiz_data.get("subject"), "General Studies")
-    topic = _sanitize_meta_field(quiz_data.get("topic"), "Practice Quiz")
+    topic = _sanitize_meta_field(quiz_data.get("topic"), "Practice Set")
     date_str = datetime.now(IST).strftime("%d %b %Y • %I:%M %p IST")
 
     draw.text((48, 28), "OFFICIAL QUIZ LEADERBOARD", fill=(250, 204, 21), font=f_sub_en)
@@ -511,7 +522,7 @@ class CustomQuizPDF(FPDF):
 
         self.set_auto_page_break(auto=True, margin=20)
 
-        # Load Devanagari Unicode font and immediately enable HarfBuzz text shaping
+        # Load Devanagari TTF font and immediately enable HarfBuzz text shaping
         if os.path.exists(FONT_DEVANAGARI_PATH):
             self.add_font("NotoDeva", style="", fname=FONT_DEVANAGARI_PATH)
             bold_deva = (
@@ -522,7 +533,7 @@ class CustomQuizPDF(FPDF):
             self.add_font("NotoDeva", style="B", fname=bold_deva)
             try:
                 self.set_text_shaping(True)
-            except AttributeError:
+            except Exception:
                 pass
 
         if os.path.exists(FONT_LATIN_PATH):
@@ -539,7 +550,7 @@ class CustomQuizPDF(FPDF):
 
         try:
             self.set_text_shaping(True)
-        except AttributeError:
+        except Exception:
             pass
 
         fallbacks = [
@@ -649,7 +660,7 @@ class CustomQuizPDF(FPDF):
                 "Practice Question Paper",
             )
             clean_subj = _sanitize_meta_field(self.quiz_meta.get("subject"), "General Studies")
-            clean_topic = _sanitize_meta_field(self.quiz_meta.get("topic"), "Practice Quiz")
+            clean_topic = _sanitize_meta_field(self.quiz_meta.get("topic"), "Practice Set")
             default_sub = (
                 f"Subject: {clean_subj}  |  Topic: {clean_topic}  |  Quiz ID: {self.quiz_meta.get('quiz_id', '')}"
             )
@@ -702,12 +713,12 @@ def _build_pdf_bytes_sync(
     sanitized_meta = dict(quiz_doc)
     sanitized_meta["title"] = sanitize_pdf_text(quiz_doc.get("title", "Practice Quiz"), "Practice Quiz")
     sanitized_meta["subject"] = _sanitize_meta_field(quiz_doc.get("subject"), "General Studies")
-    sanitized_meta["topic"] = _sanitize_meta_field(quiz_doc.get("topic"), "Practice Quiz")
+    sanitized_meta["topic"] = _sanitize_meta_field(quiz_doc.get("topic"), "Practice Set")
 
     pdf = CustomQuizPDF(preset=hydrated, quiz_meta=sanitized_meta)
     try:
         pdf.set_text_shaping(True)
-    except AttributeError:
+    except Exception:
         pass
 
     pdf.alias_nb_pages()
@@ -859,7 +870,11 @@ async def generate_custom_pdf(
     base_preset = _hydrate_branding_defaults(base_preset)
 
     selected_questions = all_questions
-    safe_title = re.sub(r"[^A-Za-z0-9\u0900-\u097F_-]", "_", sanitize_pdf_text(quiz_doc.get("title") or quiz_id, quiz_id))[:40]
+    safe_title = re.sub(
+        r"[^A-Za-z0-9\u0900-\u097F_-]",
+        "_",
+        sanitize_pdf_text(quiz_doc.get("title") or quiz_id, quiz_id),
+    )[:40]
     filename_suffix = "Explanation_Notes"
 
     if user_wrong_only and user_id is not None:
@@ -905,7 +920,7 @@ async def generate_interactive_html(
     raw_title = sanitize_pdf_text(preset.get("title_text") or quiz_doc.get("title") or quiz_id, quiz_id)
     title_text = html.escape(raw_title)
     subject = html.escape(_sanitize_meta_field(quiz_doc.get("subject"), "General Studies"))
-    topic = html.escape(_sanitize_meta_field(quiz_doc.get("topic"), "Practice Quiz"))
+    topic = html.escape(_sanitize_meta_field(quiz_doc.get("topic"), "Practice Set"))
     footer_text = html.escape(sanitize_pdf_text(preset.get("footer_text") or "Offline 3-Mode CBT & Practice App", "Offline 3-Mode CBT & Practice App"))
     timer_per_q = int(quiz_doc.get("timer", 30))
     neg_mark = float(quiz_doc.get("negative_marking", 0.0))
