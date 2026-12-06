@@ -16,3 +16,4 @@ httpx
 aiohttp
 apscheduler
 rapidocr-onnxruntime
+groq
