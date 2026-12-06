@@ -6,23 +6,16 @@ Supports:
   2. CSV (.csv) & Excel (.xlsx)
   3. PDF File (<20MB direct upload) & Google Drive Public Link (20MB–200MB+)
      - 2-column spatial block extraction (`fitz`) + watermark stripping (`Pdf Taskari`, `TG:`, `@...`)
-     - Memory-safe Cloud OCR pipeline (`https://api.ocr.space/parse/image`, never invokes local
-       `RapidOCR` or `onnxruntime` on PDF pages so Render 512MB RAM stays completely safe):
-         * Triggered whenever `fitz` extracted text contains legacy KrutiDev/Chanakya Hindi glyphs
-           (`उ¤र`, `क½`, `Ð`, `ü`, `efvecv`, `JeeÙejme`, `ceW`, `nw?`) OR `ExtractedChars < 100`
-         * Renders each page at lightweight `130 DPI` compressed JPEG strictly under `900 KB`
-         * Sends to `https://api.ocr.space/parse/image` using `os.getenv("OCR_SPACE_API_KEY", "helloworld")`
-           with `OCREngine="2"` and `language="auto"` (automatic fallback to `OCREngine="1"` +
-           `language="hin"` on `HTTP 429` or timeout, with `await asyncio.sleep(1.5)` between pages)
-         * Passes clean OCR text to `qwen/qwen3.8-27b` (fallback `openai/gpt-oss-120b`, strictly
-           blacklisting `orpheus`, `whisper`, `guard`, `safeguard`, `tts`, `embed`) with
-           `response_format={"type": "json_object"}` ONLY to format verbatim into JSON MCQs
-         * Keeps user in `WAITING_PDF` state on any failure so they can immediately retry
+     - Memory-safe Cloud OCR (`https://api.ocr.space/parse/image`, never invokes local
+       `RapidOCR` or `onnxruntime` on PDF pages)
+     - Verbatim Groq JSON structuring (`qwen/qwen3.8-27b`, fallback `openai/gpt-oss-120b`)
+       with zero raw `fitz` text appended onto `q["explanation"]`
+     - Pre-save sanitization stripping garbled KrutiDev/legacy font junk from every
+       `q["explanation"]` and replacing garbled `subject`/`topic` (`Ha`, `Ka`, `Ha db`, `GgJ`)
+       with `"General Studies"` / `"Practice Set"`
   4. Photo / Screenshot OCR
   5. AI Topic / Exam Generator
-  6. Final Branding Step:
-       - `✅ Use Saved Branding (Apply /branding defaults)`
-       - `🎨 Customize for This Quiz`
+  6. Final Branding Step (`✅ Use Saved Branding` vs `🎨 Customize for This Quiz`)
 """
 
 import asyncio
@@ -102,10 +95,17 @@ _LEGACY_HINDI_FONT_MARKERS = (
     "nw?",
 )
 
+# Specific garbled KrutiDev/legacy explanation & metadata fragments to strip
+_GARBLED_EXPLANATION_FRAGMENTS_RE = re.compile(
+    r"(?:फं-|चहडे|भ्हBइश्व|रगिंभ|9हचइस्त्प्रेश|X\s*इहान|NWत्महीं|Dğह|"
+    r"शधउच|तिषभुज्|RNइ|इस्त्|षीभा|त्लई|LXZ|B13हि|रउिम्र|हृष|शंL|षC3|GgJ)"
+)
+_GARBLED_META_EXACT = {"ha", "ka", "ha db", "ggj", "na", "n/a", "none", "null", "unknown"}
+
 # Lightweight Cloud OCR configuration (`130 DPI`, compressed JPEG < 900KB)
 _OCR_SPACE_URL = "https://api.ocr.space/parse/image"
 _OCR_RENDER_DPI = 130
-_OCR_MAX_JPEG_BYTES = 900 * 1024  # 900 KB strict cap for OCR.space free tier
+_OCR_MAX_JPEG_BYTES = 900 * 1024
 _OCR_MAX_WIDTH = 1200
 
 (
@@ -139,6 +139,111 @@ _OCR_MAX_WIDTH = 1200
 STATE_AWAIT_PDF_OR_LINK = WAITING_PDF
 
 
+# -----------------------------------------------------------------------------
+# Explanation & Metadata Garbled-Glyph Sanitization Helpers
+# -----------------------------------------------------------------------------
+def _is_garbled_segment(segment: str) -> bool:
+    """Detect whether a line or trailing sentence segment contains corrupted KrutiDev/legacy font junk."""
+    seg = segment.strip()
+    if not seg:
+        return True
+    if _GARBLED_EXPLANATION_FRAGMENTS_RE.search(seg):
+        return True
+
+    tokens = seg.split()
+    if not tokens:
+        return True
+
+    corrupt_tokens = 0
+    for tok in tokens:
+        has_ascii_alpha = bool(re.search(r"[A-Za-z]", tok))
+        has_deva = bool(re.search(r"[\u0900-\u097F]", tok))
+        has_digit = bool(re.search(r"\d", tok))
+        # Mixed Latin+Devanagari or Digit+Devanagari inside a single word (e.g., "भ्हBइश्व", "9हचइस्त्प्रेश")
+        if (has_ascii_alpha and has_deva) or (has_digit and has_deva and len(tok) >= 3):
+            corrupt_tokens += 1
+            continue
+        # Stray uppercase code tokens inside Hindi prose (e.g., "NW", "RN", "OF", "LXZ")
+        if re.fullmatch(r"[A-Z]{2,5}", tok) and any(re.search(r"[\u0900-\u097F]", t) for t in tokens):
+            corrupt_tokens += 1
+            continue
+        # Slash-broken glyph fragments (e.g., "प्र/मस्", "श/उम")
+        if "/" in tok and has_deva and len(tok) <= 10:
+            corrupt_tokens += 1
+
+    if len(tokens) >= 2 and (corrupt_tokens / float(len(tokens))) >= 0.30:
+        return True
+    if len(tokens) == 1 and corrupt_tokens == 1:
+        return True
+    return False
+
+
+def sanitize_explanation_text(raw_exp: Any) -> str:
+    """
+    Split `explanation` by newline/sentence and strip out any line or trailing segment
+    containing garbled KrutiDev/legacy font junk before saving or returning questions.
+    """
+    if not raw_exp:
+        return ""
+    text = str(raw_exp).replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd¤¢½Ðü]", "", text).strip()
+    if not text:
+        return ""
+
+    clean_lines: List[str] = []
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _is_garbled_segment(line):
+            continue
+
+        # Also split by Hindi danda (`।`) or period (`.`) to drop corrupted trailing segments
+        parts = re.split(r"(?<=[।\.])\s+", line)
+        kept_parts: List[str] = []
+        for part in parts:
+            if _is_garbled_segment(part):
+                break  # Drop corrupted trailing segment and anything broken after it
+            kept_parts.append(part.strip())
+
+        rejoined = re.sub(r"\s{2,}", " ", " ".join(kept_parts)).strip()
+        if rejoined and not _is_garbled_segment(rejoined):
+            clean_lines.append(rejoined)
+
+    return "\n".join(clean_lines).strip()
+
+
+def sanitize_subject_or_topic(raw_val: Any, fallback: str) -> str:
+    """
+    If `subject` or `topic` is garbled/short legacy junk (like "Ha", "Ka", "Ha db", "GgJ"),
+    replace it with `"General Studies"` or `"Practice Set"`.
+    """
+    val = re.sub(r"\s+", " ", str(raw_val or "")).strip()
+    if not val:
+        return fallback
+    if val.lower() in _GARBLED_META_EXACT:
+        return fallback
+    if _is_garbled_segment(val):
+        return fallback
+    # Reject short 1–2 letter Latin fragments ("Ha", "Ka") or short two-word junk ("Ha db")
+    if re.fullmatch(r"[A-Za-z]{1,2}(?:\s+[A-Za-z]{1,3})?", val):
+        return fallback
+    meaningful_chars = re.findall(r"[A-Za-z\u0900-\u097F]", val)
+    if len(meaningful_chars) < 3:
+        return fallback
+    return val
+
+
+def _sanitize_questions_list(questions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Sanitize `explanation` on every parsed question without altering clean question/option text."""
+    sanitized: List[Dict[str, Any]] = []
+    for q in questions:
+        q_copy = dict(q)
+        q_copy["explanation"] = sanitize_explanation_text(q_copy.get("explanation", ""))
+        sanitized.append(q_copy)
+    return sanitized
+
+
 async def _extract_mcqs_ai(contents: List[Any], system_instruction: str) -> List[Dict[str, Any]]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip() or (config.GEMINI_API_KEY or "")
     if not api_key:
@@ -164,7 +269,7 @@ async def _extract_mcqs_ai(contents: List[Any], system_instruction: str) -> List
             parsed = json.loads(raw_text)
             items = parsed.get("questions", []) if isinstance(parsed, dict) else parsed
             if items:
-                return normalize_mcq_dicts(items)
+                return _sanitize_questions_list(normalize_mcq_dicts(items))
         except Exception:
             logger.exception("Gemini model %s error:", model_name)
             await asyncio.sleep(0.4)
@@ -311,7 +416,7 @@ def _parse_spreadsheet_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
                 "explanation": _cell("exp"),
             }
         )
-    return normalize_mcq_dicts(extracted)
+    return _sanitize_questions_list(normalize_mcq_dicts(extracted))
 
 
 def _parse_csv_bytes(data: bytes) -> List[Dict[str, Any]]:
@@ -330,7 +435,7 @@ def _parse_xlsx_bytes(data: bytes) -> List[Dict[str, Any]]:
 
 # -----------------------------------------------------------------------------
 # Memory-Safe Cloud OCR (`OCR.space`) + Verbatim Groq JSON Structuring
-# (Zero Local RapidOCR / ONNXRuntime on PDF Pages to Prevent Render 512MB OOM)
+# (Zero Raw `fitz` Text Appended to `q["explanation"]` & Zero Local RapidOCR on PDF)
 # -----------------------------------------------------------------------------
 def _clean_pdf_watermarks(text: str) -> str:
     """Strip noisy Telegram/pirated PDF watermarks (`Pdf Taskari`, `TG:`, `@...`, `click here`)."""
@@ -399,16 +504,17 @@ _GROQ_JSON_STRUCTURE_SYSTEM_PROMPT = (
     "STRICT VERBATIM RULES:\n"
     "1. DO NOT invent, paraphrase, translate, or alter ANY Hindi or English words, names, places, "
     "years, or numbers from the OCR text. Format the exact printed OCR text into JSON verbatim.\n"
-    "2. Preserve exact 2-column reading order (left column top-to-bottom first, then right column) "
+    "2. Never include any garbled/corrupted symbol lines in `explanation`.\n"
+    "3. Preserve exact 2-column reading order (left column top-to-bottom first, then right column) "
     "and strip watermarks ('Pdf Taskari', 'TG:', '@...', 'click here').\n"
-    "3. Keep internal numbered statements like '(1) ... (2) ... (3) ... (4)' inside their parent question.\n"
-    "4. Return a valid JSON object with a single top-level key `questions` containing a list of objects, "
+    "4. Keep internal numbered statements like '(1) ... (2) ... (3) ... (4)' inside their parent question.\n"
+    "5. Return a valid JSON object with a single top-level key `questions` containing a list of objects, "
     "each with:\n"
     '   - "question": string (exact verbatim question text)\n'
     '   - "options": array of 4 or 5 strings for (a), (b), (c), (d), [and optional (e)]\n'
     '   - "correct_index": integer (0=a, 1=b, 2=c, 3=d, 4=e)\n'
-    '   - "explanation": string (exact verbatim explanation; if it says "उपर्युक्त प्रश्न की व्याख्या देखें", '
-    "copy the explanation from the preceding question)."
+    '   - "explanation": string (exact clean explanation ONLY; never append raw unparsed text; '
+    'if it says "उपर्युक्त प्रश्न की व्याख्या देखें", copy the clean explanation from the preceding question).'
 )
 
 
@@ -419,7 +525,7 @@ async def _structure_clean_ocr_text_via_groq(
     """
     Pass clean OCR text to `qwen/qwen3.8-27b` (fallback `openai/gpt-oss-120b`)
     with `response_format={"type": "json_object"}` ONLY to format the exact OCR text
-    into JSON MCQs without changing words or numbers.
+    into JSON MCQs without changing words/numbers and without appending raw `fitz` text.
     """
     api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not api_key:
@@ -492,7 +598,7 @@ async def _structure_clean_ocr_text_via_groq(
         if not chunk_ok and last_err:
             logger.info("Groq structuring chunk failed: %s", last_err)
 
-    normalized = normalize_mcq_dicts(all_raw_items)
+    normalized = _sanitize_questions_list(normalize_mcq_dicts(all_raw_items))
     if not normalized:
         return [], last_err or "Groq JSON structurer returned 0 valid MCQs"
     return normalized, None
@@ -525,7 +631,6 @@ def _render_page_130dpi_under_900kb_sync(pdf_path: str, page_index: int) -> byte
             gray_img.close()
             gray_img = resized
 
-        # Compress JPEG iteratively until strictly < 900 KB
         for quality in (80, 70, 60, 50):
             buf = io.BytesIO()
             gray_img.save(buf, format="JPEG", quality=quality, optimize=True)
@@ -534,7 +639,6 @@ def _render_page_130dpi_under_900kb_sync(pdf_path: str, page_index: int) -> byte
             if len(jpeg_bytes) < _OCR_MAX_JPEG_BYTES:
                 return jpeg_bytes
 
-        # If still > 900KB on an unusually tall page, scale down dimensions 75% and save at quality=55
         w2, h2 = gray_img.size
         smaller = gray_img.resize((max(1, int(w2 * 0.75)), max(1, int(h2 * 0.75))), Image.Resampling.BILINEAR)
         gray_img.close()
@@ -590,11 +694,7 @@ async def _ocr_pdf_via_ocrspace_only(
 ) -> Tuple[str, Optional[str]]:
     """
     Cloud-only OCR via `https://api.ocr.space/parse/image` (never calls local `RapidOCR`
-    or `onnxruntime` on PDF pages so Render 512MB RAM cannot OOM):
-      - Renders each page at `130 DPI` compressed JPEG (< 900 KB)
-      - Primary request: `apikey = os.getenv("OCR_SPACE_API_KEY", "helloworld")`, `OCREngine="2"`, `language="auto"`
-      - Automatic fallback on `HTTP 429` or timeout: `OCREngine="1"` + `language="hin"`
-      - Sleeps `1.5s` (`await asyncio.sleep(1.5)`) between pages
+    or `onnxruntime` on PDF pages so Render 512MB RAM cannot OOM).
     """
     api_key = os.getenv("OCR_SPACE_API_KEY", "helloworld").strip() or "helloworld"
     all_pages_text: List[str] = []
@@ -683,17 +783,10 @@ async def _run_upgraded_pdf_pipeline(
     progress_msg: Optional[Any] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
-    Memory-safe PDF MCQ pipeline (zero local RapidOCR/onnxruntime):
-      1. Extracts 2-column spatially sorted text via `fitz` and strips `Pdf Taskari`, `TG:`, `@...`.
-      2. If `fitz` text contains legacy KrutiDev/Chanakya glyphs (`उ¤र`, `क½`, `Ð`, `ü`,
-         `efvecv`, `JeeÙejme`, `ceW`, `nw?`) OR `ExtractedChars < 100`:
-         - Renders pages at `130 DPI` compressed JPEG (< 900 KB) and sends ONLY to
-           `https://api.ocr.space/parse/image` (`OCREngine="2"`, `language="auto"`, with
-           automatic fallback to `OCREngine="1"` + `language="hin"` on HTTP 429/timeout).
-         - Parses clean OCR text via local State-Machine parser first, then passes to
-           `qwen/qwen3.8-27b` (fallback `openai/gpt-oss-120b`) ONLY to format verbatim into JSON.
-      3. If clean Unicode text (`>= 100` chars) with no legacy font corruption, runs local
-         State-Machine parser first (with `qwen/qwen3.8-27b` JSON structuring backup).
+    Memory-safe PDF MCQ pipeline:
+      - Never appends raw `fitz` extracted text onto `q["explanation"]`.
+      - Sanitizes every `q["explanation"]` before returning so zero garbled KrutiDev/legacy
+        glyphs ever get saved to MongoDB or printed in Explanation Notes PDF.
     """
     doc = fitz.open(pdf_path)
     page_count = len(doc)
@@ -740,14 +833,14 @@ async def _run_upgraded_pdf_pipeline(
         if ocr_text:
             ocr_qs, ocr_note = parse_mcqs_state_machine(ocr_text)
             if ocr_qs:
-                return ocr_qs, None
+                return _sanitize_questions_list(ocr_qs), None
 
             structured_qs, groq_err = await _structure_clean_ocr_text_via_groq(
                 clean_ocr_text=ocr_text,
                 progress_msg=progress_msg,
             )
             if structured_qs:
-                return structured_qs, None
+                return _sanitize_questions_list(structured_qs), None
 
             diag_notes.append(f"{trigger_label}->OCR.space->Parse: {ocr_note} | {groq_err or ''}".strip(" |"))
             column_sorted_text = ocr_text
@@ -758,7 +851,7 @@ async def _run_upgraded_pdf_pipeline(
     else:
         local_qs, local_note = parse_mcqs_state_machine(column_sorted_text)
         if local_qs:
-            return local_qs, None
+            return _sanitize_questions_list(local_qs), None
         diag_notes.append(f"LocalParser: {local_note}")
 
         repaired_qs, groq_err = await _structure_clean_ocr_text_via_groq(
@@ -766,7 +859,7 @@ async def _run_upgraded_pdf_pipeline(
             progress_msg=progress_msg,
         )
         if repaired_qs:
-            return repaired_qs, None
+            return _sanitize_questions_list(repaired_qs), None
         if groq_err:
             diag_notes.append(f"GroqStructurer: {groq_err}")
 
@@ -909,7 +1002,7 @@ async def handle_raw_text_input(update: Update, context: ContextTypes.DEFAULT_TY
     raw_text = message.text.strip()
     status_msg = await message.reply_text("⏳ प्रश्नों को पार्स किया जा रहा है...")
 
-    all_mcqs = parse_mcqs_with_regex(raw_text)
+    all_mcqs = _sanitize_questions_list(parse_mcqs_with_regex(raw_text))
 
     if not all_mcqs:
         system_prompt = (
@@ -934,7 +1027,7 @@ async def handle_raw_text_input(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return STATE_AWAIT_RAW_TEXT
 
-    context.user_data.setdefault("quiz_draft", {})["questions"] = all_mcqs
+    context.user_data.setdefault("quiz_draft", {})["questions"] = _sanitize_questions_list(all_mcqs)
     await status_msg.edit_text(f"✅ सफलतापूर्वक *{len(all_mcqs)}* प्रश्न निकाल लिए गए हैं!", parse_mode="Markdown")
     return await _prompt_quiz_id(message)
 
@@ -970,7 +1063,7 @@ async def handle_spreadsheet_input(update: Update, context: ContextTypes.DEFAULT
             await status_msg.edit_text("⚠️ स्प्रेडशीट में कोई वैध प्रश्न नहीं मिला। कृपया दूसरी फ़ाइल आज़माएँ।")
             return STATE_AWAIT_SPREADSHEET
 
-        context.user_data.setdefault("quiz_draft", {})["questions"] = questions
+        context.user_data.setdefault("quiz_draft", {})["questions"] = _sanitize_questions_list(questions)
         await status_msg.edit_text(f"✅ स्प्रेडशीट से *{len(questions)}* प्रश्न लोड हो गए हैं!", parse_mode="Markdown")
         return await _prompt_quiz_id(message)
     except Exception as exc:
@@ -1039,7 +1132,7 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
             await status_msg.edit_text(full_msg)
             return WAITING_PDF
 
-        context.user_data.setdefault("quiz_draft", {})["questions"] = questions
+        context.user_data.setdefault("quiz_draft", {})["questions"] = _sanitize_questions_list(questions)
         await status_msg.edit_text(
             f"✅ PDF प्रोसेसिंग पूर्ण! कुल *{len(questions)}* प्रश्न निकाले गए।",
             parse_mode="Markdown",
@@ -1104,7 +1197,7 @@ async def handle_image_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await status_msg.edit_text("⚠️ इमेज से कोई स्पष्ट MCQ नहीं मिल सका। कृपया साफ़ फोटो दोबारा भेजें।")
             return STATE_AWAIT_IMAGE
 
-        context.user_data.setdefault("quiz_draft", {})["questions"] = questions
+        context.user_data.setdefault("quiz_draft", {})["questions"] = _sanitize_questions_list(questions)
         await status_msg.edit_text(f"✅ इमेज से *{len(questions)}* प्रश्न निकाले गए!", parse_mode="Markdown")
         return await _prompt_quiz_id(message)
     except Exception:
@@ -1129,8 +1222,9 @@ async def handle_ai_subject(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     text = (update.effective_message.text or "").strip()
     if not text:
         return STATE_AI_SUBJECT
-    context.user_data["ai_params"]["subject"] = text
-    context.user_data.setdefault("quiz_draft", {})["subject"] = text
+    clean_subj = sanitize_subject_or_topic(text, "General Studies")
+    context.user_data["ai_params"]["subject"] = clean_subj
+    context.user_data.setdefault("quiz_draft", {})["subject"] = clean_subj
     await update.effective_message.reply_text("🎯 *Step 3/6:* टॉपिक (Topic) दर्ज करें:", parse_mode="Markdown")
     return STATE_AI_TOPIC
 
@@ -1139,8 +1233,9 @@ async def handle_ai_topic(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     text = (update.effective_message.text or "").strip()
     if not text:
         return STATE_AI_TOPIC
-    context.user_data["ai_params"]["topic"] = text
-    context.user_data.setdefault("quiz_draft", {})["topic"] = text
+    clean_topic = sanitize_subject_or_topic(text, "Practice Set")
+    context.user_data["ai_params"]["topic"] = clean_topic
+    context.user_data.setdefault("quiz_draft", {})["topic"] = clean_topic
 
     kb = InlineKeyboardMarkup(
         [[
@@ -1216,7 +1311,7 @@ async def handle_ai_count_and_generate(update: Update, context: ContextTypes.DEF
             return ConversationHandler.END
 
         draft = context.user_data.setdefault("quiz_draft", {})
-        draft["questions"] = questions
+        draft["questions"] = _sanitize_questions_list(questions)
         draft.setdefault("title", f"{params['exam_name']} - {params['topic']}")
         await status_msg.edit_text(f"✅ AI द्वारा *{len(questions)}* प्रश्न तैयार किए गए हैं!", parse_mode="Markdown")
         return await _prompt_quiz_id(message)
@@ -1281,7 +1376,9 @@ async def handle_custom_subject(update: Update, context: ContextTypes.DEFAULT_TY
         return STATE_CUSTOM_SUBJECT
     draft = context.user_data.setdefault("quiz_draft", {})
     if text.lower() != "skip" or not draft.get("subject"):
-        draft["subject"] = text
+        draft["subject"] = sanitize_subject_or_topic(text, "General Studies")
+    else:
+        draft["subject"] = sanitize_subject_or_topic(draft.get("subject"), "General Studies")
     pre_topic = draft.get("topic", "")
     hint = f" (या `skip` लिखें `{pre_topic}` रखने के लिए)" if pre_topic else ""
     await update.effective_message.reply_text(f"🔖 *Step 4/9: Topic*{hint}\nटॉपिक दर्ज करें:", parse_mode="Markdown")
@@ -1294,7 +1391,9 @@ async def handle_custom_topic(update: Update, context: ContextTypes.DEFAULT_TYPE
         return STATE_CUSTOM_TOPIC
     draft = context.user_data.setdefault("quiz_draft", {})
     if text.lower() != "skip" or not draft.get("topic"):
-        draft["topic"] = text
+        draft["topic"] = sanitize_subject_or_topic(text, "Practice Set")
+    else:
+        draft["topic"] = sanitize_subject_or_topic(draft.get("topic"), "Practice Set")
 
     kb = InlineKeyboardMarkup(
         [
@@ -1584,17 +1683,21 @@ async def _finalize_and_save_quiz(
     user_id = user.id if user else 0
     pdf_branding = draft.get("pdf_branding", {})
 
+    clean_subject = sanitize_subject_or_topic(draft.get("subject"), "General Studies")
+    clean_topic = sanitize_subject_or_topic(draft.get("topic"), "Practice Set")
+    clean_questions = _sanitize_questions_list(draft.get("questions", []))
+
     quiz_doc: Dict[str, Any] = {
         "quiz_id": draft["quiz_id"],
         "title": draft["title"],
-        "subject": draft.get("subject", "General"),
-        "topic": draft.get("topic", "Mixed"),
+        "subject": clean_subject,
+        "topic": clean_topic,
         "timer": draft["timer"],
         "negative_marking": draft["negative_marking"],
         "shuffle_questions": draft["shuffle_questions"],
         "shuffle_options": draft["shuffle_options"],
         "pdf_branding": pdf_branding,
-        "questions": draft["questions"],
+        "questions": clean_questions,
         "created_by": user_id,
         "created_at": datetime.now(timezone.utc),
     }
