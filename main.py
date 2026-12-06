@@ -2,15 +2,16 @@
 """
 Main Application Entry Point (`main.py`).
 Integrates:
+  - Interactive HTML5 Visual Color Picker WebApp route (`/color-picker`) returning Hex + Opacity
+    via `Telegram.WebApp.sendData(...)`
   - All 12 native Telegram Slash Menu commands (`set_my_commands`)
-  - Deep-link `/start wrong_<quiz_id>` handler so group participants who click
-    `"📩 अपने गलत प्रश्नों के नोट्स देखें"` immediately receive their personal wrong-question
-    revision notes + PDF in private DM
-  - Strict handler priority: ConversationHandlers & CommandHandlers in group=0,
-    generic/dashboard callbacks in group=1
+  - Deep-link `/start wrong_<quiz_id>` handler for instant Wrong-Only DM notes & PDF
+  - Strict handler priority: ALL ConversationHandlers (`quiz_creator`, `pdf_studio`, `admin_panel`)
+    and CommandHandlers in `group=0`, non-conversation dashboard callbacks in `group=1`
   - FastAPI + Uvicorn CBT Mini App & health check endpoints
 """
 
+import html
 import io
 import logging
 import traceback
@@ -19,8 +20,9 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator, Dict, List
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
 from telegram.error import TelegramError
 from telegram.ext import (
@@ -40,9 +42,7 @@ from auth import is_authorized, operator_only, register_auth_handlers, strict_ac
 from config import config
 from database import db
 from generators import (
-    PDF_STATE_MENU,
-    _format_preset_dashboard,
-    _pdf_studio_keyboard,
+    COLOR_TARGET_LABELS,
     ensure_fonts,
     generate_custom_pdf,
     generate_visual_scorecard,
@@ -183,7 +183,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await message.reply_document(
                 document=io.BytesIO(rev_pdf),
                 filename=rev_fname,
-                caption=f"📝 *Personal Wrong-Questions PDF:* `{target_quiz_id}` ({rev_cnt} Qs)",
+                caption=f"📝 *Personal Wrong-Only Revision PDF:* `{target_quiz_id}` ({rev_cnt} Qs)",
                 parse_mode="Markdown",
             )
         except Exception as exc:
@@ -530,13 +530,18 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "   • `/retest` — केवल अपने गलत/छूटे हुए प्रश्नों का री-टेस्ट दें या व्याख्या सहित Revision PDF डाउनलोड करें।\n"
         "   • `/leaderboard` — क्विज़ रैंक, स्कोरकार्ड और Top-3 गोल्ड/सिल्वर/ब्रॉन्ज़ सर्टिफिकेट देखें।\n\n"
         "🔹 *4. कस्टम PDF ब्रांडिंग और एडमिन नियंत्रण:*\n"
-        "   • `/branding` — कोचिंग/लाइब्रेरी का नाम, लोगो, तिरछा वॉटरमार्क, Hex रंग और 3 लेआउट सेट करें।\n"
+        "   • `/branding` — कोचिंग/लाइब्रेरी का नाम, लोगो, तिरछा वॉटरमार्क, Visual Color Picker और 3 PDF लेआउट सेट करें।\n"
         "   • `/admin` — (Super Admin) नए ऑपरेटर जोड़ें/हटाएँ और Strict Mode चालू/बंद करें।\n"
         "   • `/cancel` — किसी भी चल रही प्रक्रिया को तुरंत रद्द करें।"
     )
     await message.reply_text(help_text, parse_mode="Markdown")
 
 
+# -----------------------------------------------------------------------------
+# Non-Conversation Dashboard Callbacks (`dash:*`, registered in group=1)
+# Note: `dash:create_quiz`, `dash:pdf_settings`, and `dash:pdf:<id>` are registered
+# directly as ConversationHandler entry_points in group=0.
+# -----------------------------------------------------------------------------
 async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Any:
     query = update.callback_query
     user = update.effective_user
@@ -548,21 +553,6 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
     parts = data.split(":")
     action = parts[1] if len(parts) > 1 else ""
     quiz_id = parts[2] if len(parts) > 2 else ""
-
-    if action == "pdf_settings":
-        if not await is_authorized(user.id):
-            await query.answer("⛔ आपको इस बॉट को ऑपरेट करने की अनुमति नहीं है।", show_alert=True)
-            return None
-        await query.answer()
-        preset = await db.get_pdf_preset(user.id)
-        context.user_data["pdf_preset_draft"] = preset
-        context.user_data["pdf_target_quiz_id"] = None
-        await query.message.reply_text(
-            _format_preset_dashboard(preset, None),
-            parse_mode="Markdown",
-            reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=False),
-        )
-        return PDF_STATE_MENU
 
     if action == "list_quizzes":
         await query.answer()
@@ -650,27 +640,6 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
         )
         return None
 
-    if action == "pdf" and quiz_id:
-        if not await is_authorized(user.id):
-            await query.answer("⛔ केवल Authorized Operators ही फुल पेपर PDF एक्सपोर्ट कर सकते हैं।", show_alert=True)
-            return None
-        quiz_doc = await db.get_quiz(quiz_id)
-        if not quiz_doc:
-            await query.answer("❌ Quiz not found.", show_alert=True)
-            return None
-        await query.answer()
-        preset = await db.get_pdf_preset(user.id)
-        if quiz_doc.get("pdf_branding"):
-            preset.update(quiz_doc["pdf_branding"])
-        context.user_data["pdf_preset_draft"] = preset
-        context.user_data["pdf_target_quiz_id"] = quiz_id
-        await query.message.reply_text(
-            _format_preset_dashboard(preset, quiz_id),
-            parse_mode="Markdown",
-            reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=True),
-        )
-        return PDF_STATE_MENU
-
     if action == "revpdf" and quiz_id:
         await query.answer("⏳ Generating your Personal Revision PDF...")
         try:
@@ -684,7 +653,7 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
                 document=io.BytesIO(pdf_bytes),
                 filename=filename,
                 caption=(
-                    f"📝 *Personal Revision Notes:* `{quiz_id}`\n"
+                    f"📝 *Personal Wrong-Only Revision Notes:* `{quiz_id}`\n"
                     f"🎯 इसमें आपके कुल *{count}* गलत/छूटे हुए प्रश्न और उनकी व्याख्या शामिल हैं।"
                 ),
                 parse_mode="Markdown",
@@ -708,7 +677,7 @@ async def handle_dashboard_callbacks(update: Update, context: ContextTypes.DEFAU
 def build_ptb_application() -> Application:
     ptb_app = Application.builder().token(config.BOT_TOKEN).build()
 
-    # 1. group=0 FIRST: All ConversationHandlers before generic handlers
+    # 1. group=0 FIRST: All ConversationHandlers (`quiz_creator`, `pdf_studio`, `admin_panel`)
     register_quiz_creator_handlers(ptb_app, group=0)
     register_generator_handlers(ptb_app)
     register_admin_panel_handlers(ptb_app)
@@ -721,7 +690,6 @@ def build_ptb_application() -> Application:
     ptb_app.add_handler(CommandHandler("cbt", cbt_command), group=0)
     ptb_app.add_handler(CommandHandler("retest", retest_command), group=0)
     ptb_app.add_handler(CommandHandler("leaderboard", leaderboard_command), group=0)
-    ptb_app.add_handler(CommandHandler("branding", branding_command), group=0)
     ptb_app.add_handler(CommandHandler("admin", admin_command), group=0)
     ptb_app.add_handler(CommandHandler("help", help_command), group=0)
 
@@ -732,7 +700,7 @@ def build_ptb_application() -> Application:
     ptb_app.add_handler(
         CallbackQueryHandler(
             handle_dashboard_callbacks,
-            pattern=r"^dash:(?!create_quiz$)",
+            pattern=r"^dash:(?!create_quiz$|pdf_settings$|pdf:)",
         ),
         group=1,
     )
@@ -800,6 +768,145 @@ app.add_middleware(
 
 app.include_router(webapp_router)
 app.include_router(admin_router)
+
+
+# -----------------------------------------------------------------------------
+# Interactive HTML5 Visual Color Picker WebApp (`/color-picker`)
+# -----------------------------------------------------------------------------
+@app.get("/color-picker", response_class=HTMLResponse)
+async def visual_color_picker(
+    field: str = Query(default="highlight_color"),
+    color: str = Query(default="1E3A8A"),
+    opacity: int = Query(default=10),
+) -> HTMLResponse:
+    safe_field = html.escape(field)
+    label = html.escape(COLOR_TARGET_LABELS.get(field, "Custom PDF Color"))
+    clean_hex = f"#{color.lstrip('#')[:6]}" if len(color.lstrip("#")) >= 6 else "#1E3A8A"
+    safe_hex = html.escape(clean_hex)
+    safe_opacity = max(3, min(40, int(opacity)))
+    show_opacity = "block" if field == "wm_color" else "none"
+
+    html_page = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Visual PDF Color Picker</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a; color: #f8fafc; margin: 0; padding: 18px;
+      display: flex; flex-direction: column; align-items: center;
+    }}
+    .card {{
+      width: 100%; max-width: 420px; background: #1e293b; border-radius: 16px;
+      padding: 20px; border: 1px solid #334155; box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+    }}
+    h2 {{ margin: 0 0 6px; font-size: 18px; color: #facc15; }}
+    p {{ margin: 0 0 16px; font-size: 13px; color: #cbd5e1; }}
+    .picker-row {{
+      display: flex; align-items: center; gap: 14px; margin-bottom: 16px;
+    }}
+    input[type="color"] {{
+      width: 72px; height: 54px; border: none; border-radius: 10px; background: transparent; cursor: pointer;
+    }}
+    input[type="text"] {{
+      flex: 1; padding: 12px; border-radius: 10px; border: 1.5px solid #475569;
+      background: #0f172a; color: #fff; font-size: 16px; font-weight: 700; font-family: monospace;
+    }}
+    .preview {{
+      padding: 16px; border-radius: 12px; text-align: center; font-weight: 800;
+      margin-bottom: 16px; border: 1px solid rgba(255,255,255,0.2); transition: 0.15s;
+    }}
+    .opacity-box {{ display: {show_opacity}; margin-bottom: 16px; }}
+    input[type="range"] {{ width: 100%; }}
+    .btn {{
+      width: 100%; padding: 14px; border: none; border-radius: 12px;
+      background: #16a34a; color: #fff; font-size: 15px; font-weight: 800; cursor: pointer;
+    }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>🎨 {label}</h2>
+    <p>Pick any custom shade using the color wheel or type a 6-digit Hex code.</p>
+
+    <div class="picker-row">
+      <input type="color" id="colorInput" value="{safe_hex}" />
+      <input type="text" id="hexInput" value="{safe_hex}" maxlength="7" />
+    </div>
+
+    <div class="opacity-box">
+      <label style="font-size:13px;font-weight:700;">Watermark Opacity: <span id="opVal">{safe_opacity}</span>%</label>
+      <input type="range" id="opInput" min="4" max="35" value="{safe_opacity}" />
+    </div>
+
+    <div class="preview" id="previewBox" style="background:{safe_hex};color:#ffffff;">
+      Live Branding Preview ({safe_hex})
+    </div>
+
+    <button type="button" class="btn" onclick="applyColor()">✅ Apply Color to PDF Studio</button>
+  </div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg) {{ tg.ready(); tg.expand(); }}
+
+    const colorInput = document.getElementById("colorInput");
+    const hexInput = document.getElementById("hexInput");
+    const opInput = document.getElementById("opInput");
+    const opVal = document.getElementById("opVal");
+    const previewBox = document.getElementById("previewBox");
+
+    function syncPreview(hex) {{
+      previewBox.style.background = hex;
+      previewBox.textContent = `Live Branding Preview (${{hex.toUpperCase()}})`;
+    }}
+
+    colorInput.addEventListener("input", () => {{
+      hexInput.value = colorInput.value.toUpperCase();
+      syncPreview(colorInput.value);
+    }});
+
+    hexInput.addEventListener("input", () => {{
+      let v = hexInput.value.trim();
+      if (!v.startsWith("#")) v = "#" + v;
+      if (/^#[0-9A-Fa-f]{{6}}$/.test(v)) {{
+        colorInput.value = v;
+        syncPreview(v);
+      }}
+    }});
+
+    if (opInput) {{
+      opInput.addEventListener("input", () => {{
+        opVal.textContent = opInput.value;
+      }});
+    }}
+
+    function applyColor() {{
+      let hex = hexInput.value.trim();
+      if (!hex.startsWith("#")) hex = "#" + hex;
+      if (!/^#[0-9A-Fa-f]{{6}}$/.test(hex)) {{
+        alert("Please enter a valid 6-digit Hex color (e.g. #1E3A8A)");
+        return;
+      }}
+      const payload = JSON.stringify({{
+        field: "{safe_field}",
+        color: hex.toUpperCase(),
+        opacity: opInput ? Number(opInput.value) : {safe_opacity}
+      }});
+      if (tg && tg.sendData) {{
+        tg.sendData(payload);
+      }} else {{
+        alert("Selected: " + payload);
+      }}
+    }}
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=html_page)
 
 
 @app.get("/")
