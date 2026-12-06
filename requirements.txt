@@ -11,6 +11,7 @@ pymupdf==1.25.0
 google-genai
 fpdf2
 uharfbuzz
+weasyprint
 Pillow
 httpx
 aiohttp
