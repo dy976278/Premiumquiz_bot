@@ -6,19 +6,23 @@ Supports:
   2. CSV (.csv) & Excel (.xlsx)
   3. PDF File (<20MB direct upload) & Google Drive Public Link (20MB–200MB+)
      - 2-column spatial block extraction (`fitz`) + watermark stripping (`Pdf Taskari`, `TG:`, `@...`)
-     - Legacy KrutiDev/Chanakya Hindi font auto-detection (`उ¤र`, `क½`, `Ð`, `ü`, `efvecv`, `JeeÙejme`, `ceW`, `nw?`):
-       Renders each page cleanly at `dpi=200` and runs visual OCR (`OCR.space` with automatic Engine 2 -> 1
-       fallback + local `RapidOCR` 2-column fallback) so exact visually printed Hindi + English words and
-       numbers are read without AI decoding hallucinations, then passes clean OCR text to `qwen/qwen3.8-27b`
-       (fallback `openai/gpt-oss-120b`) strictly for JSON structuring.
-     - Keeps user in `WAITING_PDF` state on any failure so they can immediately retry
+     - Memory-safe Cloud OCR pipeline (`https://api.ocr.space/parse/image`, never invokes local
+       `RapidOCR` or `onnxruntime` on PDF pages so Render 512MB RAM stays completely safe):
+         * Triggered whenever `fitz` extracted text contains legacy KrutiDev/Chanakya Hindi glyphs
+           (`उ¤र`, `क½`, `Ð`, `ü`, `efvecv`, `JeeÙejme`, `ceW`, `nw?`) OR `ExtractedChars < 100`
+         * Renders each page at lightweight `130 DPI` compressed JPEG strictly under `900 KB`
+         * Sends to `https://api.ocr.space/parse/image` using `os.getenv("OCR_SPACE_API_KEY", "helloworld")`
+           with `OCREngine="2"` and `language="auto"` (automatic fallback to `OCREngine="1"` +
+           `language="hin"` on `HTTP 429` or timeout, with `await asyncio.sleep(1.5)` between pages)
+         * Passes clean OCR text to `qwen/qwen3.8-27b` (fallback `openai/gpt-oss-120b`, strictly
+           blacklisting `orpheus`, `whisper`, `guard`, `safeguard`, `tts`, `embed`) with
+           `response_format={"type": "json_object"}` ONLY to format verbatim into JSON MCQs
+         * Keeps user in `WAITING_PDF` state on any failure so they can immediately retry
   4. Photo / Screenshot OCR
   5. AI Topic / Exam Generator
   6. Final Branding Step:
-       - `✅ Use Saved Branding (Apply /branding defaults)` — applies saved colors, header/title/footer/watermark,
-         logo, and PDF Layout Type immediately without re-typing
-       - `🎨 Customize for This Quiz` — overrides PDF Layout Type (Type 1 / Type 2 / Type 3) or branding fields
-         for just this quiz
+       - `✅ Use Saved Branding (Apply /branding defaults)`
+       - `🎨 Customize for This Quiz`
 """
 
 import asyncio
@@ -65,7 +69,6 @@ from pdf_parser import (
     normalize_mcq_dicts,
     parse_mcqs_state_machine,
     parse_mcqs_with_regex,
-    parse_pdf_file,
 )
 
 logger = logging.getLogger("quiz_bot.creator")
@@ -99,11 +102,11 @@ _LEGACY_HINDI_FONT_MARKERS = (
     "nw?",
 )
 
-# Visual OCR configuration for legacy-font & scanned pages (`dpi=200`)
+# Lightweight Cloud OCR configuration (`130 DPI`, compressed JPEG < 900KB)
 _OCR_SPACE_URL = "https://api.ocr.space/parse/image"
-_OCR_RENDER_DPI = 200
-_OCR_JPEG_QUALITY = 85
-_OCR_MAX_WIDTH = 1500
+_OCR_RENDER_DPI = 130
+_OCR_MAX_JPEG_BYTES = 900 * 1024  # 900 KB strict cap for OCR.space free tier
+_OCR_MAX_WIDTH = 1200
 
 (
     STATE_SOURCE_SELECT,
@@ -326,9 +329,8 @@ def _parse_xlsx_bytes(data: bytes) -> List[Dict[str, Any]]:
 
 
 # -----------------------------------------------------------------------------
-# Enhanced PDF Parsing Helpers:
-#   1. Visual OCR at dpi=200 (OCR.space + local RapidOCR fallback) for Legacy Hindi Fonts & Scanned Pages
-#   2. Strict JSON Structuring via Groq (`qwen/qwen3.8-27b` -> `openai/gpt-oss-120b`) without word guessing
+# Memory-Safe Cloud OCR (`OCR.space`) + Verbatim Groq JSON Structuring
+# (Zero Local RapidOCR / ONNXRuntime on PDF Pages to Prevent Render 512MB OOM)
 # -----------------------------------------------------------------------------
 def _clean_pdf_watermarks(text: str) -> str:
     """Strip noisy Telegram/pirated PDF watermarks (`Pdf Taskari`, `TG:`, `@...`, `click here`)."""
@@ -345,8 +347,7 @@ def _clean_pdf_watermarks(text: str) -> str:
 def _has_broken_legacy_hindi_font(text: str) -> Tuple[bool, List[str]]:
     """
     Detect broken KrutiDev / Chanakya legacy Hindi font glyphs (`उ¤र`, `क½`, `Ð`, `ü`,
-    `efvecv`, `JeeÙejme`, `ceW`, `nw?`). When detected, pages are rendered visually at 200 DPI
-    and read via OCR instead of asking an LLM to guess garbled glyphs.
+    `efvecv`, `JeeÙejme`, `ceW`, `nw?`).
     """
     if not text:
         return False, []
@@ -356,9 +357,8 @@ def _has_broken_legacy_hindi_font(text: str) -> Tuple[bool, List[str]]:
 
 async def _get_safe_groq_text_models(client: AsyncGroq) -> Tuple[List[str], Optional[str]]:
     """
-    Build an ordered list of safe Groq text models:
-      - Always prioritizes `qwen/qwen3.8-27b` first, then `openai/gpt-oss-120b`.
-      - Strictly blocks/skips any model ID containing `orpheus`, `whisper`, `guard`, `safeguard`, `tts`, or `embed`.
+    Prioritize `qwen/qwen3.8-27b` first, fallback `openai/gpt-oss-120b`, and strictly
+    blacklist any Groq model ID containing `orpheus`, `whisper`, `guard`, `safeguard`, `tts`, or `embed`.
     """
     selected: List[str] = list(_GROQ_PREFERRED_MODELS)
     try:
@@ -398,7 +398,7 @@ _GROQ_JSON_STRUCTURE_SYSTEM_PROMPT = (
     "The user will provide clean OCR text read from an exam PDF page.\n"
     "STRICT VERBATIM RULES:\n"
     "1. DO NOT invent, paraphrase, translate, or alter ANY Hindi or English words, names, places, "
-    "years, or numbers from the OCR text. Copy the exact printed text verbatim.\n"
+    "years, or numbers from the OCR text. Format the exact printed OCR text into JSON verbatim.\n"
     "2. Preserve exact 2-column reading order (left column top-to-bottom first, then right column) "
     "and strip watermarks ('Pdf Taskari', 'TG:', '@...', 'click here').\n"
     "3. Keep internal numbered statements like '(1) ... (2) ... (3) ... (4)' inside their parent question.\n"
@@ -417,9 +417,9 @@ async def _structure_clean_ocr_text_via_groq(
     progress_msg: Optional[Any] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
-    Pass clean Unicode OCR text to `qwen/qwen3.8-27b` (fallback `openai/gpt-oss-120b`)
-    ONLY to structure the exact questions, 4–5 options, answers, and explanations into JSON
-    without changing any numbers or words.
+    Pass clean OCR text to `qwen/qwen3.8-27b` (fallback `openai/gpt-oss-120b`)
+    with `response_format={"type": "json_object"}` ONLY to format the exact OCR text
+    into JSON MCQs without changing words or numbers.
     """
     api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not api_key:
@@ -457,7 +457,7 @@ async def _structure_clean_ocr_text_via_groq(
                         {
                             "role": "user",
                             "content": (
-                                "Structure all numbered Hindi/English MCQs from this clean OCR text into JSON "
+                                "Format all numbered Hindi/English MCQs from this clean OCR text into JSON "
                                 "verbatim without changing any words or numbers:\n\n" + chunk
                             ),
                         },
@@ -498,8 +498,11 @@ async def _structure_clean_ocr_text_via_groq(
     return normalized, None
 
 
-def _render_page_200dpi_jpeg_sync(pdf_path: str, page_index: int) -> bytes:
-    """Render a single page cleanly at `dpi=200` Grayscale JPEG and free memory immediately."""
+def _render_page_130dpi_under_900kb_sync(pdf_path: str, page_index: int) -> bytes:
+    """
+    Render a single PDF page at lightweight `130 DPI` Grayscale JPEG compressed strictly
+    under `900 KB` (`_OCR_MAX_JPEG_BYTES`) and immediately free PyMuPDF/PIL memory.
+    """
     doc = fitz.open(pdf_path)
     try:
         page = doc.load_page(page_index)
@@ -522,8 +525,22 @@ def _render_page_200dpi_jpeg_sync(pdf_path: str, page_index: int) -> bytes:
             gray_img.close()
             gray_img = resized
 
+        # Compress JPEG iteratively until strictly < 900 KB
+        for quality in (80, 70, 60, 50):
+            buf = io.BytesIO()
+            gray_img.save(buf, format="JPEG", quality=quality, optimize=True)
+            jpeg_bytes = buf.getvalue()
+            buf.close()
+            if len(jpeg_bytes) < _OCR_MAX_JPEG_BYTES:
+                return jpeg_bytes
+
+        # If still > 900KB on an unusually tall page, scale down dimensions 75% and save at quality=55
+        w2, h2 = gray_img.size
+        smaller = gray_img.resize((max(1, int(w2 * 0.75)), max(1, int(h2 * 0.75))), Image.Resampling.BILINEAR)
+        gray_img.close()
+        gray_img = smaller
         buf = io.BytesIO()
-        gray_img.save(buf, format="JPEG", quality=_OCR_JPEG_QUALITY, optimize=True)
+        gray_img.save(buf, format="JPEG", quality=55, optimize=True)
         return buf.getvalue()
     finally:
         gray_img.close()
@@ -566,97 +583,27 @@ def _reconstruct_ocrspace_2col_text(parsed_result: Dict[str, Any]) -> str:
     return _clean_pdf_watermarks("\n".join(t[2] for t in (left_col + right_col)))
 
 
-def _run_local_rapidocr_200dpi_fallback_sync(pdf_path: str) -> Tuple[str, Optional[str]]:
-    """
-    Local 2-column RapidOCR fallback at `dpi=200` (downscaled to max 1000px width)
-    when OCR.space is unavailable or rate-limited.
-    """
-    try:
-        from rapidocr_onnxruntime import RapidOCR  # type: ignore
-    except Exception as imp_err:
-        return "", f"RapidOCR not installed ({imp_err})"
-
-    try:
-        import numpy as np  # type: ignore
-    except Exception:
-        np = None
-
-    try:
-        engine = RapidOCR()
-    except Exception as init_err:
-        return "", f"RapidOCR init failed: {init_err}"
-
-    doc = fitz.open(pdf_path)
-    all_pages: List[str] = []
-    try:
-        for p_idx in range(len(doc)):
-            page = doc.load_page(p_idx)
-            try:
-                pix = page.get_pixmap(dpi=_OCR_RENDER_DPI, colorspace=fitz.csGRAY, alpha=False)
-                w, h = pix.width, pix.height
-                img = Image.frombytes("L", (w, h), pix.samples)
-                del pix
-
-                if w > 1000:
-                    scale = 1000.0 / float(w)
-                    new_h = max(1, int(round(h * scale)))
-                    resized = img.resize((1000, new_h), Image.Resampling.BILINEAR)
-                    img.close()
-                    img = resized
-                    w, h = 1000, new_h
-
-                mid_x = w // 2
-                page_lines: List[str] = []
-                for crop_box in ((0, 0, mid_x, h), (mid_x, 0, w, h)):
-                    crop = img.crop(crop_box)
-                    try:
-                        inp: Any = np.array(crop) if np is not None else None
-                        if inp is None:
-                            b = io.BytesIO()
-                            crop.save(b, format="PNG")
-                            inp = b.getvalue()
-                        res, _ = engine(inp)
-                        if res:
-                            items = [
-                                (float(r[0][0][1]), float(r[0][0][0]), str(r[1]).strip())
-                                for r in res
-                                if r and len(r) >= 2 and str(r[1]).strip()
-                            ]
-                            items.sort(key=lambda t: (round(t[0], 1), round(t[1], 1)))
-                            page_lines.extend(t[2] for t in items)
-                    finally:
-                        crop.close()
-                        gc.collect()
-                img.close()
-                cleaned_pg = _clean_pdf_watermarks("\n".join(page_lines))
-                if cleaned_pg:
-                    all_pages.append(cleaned_pg)
-            finally:
-                page = None
-                gc.collect()
-    finally:
-        doc.close()
-        gc.collect()
-
-    combined = "\n\n".join(all_pages).strip()
-    if not combined:
-        return "", "Local RapidOCR extracted 0 characters"
-    return combined, None
-
-
-async def _ocr_pdf_200dpi_resilient(
+async def _ocr_pdf_via_ocrspace_only(
     pdf_path: str,
     page_count: int,
     progress_msg: Optional[Any] = None,
 ) -> Tuple[str, Optional[str]]:
     """
-    Render each page at `dpi=200` and extract exact visually printed Hindi + English text
-    using `OCR_SPACE_API_KEY` (with 1.5s pacing and `OCREngine=2` -> `OCREngine=1` fallback),
-    falling back to local 2-column `RapidOCR` if OCR.space fails or hits rate limits.
+    Cloud-only OCR via `https://api.ocr.space/parse/image` (never calls local `RapidOCR`
+    or `onnxruntime` on PDF pages so Render 512MB RAM cannot OOM):
+      - Renders each page at `130 DPI` compressed JPEG (< 900 KB)
+      - Primary request: `apikey = os.getenv("OCR_SPACE_API_KEY", "helloworld")`, `OCREngine="2"`, `language="auto"`
+      - Automatic fallback on `HTTP 429` or timeout: `OCREngine="1"` + `language="hin"`
+      - Sleeps `1.5s` (`await asyncio.sleep(1.5)`) between pages
     """
     api_key = os.getenv("OCR_SPACE_API_KEY", "helloworld").strip() or "helloworld"
     all_pages_text: List[str] = []
     last_err: Optional[str] = None
+
+    attempts_plan = (
+        ("2", "auto"),
+        ("1", "hin"),
+    )
 
     timeout = httpx.Timeout(connect=15.0, read=50.0, write=30.0, pool=15.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
@@ -667,21 +614,21 @@ async def _ocr_pdf_200dpi_resilient(
             if progress_msg is not None:
                 try:
                     await progress_msg.edit_text(
-                        f"👁️ Visual OCR (200 DPI): पेज {p_idx + 1}/{page_count} से सटीक हिंदी/अंग्रेज़ी टेक्स्ट पढ़ा जा रहा है..."
+                        f"☁️ Cloud OCR (OCR.space 130 DPI): पेज {p_idx + 1}/{page_count} पढ़ा जा रहा है..."
                     )
                 except BadRequest:
                     pass
 
-            jpeg_bytes = await asyncio.to_thread(_render_page_200dpi_jpeg_sync, pdf_path, p_idx)
+            jpeg_bytes = await asyncio.to_thread(_render_page_130dpi_under_900kb_sync, pdf_path, p_idx)
             page_text_extracted = ""
 
             try:
-                for engine_num in ("2", "1"):
+                for engine_num, lang_code in attempts_plan:
                     try:
                         files = {"file": (f"page_{p_idx + 1}.jpg", jpeg_bytes, "image/jpeg")}
                         data = {
                             "apikey": api_key,
-                            "language": "hin",
+                            "language": lang_code,
                             "OCREngine": engine_num,
                             "isOverlayRequired": "true",
                             "scale": "true",
@@ -689,8 +636,11 @@ async def _ocr_pdf_200dpi_resilient(
                         resp = await client.post(_OCR_SPACE_URL, data=data, files=files)
 
                         if resp.status_code == 429:
-                            last_err = f"OCR.space HTTP 429 rate-limit on Engine {engine_num} (page {p_idx + 1})"
-                            logger.warning("%s — falling back to OCREngine=1", last_err)
+                            last_err = (
+                                f"OCR.space HTTP 429 rate-limit on Engine {engine_num} "
+                                f"(lang={lang_code}, page {p_idx + 1})"
+                            )
+                            logger.warning("%s — falling back to OCREngine=1 + language=hin", last_err)
                             await asyncio.sleep(1.5)
                             continue
 
@@ -712,7 +662,7 @@ async def _ocr_pdf_200dpi_resilient(
                                 break
                     except (httpx.TimeoutException, httpx.TransportError) as net_exc:
                         last_err = f"OCR.space Engine {engine_num} timeout/network error: {type(net_exc).__name__}"
-                        logger.warning("%s on page %d — trying fallback engine", last_err, p_idx + 1)
+                        logger.warning("%s on page %d — falling back to OCREngine=1 + language=hin", last_err, p_idx + 1)
                         await asyncio.sleep(1.5)
                         continue
             finally:
@@ -723,22 +673,9 @@ async def _ocr_pdf_200dpi_resilient(
                 all_pages_text.append(page_text_extracted)
 
     combined = "\n\n".join(all_pages_text).strip()
-    if combined:
-        return combined, None
-
-    # Fallback to local 2-column RapidOCR if OCR.space returned empty/rate-limited
-    logger.info("OCR.space yielded empty text (%s); trying local 200-DPI RapidOCR fallback...", last_err)
-    if progress_msg is not None:
-        try:
-            await progress_msg.edit_text("🔍 लोकल RapidOCR (200 DPI) से पेज पढ़े जा रहे हैं...")
-        except BadRequest:
-            pass
-
-    local_ocr_text, rapid_err = await asyncio.to_thread(_run_local_rapidocr_200dpi_fallback_sync, pdf_path)
-    if local_ocr_text:
-        return local_ocr_text, None
-
-    return "", f"{last_err or 'OCR.space empty'} -> {rapid_err or 'RapidOCR empty'}"
+    if not combined:
+        return "", last_err or "OCR.space returned 0 characters across all pages"
+    return combined, None
 
 
 async def _run_upgraded_pdf_pipeline(
@@ -746,17 +683,17 @@ async def _run_upgraded_pdf_pipeline(
     progress_msg: Optional[Any] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
-    Integrated PDF extraction pipeline inside `quiz_creator.py`:
-      1. Extracts 2-column spatially sorted text (`fitz`) and strips `Pdf Taskari`, `TG:`, `@...`.
-      2. If broken KrutiDev/Chanakya legacy Hindi glyphs (`उ¤र`, `क½`, `Ð`, `ü`, `efvecv`,
-         `JeeÙejme`, `ceW`, `nw?`) are detected OR `char_count < 100`:
-         - Renders each page cleanly at `dpi=200` and runs visual OCR (`OCR.space` / `RapidOCR`)
-           so exact visually printed Hindi + English words and numbers are read without hallucination.
-         - Parses the clean OCR text via State-Machine parser first, and if needed passes the
-           clean OCR text to `qwen/qwen3.8-27b` (fallback `openai/gpt-oss-120b`) ONLY to structure
-           into JSON verbatim without changing any words or numbers.
-      3. If clean Unicode text (`>= 100` chars) with no legacy font corruption, runs local State-Machine
-         parser first (with `qwen/qwen3.8-27b` JSON structuring backup).
+    Memory-safe PDF MCQ pipeline (zero local RapidOCR/onnxruntime):
+      1. Extracts 2-column spatially sorted text via `fitz` and strips `Pdf Taskari`, `TG:`, `@...`.
+      2. If `fitz` text contains legacy KrutiDev/Chanakya glyphs (`उ¤र`, `क½`, `Ð`, `ü`,
+         `efvecv`, `JeeÙejme`, `ceW`, `nw?`) OR `ExtractedChars < 100`:
+         - Renders pages at `130 DPI` compressed JPEG (< 900 KB) and sends ONLY to
+           `https://api.ocr.space/parse/image` (`OCREngine="2"`, `language="auto"`, with
+           automatic fallback to `OCREngine="1"` + `language="hin"` on HTTP 429/timeout).
+         - Parses clean OCR text via local State-Machine parser first, then passes to
+           `qwen/qwen3.8-27b` (fallback `openai/gpt-oss-120b`) ONLY to format verbatim into JSON.
+      3. If clean Unicode text (`>= 100` chars) with no legacy font corruption, runs local
+         State-Machine parser first (with `qwen/qwen3.8-27b` JSON structuring backup).
     """
     doc = fitz.open(pdf_path)
     page_count = len(doc)
@@ -786,27 +723,25 @@ async def _run_upgraded_pdf_pipeline(
 
     has_legacy_hindi, found_markers = _has_broken_legacy_hindi_font(column_sorted_text or raw_combined)
 
-    # Case A: Legacy Hindi Font OR Scanned Image PDF -> Visual 200-DPI OCR First (Zero Hallucination)
+    # Case A: Legacy KrutiDev/Chanakya Hindi glyphs OR Scanned PDF (`ExtractedChars < 100`)
     if char_count < 100 or has_legacy_hindi:
         trigger_label = (
             f"LegacyHindiFont({','.join(found_markers)})"
             if has_legacy_hindi
             else f"ScannedPDF({char_count} chars)"
         )
-        logger.info("%s detected — rendering at 200 DPI for visual OCR...", trigger_label)
+        logger.info("%s detected — sending 130 DPI JPEG pages to OCR.space...", trigger_label)
 
-        ocr_text, ocr_err = await _ocr_pdf_200dpi_resilient(
+        ocr_text, ocr_err = await _ocr_pdf_via_ocrspace_only(
             pdf_path=pdf_path,
             page_count=page_count,
             progress_msg=progress_msg,
         )
         if ocr_text:
-            # Try deterministic State-Machine parser on clean OCR text first
             ocr_qs, ocr_note = parse_mcqs_state_machine(ocr_text)
             if ocr_qs:
                 return ocr_qs, None
 
-            # Pass clean OCR text to qwen/qwen3.8-27b ONLY to structure verbatim into JSON
             structured_qs, groq_err = await _structure_clean_ocr_text_via_groq(
                 clean_ocr_text=ocr_text,
                 progress_msg=progress_msg,
@@ -814,10 +749,10 @@ async def _run_upgraded_pdf_pipeline(
             if structured_qs:
                 return structured_qs, None
 
-            diag_notes.append(f"{trigger_label}->OCR->Parse: {ocr_note} | {groq_err or ''}".strip(" |"))
+            diag_notes.append(f"{trigger_label}->OCR.space->Parse: {ocr_note} | {groq_err or ''}".strip(" |"))
             column_sorted_text = ocr_text
         elif ocr_err:
-            diag_notes.append(f"{trigger_label}->OCR: {ocr_err}")
+            diag_notes.append(f"{trigger_label}->OCR.space: {ocr_err}")
 
     # Case B: Clean Unicode Text Layer (`>= 100` chars, no legacy font corruption)
     else:
@@ -834,14 +769,6 @@ async def _run_upgraded_pdf_pipeline(
             return repaired_qs, None
         if groq_err:
             diag_notes.append(f"GroqStructurer: {groq_err}")
-
-    # Final backup via existing `pdf_parser.parse_pdf_file` (only when not broken legacy Hindi)
-    if not has_legacy_hindi:
-        backup_qs, backup_diag = await parse_pdf_file(pdf_path, progress_msg=progress_msg)
-        if backup_qs:
-            return backup_qs, None
-        if backup_diag and not diag_notes:
-            diag_notes.append(backup_diag)
 
     sample_120 = re.sub(r"\s+", " ", (column_sorted_text or raw_combined)).strip()[:120] or "EMPTY"
     combined_reason = " -> ".join(diag_notes) if diag_notes else "No valid MCQs found"
@@ -1053,7 +980,7 @@ async def handle_spreadsheet_input(update: Update, context: ContextTypes.DEFAULT
 
 
 # -----------------------------------------------------------------------------
-# Source 3: PDF Handler (200-DPI Visual OCR for Legacy Fonts + Verbatim Groq Structuring)
+# Source 3: PDF Handler (Cloud-Only OCR.space + Verbatim Groq JSON Structuring)
 # -----------------------------------------------------------------------------
 async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     message = update.effective_message
