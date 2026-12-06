@@ -1,25 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-100% Local 2-Column PyMuPDF (`fitz`) + Optional Local OCR (`pytesseract` / `rapidocr_onnxruntime`)
+100% Local 2-Column PyMuPDF (`fitz`) + Offline RapidOCR (`rapidocr_onnxruntime`)
 + Anchor-Based State-Machine MCQ Parser (`pdf_parser.py`).
 
-Features:
-  1. Checks `char_count = len(raw_text.strip())` across all pages.
-  2. If `char_count < 100` (Scanned / Image-Only PDF):
-       - Renders each page at 150 DPI via `fitz` (`page.get_pixmap(dpi=150)`)
-       - Attempts local offline OCR using `pytesseract` (`lang="hin+eng"`) or `rapidocr_onnxruntime`
-       - If neither OCR library is installed in the container, reports
-         `"Scanned image PDF detected — OCR library not installed"` in the diagnostic reason.
-  3. 2-Column Spatial Extraction (`fitz` / OCR bounding boxes):
-       - Separates Left Column (`x0 < width * 0.48`) and Right Column (`x0 >= width * 0.48`)
-       - Sorts each column top-to-bottom (`y0`), strips noisy watermarks (`TG:`, `@...`,
-         `click here`, `PdfXpert`, `G-11`, `B-13`, `CA-10`), and joins Left then Right text.
-  4. Anchor-Based State-Machine MCQ Parser:
-       - Detects `उत्तर` / `Ans` anchor lines, scans backwards for `\([a-eA-E]\)` options
-         (including same-line pairs like `(a) ... (b) ...`), extracts the question stem above `(a)`,
-         and collects everything after `उत्तर`/`Ans` up to the next question as `explanation`.
-  5. Always returns exact diagnostic metrics `(Extracted {char_count} chars across {page_count} pages
-     | Local blocks found: {block_count} | Error/Note: {exact_reason})` whenever 0 MCQs are found.
+Handles:
+  1. Direct Unicode Text PDFs (single-column & 2-column Ghatna Chakra / Drishti NCERT)
+  2. Scanned Image-Only PDFs (`char_count < 100`)
+  3. Legacy / Corrupted Hindi Font Encoding PDFs (e.g., KrutiDev/Chanakya glyphs like
+     `उ¤र–`, `क½`, `Ðितरोधकता`, `¤`, `¢`, `½`, `Ð`, `ü`, or zero `उत्तर`/`Ans` matches)
+     by automatically switching to Local Offline `RapidOCR` at 180 DPI, splitting each page
+     vertically into Left Column (`0` to `width // 2`) and Right Column (`width // 2` to `width`),
+     and parsing clean Unicode output via our State-Machine MCQ parser.
 """
 
 import asyncio
@@ -38,6 +29,9 @@ logger = logging.getLogger("quiz_bot.pdf_parser")
 
 PRIMARY_GEMINI_MODEL = "gemini-4-hydrogen"
 FALLBACK_GEMINI_MODEL = "gemini-3.8-flash"
+
+# Corrupted legacy Hindi font glyph markers (e.g. KrutiDev / Chanakya mapped into Latin-1)
+CORRUPTED_GLYPH_MARKERS = ("¤", "¢", "½", "Ð", "ü", "उ¤र")
 
 # Line-level watermark & running header/footer filters
 NOISE_LINE_RE = re.compile(
@@ -94,6 +88,28 @@ def _filter_noise_lines(raw_text: str) -> str:
     return "\n".join(cleaned_lines)
 
 
+def _needs_ocr_fallback(text: str) -> Tuple[bool, str]:
+    """
+    Determine if direct PyMuPDF extracted text requires Local Offline RapidOCR:
+      1. Empty / scanned image PDF (`len(text.strip()) < 100`)
+      2. Contains corrupted legacy Hindi font glyphs (`¤`, `¢`, `½`, `Ð`, `ü`, `उ¤र`)
+      3. Has zero matches for `उत्तर` or `Ans`
+    Returns `(should_run_ocr, trigger_reason)`.
+    """
+    stripped = (text or "").strip()
+    if len(stripped) < 100:
+        return True, f"Scanned/image PDF ({len(stripped)} chars < 100)"
+
+    found_markers = [ch for ch in CORRUPTED_GLYPH_MARKERS if ch in stripped]
+    if found_markers:
+        return True, f"Corrupted legacy Hindi font glyphs detected ({', '.join(found_markers)})"
+
+    if not ANSWER_ANCHOR_RE.search(stripped):
+        return True, "Zero 'उत्तर' or 'Ans' matches in direct text layer"
+
+    return False, ""
+
+
 def extract_column_aware_page_text(page: fitz.Page) -> Tuple[str, int]:
     """
     2-Column Spatial Extraction (`fitz`).
@@ -129,125 +145,112 @@ def extract_column_aware_page_text(page: fitz.Page) -> Tuple[str, int]:
     return _filter_noise_lines(raw_joined), block_count
 
 
-def _run_local_ocr_on_pdf_sync(pdf_path: str) -> Tuple[str, int, Optional[str]]:
+def _extract_column_lines_with_rapidocr(
+    ocr_engine: Any,
+    col_pil_img: Image.Image,
+    np_module: Optional[Any] = None,
+) -> Tuple[List[str], int]:
     """
-    Local offline OCR fallback for scanned image-only PDFs (`char_count < 100`).
-    Renders each page at 150 DPI via `fitz` (`page.get_pixmap(dpi=150)`) and extracts text
-    using `pytesseract` (`lang="hin+eng"`) or `rapidocr_onnxruntime` (whichever is installed).
-    Splits OCR bounding boxes into Left Column (`x0 < width * 0.48`) and Right Column (`x0 >= width * 0.48`).
-    Returns `(ocr_text, ocr_block_count, ocr_error_or_none)`.
+    Run `RapidOCR` on a single vertical half-page crop (Left or Right column),
+    sort recognized boxes top-to-bottom (`y0`), and return `(lines, block_count)`.
     """
-    tesseract_mod = None
-    rapid_engine = None
+    if np_module is not None:
+        img_input: Any = np_module.array(col_pil_img)
+    else:
+        buf = io.BytesIO()
+        col_pil_img.save(buf, format="PNG")
+        img_input = buf.getvalue()
+
+    result, _ = ocr_engine(img_input)
+    if not result:
+        return [], 0
+
+    items: List[Tuple[float, float, str]] = []
+    for entry in result:
+        if not entry or len(entry) < 2:
+            continue
+        box, txt = entry[0], entry[1]
+        line_str = str(txt or "").strip()
+        if not line_str:
+            continue
+        y0 = float(box[0][1]) if box and len(box) > 0 else 0.0
+        x0 = float(box[0][0]) if box and len(box) > 0 else 0.0
+        items.append((y0, x0, line_str))
+
+    items.sort(key=lambda t: (round(t[0], 1), round(t[1], 1)))
+    return [t[2] for t in items], len(items)
+
+
+def _run_rapidocr_on_pdf_sync(pdf_path: str) -> Tuple[str, int, Optional[str]]:
+    """
+    Local Offline RapidOCR pipeline (`rapidocr_onnxruntime`):
+      - Initializes `RapidOCR` inside `try/except`.
+      - Renders each page at `180 DPI` (`pix = page.get_pixmap(dpi=180)`), converts to RGB PIL/numpy,
+        and crops vertically into Left Column (`0` to `width // 2`) and Right Column (`width // 2` to `width`).
+      - Runs `RapidOCR` on Left Column first, then Right Column, strips watermarks, and merges text.
+    Returns `(cleaned_ocr_text, ocr_block_count, error_or_none)`.
+    """
+    try:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore
+    except Exception as imp_err:
+        return "", 0, f"rapidocr-onnxruntime not installed ({imp_err})"
 
     try:
-        import pytesseract  # type: ignore
-
-        # Verify tesseract binary is callable
-        pytesseract.get_tesseract_version()
-        tesseract_mod = pytesseract
+        import numpy as np  # type: ignore
     except Exception:
-        tesseract_mod = None
+        np = None
 
-    if tesseract_mod is None:
-        try:
-            from rapidocr_onnxruntime import RapidOCR  # type: ignore
-
-            rapid_engine = RapidOCR()
-        except Exception:
-            rapid_engine = None
-
-    if tesseract_mod is None and rapid_engine is None:
-        return "", 0, "Scanned image PDF detected — OCR library not installed"
+    try:
+        ocr_engine = RapidOCR()
+    except Exception as init_err:
+        logger.exception("Failed to initialize RapidOCR engine:")
+        return "", 0, f"RapidOCR initialization failed: {init_err}"
 
     doc = fitz.open(pdf_path)
-    all_ocr_pages: List[str] = []
-    total_ocr_blocks = 0
+    all_page_texts: List[str] = []
+    total_blocks = 0
 
     try:
         for p_idx in range(len(doc)):
             page = doc.load_page(p_idx)
             try:
-                pix = page.get_pixmap(dpi=150, alpha=False)
-                img_width = float(pix.width)
-                split_x = img_width * 0.48
-                png_bytes = pix.tobytes("png")
+                pix = page.get_pixmap(dpi=180, alpha=False)
+                width, height = pix.width, pix.height
+                rgb_img = Image.frombytes("RGB", (width, height), pix.samples)
                 del pix
 
-                left_items: List[Tuple[float, float, str]] = []
-                right_items: List[Tuple[float, float, str]] = []
+                mid_x = width // 2
+                left_crop = rgb_img.crop((0, 0, mid_x, height))
+                right_crop = rgb_img.crop((mid_x, 0, width, height))
+                rgb_img.close()
 
-                if tesseract_mod is not None:
-                    pil_img = Image.open(io.BytesIO(png_bytes))
-                    try:
-                        # Try hin+eng first, fallback to eng if hin traineddata is missing
-                        try:
-                            data = tesseract_mod.image_to_data(
-                                pil_img, lang="hin+eng", output_type=tesseract_mod.Output.DICT
-                            )
-                        except Exception:
-                            data = tesseract_mod.image_to_data(
-                                pil_img, lang="eng", output_type=tesseract_mod.Output.DICT
-                            )
+                try:
+                    left_lines, left_cnt = _extract_column_lines_with_rapidocr(
+                        ocr_engine, left_crop, np_module=np
+                    )
+                    right_lines, right_cnt = _extract_column_lines_with_rapidocr(
+                        ocr_engine, right_crop, np_module=np
+                    )
+                finally:
+                    left_crop.close()
+                    right_crop.close()
 
-                        # Group recognized words by (block_num, par_num, line_num)
-                        line_groups: Dict[Tuple[int, int, int], List[Tuple[float, float, str]]] = {}
-                        n_items = len(data.get("text", []))
-                        for i in range(n_items):
-                            word = str(data["text"][i] or "").strip()
-                            if not word:
-                                continue
-                            key = (
-                                int(data["block_num"][i]),
-                                int(data["par_num"][i]),
-                                int(data["line_num"][i]),
-                            )
-                            x0 = float(data["left"][i])
-                            y0 = float(data["top"][i])
-                            line_groups.setdefault(key, []).append((x0, y0, word))
-
-                        for words in line_groups.values():
-                            words.sort(key=lambda w: w[0])
-                            line_x0 = words[0][0]
-                            line_y0 = words[0][1]
-                            line_str = " ".join(w[2] for w in words)
-                            total_ocr_blocks += 1
-                            if line_x0 < split_x:
-                                left_items.append((line_y0, line_x0, line_str))
-                            else:
-                                right_items.append((line_y0, line_x0, line_str))
-                    finally:
-                        pil_img.close()
-
-                elif rapid_engine is not None:
-                    result, _ = rapid_engine(png_bytes)
-                    if result:
-                        for box, txt, _score in result:
-                            line_str = str(txt or "").strip()
-                            if not line_str:
-                                continue
-                            line_x0 = float(box[0][0])
-                            line_y0 = float(box[0][1])
-                            total_ocr_blocks += 1
-                            if line_x0 < split_x:
-                                left_items.append((line_y0, line_x0, line_str))
-                            else:
-                                right_items.append((line_y0, line_x0, line_str))
-
-                left_items.sort(key=lambda t: (round(t[0], 1), round(t[1], 1)))
-                right_items.sort(key=lambda t: (round(t[0], 1), round(t[1], 1)))
-                merged_lines = [t[2] for t in (left_items + right_items)]
-                cleaned_page = _filter_noise_lines("\n".join(merged_lines))
+                total_blocks += left_cnt + right_cnt
+                combined_page = "\n".join(left_lines + right_lines)
+                cleaned_page = _filter_noise_lines(combined_page)
                 if cleaned_page:
-                    all_ocr_pages.append(cleaned_page)
+                    all_page_texts.append(cleaned_page)
             finally:
                 page = None
                 gc.collect()
+    except Exception as run_err:
+        logger.exception("RapidOCR execution error:")
+        return "", total_blocks, f"RapidOCR runtime error: {run_err}"
     finally:
         doc.close()
         gc.collect()
 
-    return "\n\n".join(all_ocr_pages), total_ocr_blocks, None
+    return "\n\n".join(all_page_texts), total_blocks, None
 
 
 def normalize_mcq_dicts(raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -487,13 +490,12 @@ async def parse_pdf_file(
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
     1. Extracts column-sorted text via PyMuPDF (`fitz`) across all pages.
-    2. Checks `char_count = len(raw_text.strip())`:
-       - If `char_count < 100` (Scanned Image PDF): renders each page at 150 DPI via `fitz`
-         and runs local OCR (`pytesseract` `lang="hin+eng"` or `rapidocr_onnxruntime`).
-    3. Splits Left Column (`x0 < width * 0.48`) and Right Column (`x0 >= width * 0.48`),
-       strips watermarks, and parses MCQs via `parse_mcqs_state_machine`.
-    4. When 0 MCQs are extracted, ALWAYS returns the exact diagnostic string:
-       `(Reason: Extracted {char_count} chars across {page_count} pages | Local blocks found: {block_count} | Error/Note: {exact_reason})`
+    2. Checks if text is empty (< 100 chars), contains corrupted legacy Hindi font glyphs
+       (`¤`, `¢`, `½`, `Ð`, `ü`, `उ¤र`), or has zero `उत्तर`/`Ans` matches.
+    3. If so, automatically switches to Local Offline `RapidOCR` at 180 DPI (splitting Left
+       and Right columns vertically) to obtain clean Unicode Devanagari/English text.
+    4. Runs the State-Machine MCQ parser on the resulting clean Unicode text.
+    5. Returns `(questions, None)` on success, or `([], diagnostic_reason)` if 0 MCQs found.
     """
     doc = fitz.open(pdf_path)
     page_count = len(doc)
@@ -528,50 +530,59 @@ async def parse_pdf_file(
 
     raw_combined = "\n".join(raw_text_chunks)
     char_count = len(raw_combined.strip())
-    exact_reason = "No valid MCQ pattern matched"
+    full_column_sorted_text = "\n\n".join(page_texts)
 
-    # Branch A: Scanned / Image-Only PDF (`char_count < 100`) -> Local 150-DPI OCR
-    if char_count < 100:
-        if progress_msg is not None:
-            try:
-                await progress_msg.edit_text(
-                    f"🖼️ स्कैन की गई इमेज PDF मिली ({char_count} chars) — लोकल 150-DPI OCR चलाया जा रहा है..."
-                )
-            except BadRequest:
-                pass
+    # Check if direct text is empty, corrupted legacy font (`उ¤र–`, `क½`, `Ðितरोधकता`), or missing answer markers
+    trigger_ocr, ocr_trigger_reason = _needs_ocr_fallback(full_column_sorted_text or raw_combined)
 
-        ocr_text, ocr_blocks, ocr_err = await asyncio.to_thread(_run_local_ocr_on_pdf_sync, pdf_path)
-        if ocr_err:
-            exact_reason = ocr_err
-            diag_str = (
-                f"(Reason: Extracted {char_count} chars across {page_count} pages | "
-                f"Local blocks found: {block_count} | Error/Note: {exact_reason})"
+    if not trigger_ocr:
+        direct_questions, parse_note = parse_mcqs_state_machine(full_column_sorted_text)
+        if len(direct_questions) >= 1:
+            logger.info(
+                "✅ Direct 2-column parser extracted %d MCQs (%d chars across %d pages, %d blocks).",
+                len(direct_questions),
+                char_count,
+                page_count,
+                block_count,
             )
-            logger.warning("PDF parse failed: %s", diag_str)
-            return [], diag_str
+            return direct_questions, None
+        # Direct text had anchor markers but couldn't align options cleanly; try RapidOCR as backup
+        ocr_trigger_reason = parse_note
 
-        char_count = len(ocr_text.strip())
-        block_count = ocr_blocks
-        full_column_sorted_text = ocr_text
-    else:
-        full_column_sorted_text = "\n\n".join(page_texts)
+    # Automatic Switch to Local Offline RapidOCR (180 DPI Left/Right Column Crop)
+    logger.info("Switching to Local Offline RapidOCR (%s)...", ocr_trigger_reason)
+    if progress_msg is not None:
+        try:
+            await progress_msg.edit_text(
+                f"🔍 लेगेसी फ़ॉन्ट / स्कैन PDF पहचानी गई — लोकल Offline RapidOCR (180 DPI) से प्रश्न पढ़े जा रहे हैं..."
+            )
+        except BadRequest:
+            pass
 
-    # Branch B: Parse column-sorted text using Anchor State-Machine parser
-    local_questions, parse_note = parse_mcqs_state_machine(full_column_sorted_text)
-    if len(local_questions) >= 1:
-        logger.info(
-            "✅ Local 2-column parser extracted %d MCQs (%d chars across %d pages, %d blocks).",
-            len(local_questions),
-            char_count,
-            page_count,
-            block_count,
+    ocr_text, ocr_blocks, ocr_err = await asyncio.to_thread(_run_rapidocr_on_pdf_sync, pdf_path)
+    if ocr_err:
+        diag_str = (
+            f"(Reason: Extracted {char_count} chars across {page_count} pages | "
+            f"Local blocks found: {block_count} | Error/Note: {ocr_trigger_reason} -> {ocr_err})"
         )
-        return local_questions, None
+        logger.warning("PDF parse failed: %s", diag_str)
+        return [], diag_str
 
-    exact_reason = parse_note or exact_reason
+    ocr_char_count = len(ocr_text.strip())
+    ocr_questions, ocr_parse_note = parse_mcqs_state_machine(ocr_text)
+    if len(ocr_questions) >= 1:
+        logger.info(
+            "✅ Local Offline RapidOCR extracted %d MCQs (%d OCR chars across %d pages, %d OCR blocks).",
+            len(ocr_questions),
+            ocr_char_count,
+            page_count,
+            ocr_blocks,
+        )
+        return ocr_questions, None
+
     diag_str = (
-        f"(Reason: Extracted {char_count} chars across {page_count} pages | "
-        f"Local blocks found: {block_count} | Error/Note: {exact_reason})"
+        f"(Reason: Extracted {ocr_char_count} OCR chars (raw {char_count}) across {page_count} pages | "
+        f"Local blocks found: {ocr_blocks} | Error/Note: {ocr_parse_note})"
     )
-    logger.warning("PDF parse yielded 0 MCQs: %s", diag_str)
+    logger.warning("PDF parse yielded 0 MCQs after RapidOCR: %s", diag_str)
     return [], diag_str
