@@ -1,30 +1,25 @@
 # -*- coding: utf-8 -*-
 """
-2-Column PyMuPDF (`fitz`) + Anchor-Based State-Machine + Groq Vision API MCQ Parser (`pdf_parser.py`).
+2-Column PyMuPDF (`fitz`) + Anchor-Based State-Machine + Dynamic Groq Vision MCQ Parser (`pdf_parser.py`).
 
 Execution Pipeline:
-  1. Primary Clean Local Text Extraction (`fitz`):
-       - Extracts 2-column text per page (Left column `x0 < width * 0.48`, Right column `x0 >= width * 0.48`),
-         sorts each column top-to-bottom (`y0`), strips noisy watermarks (`TG:`, `@...`, `click here`,
-         `PdfXpert`, `G-11`, `B-13`, `CA-10`), and parses MCQs with the State-Machine parser
-         (`उत्तर` / `Ans` anchor line + backwards `(a)`–`(e)` options + forward explanation).
-       - If clean Unicode text yields >= 1 valid MCQ, returns immediately with zero external API calls.
-  2. Groq Vision API for Legacy Hindi Fonts (`उ¤र–`, `क½`, `¤`, `¢`, `½`, `Ð`, `ü`) & Scanned PDFs:
-       - If extracted text is empty (`< 100` chars), contains corrupted legacy font glyphs, or yields 0 MCQs:
-         * Renders each page at `130 DPI` Grayscale JPEG (`quality=80`), encodes to base64, and sends to
-           **Groq Vision API** (`os.getenv("GROQ_API_KEY")`, model `meta-llama/llama-4-scout-17b-16e-instruct`
-           with fallback `llama-3.2-90b-vision-preview`) using `response_format={"type": "json_object"}`.
-         * Extracts every numbered Hindi/English MCQ in exact 2-column reading order (left column
-           top-to-bottom, then right column top-to-bottom), keeps internal `(1) (2) (3)` statements
-           inside the parent question, supports 4–5 options `(a)`–`(e)`, resolves
-           `"उपर्युक्त प्रश्न की व्याख्या देखें"` from the previous question's explanation, and ignores
-           watermarks.
-         * Deletes intermediate image/base64 buffers and calls `gc.collect()` after every page.
-  3. Guaranteed Diagnostic Reason on Failure:
-       - Catches missing `GROQ_API_KEY`, 0 extracted MCQs, or API errors cleanly so `quiz_creator.py`
-         keeps the user in `WAITING_PDF` and replies with:
-         `⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।`
-         `(Reason: Pages={page_count} | ExtractedChars={char_count} | Error={exact_reason})`
+  1. Primary Local 2-Column Text Extraction (`fitz`) FIRST:
+       - Whenever `fitz` extracts `>= 100` characters across the PDF, ALWAYS runs the local
+         2-column spatial block sorter + State-Machine MCQ parser FIRST (so valid Unicode PDFs
+         like `Biology_VOLUME_II_BOTANY` parse locally without calling any external API).
+       - Never skips local parsing due to stray glyph symbols in valid Unicode text.
+  2. Dynamic Groq Vision API Auto-Discovery (Only When Local MCQ Parsing Returns 0 Questions):
+       - Queries `await client.models.list()` at runtime on `os.getenv("GROQ_API_KEY")` to discover
+         active multimodal/vision models available on the API key—preferring
+         `meta-llama/llama-4-scout-17b-16e-instruct` or `meta-llama/llama-4-maverick-17b-128e-instruct`
+         if present, or any active model ID containing `llama-4` or `vision`.
+       - Renders each page at `130 DPI` Grayscale JPEG (`quality=80`), sends to the discovered Groq
+         vision model with `response_format={"type": "json_object"}`, extracts all numbered MCQs in
+         strict 2-column reading order (ignoring `TG:` / `@...` watermarks), and calls `gc.collect()`
+         after every page.
+  3. Exact Diagnostic Reason on Failure:
+       - Keeps user in `WAITING_PDF` state when 0 MCQs are extracted and reports the exact
+         `Pages`, `ExtractedChars`, `SelectedVisionModel`, and `Error` details.
 """
 
 import asyncio
@@ -43,18 +38,18 @@ from telegram.error import BadRequest
 
 logger = logging.getLogger("quiz_bot.pdf_parser")
 
-# Keep exported constants for compatibility with quiz_creator.py imports
+# Exported constants for compatibility with quiz_creator.py imports
 PRIMARY_GEMINI_MODEL = "gemini-4-hydrogen"
 FALLBACK_GEMINI_MODEL = "gemini-3.8-flash"
-
-PRIMARY_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
-FALLBACK_GROQ_VISION_MODEL = "llama-3.2-90b-vision-preview"
 
 VISION_RENDER_DPI = 130
 VISION_JPEG_QUALITY = 80
 
-# Corrupted legacy Hindi font glyph markers (KrutiDev / Chanakya mapped into Latin-1)
-CORRUPTED_GLYPH_MARKERS = ("¤", "¢", "½", "Ð", "ü", "उ¤र")
+# Preferred active vision models (checked dynamically against `client.models.list()`)
+PREFERRED_GROQ_VISION_MODELS = (
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+)
 
 # Line-level watermark & running header/footer filters
 NOISE_LINE_RE = re.compile(
@@ -109,27 +104,6 @@ def _filter_noise_lines(raw_text: str) -> str:
         if line and not NOISE_LINE_RE.search(line):
             cleaned_lines.append(line)
     return "\n".join(cleaned_lines)
-
-
-def _needs_vision_fallback(text: str) -> Tuple[bool, str]:
-    """
-    Determine if direct PyMuPDF extracted text requires Groq Vision API:
-      1. Empty / scanned image PDF (`len(text.strip()) < 100`)
-      2. Contains corrupted legacy Hindi font glyphs (`¤`, `¢`, `½`, `Ð`, `ü`, `उ¤र`)
-      3. Has zero matches for `उत्तर` or `Ans`
-    """
-    stripped = (text or "").strip()
-    if len(stripped) < 100:
-        return True, f"Scanned/image PDF ({len(stripped)} chars < 100)"
-
-    found_markers = [ch for ch in CORRUPTED_GLYPH_MARKERS if ch in stripped]
-    if found_markers:
-        return True, f"Legacy font glyphs detected ({', '.join(found_markers)})"
-
-    if not ANSWER_ANCHOR_RE.search(stripped):
-        return True, "No 'उत्तर' or 'Ans' matches in direct text layer"
-
-    return False, ""
 
 
 def extract_column_aware_page_text(page: fitz.Page) -> Tuple[str, int]:
@@ -404,7 +378,7 @@ def parse_mcqs_with_regex(full_text: str) -> List[Dict[str, Any]]:
 
 
 # -----------------------------------------------------------------------------
-# Groq Vision API Extractor for Legacy Hindi Fonts & Scanned PDFs
+# Dynamic Groq Vision Model Discovery & Extractor (Only When Local Returns 0 MCQs)
 # -----------------------------------------------------------------------------
 _GROQ_VISION_SYSTEM_PROMPT = (
     "You are an expert Indian competitive exam MCQ extractor (Ghatna Chakra Purvavlokan, Drishti NCERT, "
@@ -428,21 +402,70 @@ _GROQ_VISION_SYSTEM_PROMPT = (
 )
 
 
+async def _discover_groq_vision_models(client: AsyncGroq) -> Tuple[List[str], Optional[str]]:
+    """
+    Query `client.models.list()` at runtime to discover active multimodal/vision models
+    available on the user's Groq API key—never hardcoding retired models.
+    Returns `(ordered_vision_model_ids, error_if_none)`.
+    """
+    try:
+        models_resp = await client.models.list()
+        available_ids = [
+            str(m.id).strip()
+            for m in (getattr(models_resp, "data", None) or [])
+            if getattr(m, "id", None)
+        ]
+    except Exception as exc:
+        return [], f"Groq models.list() failed: {type(exc).__name__}: {str(exc)[:110]}"
+
+    if not available_ids:
+        return [], "Groq models.list() returned 0 models for this API key"
+
+    available_set = set(available_ids)
+    selected: List[str] = []
+
+    # 1. Prefer explicitly recommended Llama-4 multimodal models if active on key
+    for pref in PREFERRED_GROQ_VISION_MODELS:
+        if pref in available_set:
+            selected.append(pref)
+
+    # 2. Add any other active model containing `llama-4` or `vision` (excluding guard/whisper/tts models)
+    for mid in available_ids:
+        low = mid.lower()
+        if mid in selected:
+            continue
+        if any(skip in low for skip in ("guard", "whisper", "tts", "embed")):
+            continue
+        if "llama-4" in low or "vision" in low:
+            selected.append(mid)
+
+    if not selected:
+        sample_avail = ", ".join(available_ids[:6])
+        return [], f"No vision/multimodal models enabled on Groq key (Available: {sample_avail})"
+
+    return selected, None
+
+
 async def _extract_pdf_via_groq_vision(
     pdf_path: str,
     progress_msg: Optional[Any] = None,
-) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+) -> Tuple[List[Dict[str, Any]], str, Optional[str]]:
     """
-    Render each PDF page at `130 DPI` Grayscale JPEG (`quality=80`), encode to base64,
-    and send to Groq Vision API (`meta-llama/llama-4-scout-17b-16e-instruct` with
-    fallback `llama-3.2-90b-vision-preview`) using `response_format={"type": "json_object"}`.
-    Deletes intermediate image buffers and calls `gc.collect()` after every page.
+    Dynamically discovers active Groq Vision model(s) via `client.models.list()`,
+    renders each PDF page at `130 DPI` Grayscale JPEG (`quality=80`), extracts all numbered
+    MCQs in strict 2-column reading order, and calls `gc.collect()` after every page.
+    Returns `(questions, selected_model_label, error_or_none)`.
     """
     api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not api_key:
-        return [], "GROQ_API_KEY is not set in environment variables"
+        return [], "NONE", "GROQ_API_KEY is not set in environment variables"
 
     client = AsyncGroq(api_key=api_key)
+    candidate_models, discover_err = await _discover_groq_vision_models(client)
+    if not candidate_models:
+        return [], "NONE", discover_err or "No active Groq vision model found"
+
+    active_model_used = candidate_models[0]
     all_raw_items: List[Dict[str, Any]] = []
     last_err: Optional[str] = None
 
@@ -454,7 +477,7 @@ async def _extract_pdf_via_groq_vision(
             if progress_msg is not None:
                 try:
                     await progress_msg.edit_text(
-                        f"🔍 Groq Vision OCR: पेज {p_idx + 1}/{total_pages} पढ़ा जा रहा है...\n"
+                        f"🔍 Groq Vision ({active_model_used}): पेज {p_idx + 1}/{total_pages} पढ़ा जा रहा है...\n"
                         f"📊 अब तक निकाले गए प्रश्न: {len(all_raw_items)}"
                     )
                 except BadRequest:
@@ -465,7 +488,6 @@ async def _extract_pdf_via_groq_vision(
             jpeg_bytes = None
             b64_str = None
             try:
-                # Render page at 130 DPI Grayscale JPEG (quality=80)
                 pix = page.get_pixmap(dpi=VISION_RENDER_DPI, colorspace=fitz.csGRAY, alpha=False)
                 jpeg_bytes = pix.tobytes("jpeg", jpg_quality=VISION_JPEG_QUALITY)
                 del pix
@@ -480,7 +502,7 @@ async def _extract_pdf_via_groq_vision(
                 b64_str = None
 
                 page_extracted = False
-                for model_name in (PRIMARY_GROQ_VISION_MODEL, FALLBACK_GROQ_VISION_MODEL):
+                for model_name in candidate_models:
                     try:
                         completion = await client.chat.completions.create(
                             model=model_name,
@@ -509,6 +531,7 @@ async def _extract_pdf_via_groq_vision(
                             max_tokens=4096,
                         )
 
+                        active_model_used = model_name
                         content_str = (completion.choices[0].message.content or "").strip()
                         if not content_str:
                             last_err = f"{model_name} returned empty content on page {p_idx + 1}"
@@ -528,6 +551,7 @@ async def _extract_pdf_via_groq_vision(
                             break
                         last_err = f"{model_name} returned 0 items on page {p_idx + 1}"
                     except Exception as model_exc:
+                        active_model_used = model_name
                         last_err = f"{model_name} {type(model_exc).__name__}: {str(model_exc)[:120]}"
                         logger.warning("Groq Vision error on %s (page %d): %s", model_name, p_idx + 1, last_err)
                         await asyncio.sleep(0.4)
@@ -557,8 +581,8 @@ async def _extract_pdf_via_groq_vision(
 
     normalized = normalize_mcq_dicts(all_raw_items)
     if not normalized:
-        return [], last_err or "Groq Vision returned 0 valid MCQs"
-    return normalized, None
+        return [], active_model_used, last_err or "Groq Vision returned 0 valid MCQs"
+    return normalized, active_model_used, None
 
 
 # -----------------------------------------------------------------------------
@@ -569,15 +593,13 @@ async def parse_pdf_file(
     progress_msg: Optional[Any] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
-    1. Extracts 2-column text per page via `fitz` (Left column `x0 < width * 0.48`,
-       Right column `x0 >= width * 0.48`), strips watermarks, and parses MCQs with the
-       State-Machine parser. If clean Unicode text yields >= 1 valid MCQ, returns immediately.
-    2. If extracted text is empty (`< 100` chars), contains corrupted legacy font glyphs
-       (`¤`, `¢`, `½`, `Ð`, `ü`, `उ¤र`), or yields 0 MCQs:
-       Sends 130-DPI Grayscale JPEG page images to **Groq Vision API**
-       (`meta-llama/llama-4-scout-17b-16e-instruct` -> `llama-3.2-90b-vision-preview`).
-    3. On failure or 0 MCQs, returns the exact diagnostic string:
-       `(Reason: Pages={page_count} | ExtractedChars={char_count} | Error={exact_reason})`
+    1. Extracts 2-column text per page via `fitz`.
+    2. Whenever `char_count >= 100`, ALWAYS runs the local 2-column State-Machine MCQ parser FIRST
+       (never skipping local parsing due to stray glyph symbols in valid Unicode PDFs).
+    3. Only triggers Dynamic Groq Vision fallback if `char_count < 100` OR if local MCQ parsing
+       returns `0` questions (genuinely scanned image PDF or broken legacy Hindi font).
+    4. On failure or 0 MCQs, returns the exact diagnostic string including the selected Groq model ID:
+       `(Reason: Pages={page_count} | ExtractedChars={char_count} | SelectedVisionModel={selected_model} | Error={exact_reason})`
     """
     doc = fitz.open(pdf_path)
     page_count = len(doc)
@@ -612,35 +634,39 @@ async def parse_pdf_file(
     char_count = len(raw_combined.strip())
     full_column_sorted_text = "\n\n".join(page_texts)
 
-    needs_vision, vision_reason = _needs_vision_fallback(full_column_sorted_text or raw_combined)
-
-    if not needs_vision:
+    # Step 1: Whenever fitz extracts >= 100 chars, ALWAYS run local 2-column parser FIRST
+    local_note = f"Scanned/image PDF ({char_count} chars < 100)"
+    if char_count >= 100:
         direct_questions, parse_note = parse_mcqs_state_machine(full_column_sorted_text)
         if len(direct_questions) >= 1:
             logger.info(
-                "✅ Direct 2-column parser extracted %d MCQs (%d chars across %d pages).",
+                "✅ Local 2-column parser extracted %d MCQs (%d chars across %d pages) with zero API calls.",
                 len(direct_questions),
                 char_count,
                 page_count,
             )
             return direct_questions, None
-        vision_reason = parse_note
+        local_note = parse_note
 
-    # Legacy Hindi font (`उ¤र–`, `क½`) or Scanned PDF -> Groq Vision API
-    logger.info("Switching to Groq Vision API (%s)...", vision_reason)
-    vision_questions, groq_err = await _extract_pdf_via_groq_vision(
+    # Step 2: Local parser returned 0 questions -> trigger Dynamic Groq Vision API fallback
+    logger.info("Local parser returned 0 MCQs (%s); querying Groq Vision models...", local_note)
+    vision_questions, selected_model, groq_err = await _extract_pdf_via_groq_vision(
         pdf_path=pdf_path,
         progress_msg=progress_msg,
     )
     if len(vision_questions) >= 1:
         logger.info(
-            "✅ Groq Vision extracted %d MCQs across %d pages.",
+            "✅ Groq Vision (%s) extracted %d MCQs across %d pages.",
+            selected_model,
             len(vision_questions),
             page_count,
         )
         return vision_questions, None
 
-    exact_reason = f"{vision_reason} -> {groq_err}" if groq_err else vision_reason
-    diag_str = f"(Reason: Pages={page_count} | ExtractedChars={char_count} | Error={exact_reason})"
+    exact_reason = f"{local_note} -> {groq_err}" if groq_err else local_note
+    diag_str = (
+        f"(Reason: Pages={page_count} | ExtractedChars={char_count} | "
+        f"SelectedVisionModel={selected_model} | Error={exact_reason})"
+    )
     logger.warning("PDF parse yielded 0 MCQs: %s", diag_str)
     return [], diag_str
