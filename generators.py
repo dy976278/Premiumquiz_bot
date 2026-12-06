@@ -437,4 +437,1229 @@ class CustomQuizPDF(FPDF):
                 self.set_xy(text_left, banner_top + 4)
                 self.set_font(self.primary_font, size=13)
                 self.set_text_color(255, 255, 255)
-                self.multi_cell(w=193 - text_left, h=6, text=header_
+                self.multi_cell(w=193 - text_left, h=6, text=header_text, align="L")
+
+            box_y = banner_top + banner_height + 3
+            soft_title_bg = _lighten_rgb(self.title_rgb, 0.92)
+            self.set_fill_color(*soft_title_bg)
+            self.set_draw_color(tr, tg, tb)
+            self.set_line_width(0.4)
+
+            title_text = str(
+                self.preset.get("title_text") or self.quiz_meta.get("title") or "Practice Question Paper"
+            ).strip()
+            subtitle_text = str(
+                self.preset.get("subtitle_text")
+                or f"Subject: {self.quiz_meta.get('subject', 'General')}  |  Topic: {self.quiz_meta.get('topic', 'Mixed')}  |  Quiz ID: {self.quiz_meta.get('quiz_id', '')}"
+            ).strip()
+
+            self.set_xy(14, box_y)
+            self.set_font(self.primary_font, size=13)
+            self.set_text_color(tr, tg, tb)
+            self.multi_cell(w=182, h=7.5, text=title_text, border="LTR", align="C", fill=True)
+
+            self.set_x(14)
+            self.set_font(self.primary_font, size=9.5)
+            self.set_text_color(71, 85, 105)
+            self.multi_cell(w=182, h=6, text=subtitle_text, border="LBR", align="C", fill=True)
+            self.ln(4)
+        else:
+            self.set_xy(14, 9)
+            self.set_font(self.primary_font, size=8.5)
+            self.set_text_color(hr, hg, hb)
+            running_title = header_text or str(self.quiz_meta.get("title", "Quiz Paper"))
+            self.cell(w=182, h=5, text=running_title[:90], align="R")
+            self.set_draw_color(hr, hg, hb)
+            self.line(14, 15, 196, 15)
+            self.set_y(18)
+
+    def footer(self) -> None:
+        fr, fg, fb = self.footer_rgb
+        self.set_y(-13)
+        self.set_draw_color(fr, fg, fb)
+        self.line(14, self.get_y(), 196, self.get_y())
+        self.set_font(self.primary_font, size=8.5)
+        self.set_text_color(fr, fg, fb)
+        date_str = datetime.now(IST).strftime("%d %b %Y")
+        custom_footer = str(self.preset.get("footer_text", "") or "").strip()
+        left_footer = custom_footer[:75] if custom_footer else f"Generated on {date_str}"
+        self.cell(w=125, h=6, text=left_footer, align="L")
+        self.cell(w=57, h=6, text=f"Page {self.page_no()} of {{nb}}", align="R")
+
+
+def _build_pdf_bytes_sync(
+    quiz_doc: Dict[str, Any],
+    questions: List[Dict[str, Any]],
+    preset: Dict[str, Any],
+) -> bytes:
+    hydrated = _hydrate_branding_defaults(preset)
+    pdf = CustomQuizPDF(preset=hydrated, quiz_meta=quiz_doc)
+    pdf.alias_nb_pages()
+    pdf.add_page()
+
+    layout_type = hydrated["layout_mode"]  # `type_1`, `type_2`, or `type_3`
+    r, g, b = hex_to_rgb(hydrated["highlight_hex"], (22, 163, 74))
+    tr, tg, tb = hex_to_rgb(hydrated["title_hex"], (15, 23, 42))
+    soft_highlight = _lighten_rgb((r, g, b), 0.87)
+    opt_letters = ["A", "B", "C", "D"]
+
+    for idx, q in enumerate(questions, start=1):
+        q_text = str(q.get("question", "")).strip()
+        options = list(q.get("options", []))[:4]
+        c_idx = int(q.get("correct_index", 0))
+        if c_idx < 0 or c_idx >= len(options):
+            c_idx = 0
+        explanation = str(q.get("explanation", "") or "").strip()
+
+        if pdf.get_y() > 245:
+            pdf.add_page()
+
+        pdf.set_x(14)
+        pdf.set_font(pdf.primary_font, size=11)
+        pdf.set_text_color(15, 23, 42)
+        pdf.multi_cell(w=182, h=6.2, text=f"Q{idx}. {q_text}")
+        pdf.ln(1)
+
+        # TYPE 1: Answer Highlight Only (Compact Revision Sheet — No Explanations)
+        if layout_type == "type_1":
+            for o_i, opt_text in enumerate(options):
+                pdf.set_x(18)
+                pdf.set_font(pdf.primary_font, size=10.2)
+                if o_i == c_idx:
+                    pdf.set_fill_color(*soft_highlight)
+                    pdf.set_draw_color(r, g, b)
+                    pdf.set_text_color(r, g, b)
+                    pdf.multi_cell(w=178, h=6.2, text=f"✓ ({opt_letters[o_i]}) {opt_text}", border=1, fill=True)
+                else:
+                    pdf.set_text_color(51, 65, 85)
+                    pdf.multi_cell(w=178, h=5.8, text=f"   ({opt_letters[o_i]}) {opt_text}")
+            pdf.ln(3)
+
+        # TYPE 3: Test Series / Mock Paper Style (Part 1: Questions + Options only)
+        elif layout_type == "type_3":
+            for o_i, opt_text in enumerate(options):
+                pdf.set_x(18)
+                pdf.set_font(pdf.primary_font, size=10.2)
+                pdf.set_text_color(51, 65, 85)
+                pdf.multi_cell(w=178, h=5.8, text=f"({opt_letters[o_i]}) {opt_text}")
+            pdf.ln(3)
+
+        # TYPE 2 (Default): Explanation Just Below Answer
+        else:
+            for o_i, opt_text in enumerate(options):
+                pdf.set_x(18)
+                pdf.set_font(pdf.primary_font, size=10.2)
+                if o_i == c_idx:
+                    pdf.set_fill_color(*soft_highlight)
+                    pdf.set_draw_color(r, g, b)
+                    pdf.set_text_color(r, g, b)
+                    pdf.multi_cell(w=178, h=6.2, text=f"✓ ({opt_letters[o_i]}) {opt_text}", border=1, fill=True)
+                else:
+                    pdf.set_text_color(51, 65, 85)
+                    pdf.multi_cell(w=178, h=5.8, text=f"   ({opt_letters[o_i]}) {opt_text}")
+
+            if explanation:
+                pdf.ln(1)
+                pdf.set_x(18)
+                pdf.set_font(pdf.primary_font, size=9.5)
+                pdf.set_text_color(51, 65, 85)
+                pdf.multi_cell(w=178, h=5.4, text=f"💡 व्याख्या / Explanation: {explanation}")
+            pdf.ln(3.5)
+
+    # PART 2 for TYPE 3 (Test Series / Mock Paper Style): Answer Key + Detailed Explanations at End
+    if layout_type == "type_3":
+        pdf.add_page()
+        pdf.set_x(14)
+        pdf.set_fill_color(tr, tg, tb)
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font(pdf.primary_font, size=12)
+        pdf.cell(w=182, h=8.5, text="  PART 2 — ANSWER KEY & DETAILED EXPLANATIONS", fill=True, ln=True)
+        pdf.ln(3)
+
+        for idx, q in enumerate(questions, start=1):
+            options = list(q.get("options", []))[:4]
+            c_idx = int(q.get("correct_index", 0))
+            if c_idx < 0 or c_idx >= len(options):
+                c_idx = 0
+            explanation = str(q.get("explanation", "") or "").strip()
+
+            if pdf.get_y() > 255:
+                pdf.add_page()
+
+            pdf.set_x(14)
+            pdf.set_fill_color(*soft_highlight)
+            pdf.set_draw_color(r, g, b)
+            pdf.set_text_color(r, g, b)
+            pdf.set_font(pdf.primary_font, size=10)
+            pdf.multi_cell(
+                w=182,
+                h=6.0,
+                text=f"Q{idx}. Correct Answer: ({opt_letters[c_idx]}) {options[c_idx]}",
+                border=1,
+                fill=True,
+            )
+            if explanation:
+                pdf.set_x(18)
+                pdf.set_font(pdf.primary_font, size=9.3)
+                pdf.set_text_color(71, 85, 105)
+                pdf.multi_cell(w=178, h=5.2, text=f"💡 व्याख्या / Explanation: {explanation}")
+            pdf.ln(2)
+
+    output_bytes = bytes(pdf.output())
+    gc.collect()
+    return output_bytes
+
+
+async def generate_custom_pdf(
+    quiz_id: str,
+    operator_id: int,
+    override_preset: Optional[Dict[str, Any]] = None,
+    user_wrong_only: bool = False,
+    user_id: Optional[int] = None,
+) -> Tuple[bytes, str, int]:
+    await ensure_fonts()
+
+    quiz_doc = await db.get_quiz(quiz_id)
+    if not quiz_doc:
+        raise ValueError(f"Quiz '{quiz_id}' not found in database.")
+
+    all_questions = quiz_doc.get("questions", [])
+    if not all_questions:
+        raise ValueError(f"Quiz '{quiz_id}' has no questions.")
+
+    base_preset = _hydrate_branding_defaults(await db.get_pdf_preset(operator_id))
+    if quiz_doc.get("pdf_branding"):
+        base_preset.update(quiz_doc["pdf_branding"])
+    if override_preset:
+        base_preset.update(override_preset)
+    base_preset = _hydrate_branding_defaults(base_preset)
+
+    selected_questions = all_questions
+    safe_title = re.sub(r"[^A-Za-z0-9\u0900-\u097F_-]", "_", str(quiz_doc.get("title") or quiz_id))[:40]
+    filename_suffix = "Explanation_Notes"
+
+    if user_wrong_only and user_id is not None:
+        wrong_indices = await db.get_wrong_questions(user_id=user_id, quiz_id=quiz_id)
+        if not wrong_indices:
+            raise ValueError("इस क्विज़ में आपका कोई भी गलत या छूटा हुआ प्रश्न नहीं है! 🎉")
+        selected_questions = [all_questions[i] for i in wrong_indices if 0 <= i < len(all_questions)]
+        if not selected_questions:
+            raise ValueError("No matching revision questions found.")
+        base_preset = dict(base_preset)
+        base_preset["title_text"] = f"Personal Wrong-Only Revision — {quiz_doc.get('title', quiz_id)}"
+        base_preset["layout_mode"] = "type_2"  # Always show Explanation Just Below Answer for personal revision
+        filename_suffix = f"Wrong_Only_Revision_{user_id}"
+
+    pdf_bytes = await asyncio.to_thread(_build_pdf_bytes_sync, quiz_doc, selected_questions, base_preset)
+    filename = f"{safe_title}_{filename_suffix}.pdf"
+    return pdf_bytes, filename, len(selected_questions)
+
+
+# -----------------------------------------------------------------------------
+# 4. 3-Mode Interactive Offline HTML WebApp Generator (`CBT`, `Practice`, `Wrong-Only Retest`)
+# -----------------------------------------------------------------------------
+async def generate_interactive_html(
+    quiz_id: str,
+    operator_id: int,
+    override_preset: Optional[Dict[str, Any]] = None,
+) -> Tuple[bytes, str]:
+    """
+    Build a complete, self-contained single-file offline HTML web app with a top mode switcher
+    and `localStorage` tracking:
+      - Mode 1: CBT Exam Mode (Timer, Question Palette, Mark for Review, Negative Marking, Scorecard)
+      - Mode 2: Practice Mode (Instant Green/Red highlight + immediate explanation reveal)
+      - Mode 3: Wrong-Only Retest Mode (Auto-filters & loads only wrong/skipped questions from
+                previous attempts on this HTML file until mastered)
+    """
+    quiz_doc = await db.get_quiz(quiz_id)
+    if not quiz_doc:
+        raise ValueError(f"Quiz '{quiz_id}' not found.")
+
+    preset = _hydrate_branding_defaults(await db.get_pdf_preset(operator_id))
+    if quiz_doc.get("pdf_branding"):
+        preset.update(quiz_doc["pdf_branding"])
+    if override_preset:
+        preset.update(override_preset)
+    preset = _hydrate_branding_defaults(preset)
+
+    header_hex = preset["header_hex"]
+    highlight_hex = preset["highlight_hex"]
+    footer_hex = preset["footer_hex"]
+    header_text = html.escape(str(preset.get("header_text") or "Smart Quiz & CBT Studio"))
+    raw_title = str(preset.get("title_text") or quiz_doc.get("title") or quiz_id)
+    title_text = html.escape(raw_title)
+    subject = html.escape(str(quiz_doc.get("subject", "General")))
+    topic = html.escape(str(quiz_doc.get("topic", "Mixed")))
+    footer_text = html.escape(str(preset.get("footer_text") or "Offline 3-Mode CBT & Practice App"))
+    timer_per_q = int(quiz_doc.get("timer", 30))
+    neg_mark = float(quiz_doc.get("negative_marking", 0.0))
+
+    raw_questions = quiz_doc.get("questions", [])
+    clean_q_payload: List[Dict[str, Any]] = []
+    for idx, q in enumerate(raw_questions):
+        opts = [str(o) for o in q.get("options", [])[:4]]
+        if len(opts) < 4:
+            continue
+        c_idx = int(q.get("correct_index", 0))
+        c_idx = c_idx if 0 <= c_idx < 4 else 0
+        clean_q_payload.append(
+            {
+                "id": idx,
+                "q": str(q.get("question", "")).strip(),
+                "opts": opts,
+                "ans": c_idx,
+                "exp": str(q.get("explanation", "") or "No explanation provided.").strip(),
+            }
+        )
+
+    safe_json_questions = json.dumps(clean_q_payload, ensure_ascii=False).replace("</", "<\\/")
+    storage_key = re.sub(r"[^A-Za-z0-9_-]", "_", f"quiz_offline_wrong_{quiz_id}")
+
+    full_html = f"""<!DOCTYPE html>
+<html lang="hi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{title_text} — Offline 3-Mode CBT &amp; Revision App</title>
+  <style>
+    :root {{
+      --header-bg: {header_hex};
+      --accent: {highlight_hex};
+      --footer-bg: {footer_hex};
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      font-family: 'Noto Sans Devanagari', 'Segoe UI', system-ui, sans-serif;
+      background: #f1f5f9; color: #0f172a; margin: 0; padding: 12px; padding-bottom: 64px;
+    }}
+    .wrap {{ max-width: 960px; margin: 0 auto; }}
+    .banner {{
+      background: var(--header-bg); color: #fff; padding: 18px 20px;
+      border-radius: 14px; margin-bottom: 12px; box-shadow: 0 4px 14px rgba(0,0,0,0.12);
+    }}
+    .banner .inst {{ font-size: 12px; opacity: 0.9; font-weight: 700; text-transform: uppercase; }}
+    .banner h1 {{ margin: 5px 0; font-size: 20px; }}
+    .banner .meta {{ font-size: 12.5px; opacity: 0.92; }}
+
+    .mode-bar {{
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px;
+    }}
+    .mode-btn {{
+      padding: 11px 8px; border: 2px solid #cbd5e1; border-radius: 12px; background: #fff;
+      font-weight: 800; font-size: 13px; cursor: pointer; color: #1e293b; transition: 0.15s;
+    }}
+    .mode-btn.active {{
+      background: #0f172a; color: #facc15; border-color: #0f172a;
+      box-shadow: 0 3px 10px rgba(15, 23, 42, 0.2);
+    }}
+    .badge-wrong {{
+      display: inline-block; background: #dc2626; color: #fff; border-radius: 999px;
+      padding: 1px 7px; font-size: 11px; margin-left: 4px;
+    }}
+
+    /* CBT Exam Layout */
+    .cbt-grid {{ display: grid; grid-template-columns: 1fr 270px; gap: 14px; }}
+    @media (max-width: 760px) {{ .cbt-grid {{ grid-template-columns: 1fr; }} }}
+    .card {{
+      background: #fff; border-radius: 14px; padding: 18px; border: 1px solid #e2e8f0;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.04); margin-bottom: 12px;
+    }}
+    .cbt-topbar {{
+      display: flex; justify-content: space-between; align-items: center;
+      background: #0f172a; color: #fff; padding: 10px 14px; border-radius: 10px; margin-bottom: 12px;
+      font-weight: 700; font-size: 13px;
+    }}
+    .timer-pill {{ background: #dc2626; padding: 4px 10px; border-radius: 8px; font-family: monospace; font-size: 14px; }}
+    .q-title {{ font-size: 12px; font-weight: 800; color: var(--header-bg); margin-bottom: 6px; }}
+    .q-text {{ font-size: 16px; font-weight: 700; line-height: 1.55; margin-bottom: 14px; white-space: pre-line; }}
+    .opt-list {{ display: flex; flex-direction: column; gap: 8px; }}
+    .opt-item {{
+      text-align: left; padding: 11px 14px; border-radius: 10px; border: 1.5px solid #cbd5e1;
+      background: #f8fafc; font-size: 14px; font-weight: 600; cursor: pointer; transition: 0.12s;
+    }}
+    .opt-item.selected {{ background: #dbeafe; border-color: #2563eb; color: #1e3a8a; }}
+    .opt-item.correct {{ background: #dcfce7; border-color: #16a34a; color: #14532d; }}
+    .opt-item.wrong {{ background: #fee2e2; border-color: #dc2626; color: #7f1d1d; }}
+
+    .cbt-controls {{
+      display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; justify-content: space-between;
+    }}
+    .btn {{
+      padding: 9px 13px; border: none; border-radius: 9px; font-weight: 700; font-size: 12.5px;
+      cursor: pointer; background: #334155; color: #fff;
+    }}
+    .btn-primary {{ background: #2563eb; }}
+    .btn-warn {{ background: #d97706; }}
+    .btn-danger {{ background: #dc2626; }}
+    .btn-success {{ background: #16a34a; }}
+
+    .palette-grid {{
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 10px;
+    }}
+    .pal-btn {{
+      padding: 8px 0; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 800;
+      font-size: 12px; cursor: pointer; background: #f1f5f9; color: #334155;
+    }}
+    .pal-btn.answered {{ background: #16a34a; color: #fff; border-color: #15803d; }}
+    .pal-btn.review {{ background: #7c3aed; color: #fff; border-color: #6d28d9; }}
+    .pal-btn.current {{ outline: 2.5px solid #0f172a; }}
+    .legend {{ font-size: 11px; color: #475569; margin-top: 10px; line-height: 1.6; }}
+
+    .exp-box {{
+      display: none; margin-top: 12px; padding: 12px; border-radius: 10px;
+      background: #eff6ff; border-left: 4px solid var(--accent); font-size: 14px;
+    }}
+    .exp-box.show {{ display: block; }}
+    .exp-ans {{ font-weight: 800; color: #15803d; margin-bottom: 4px; }}
+    .exp-body {{ color: #1e293b; line-height: 1.5; white-space: pre-line; }}
+
+    .score-summary {{
+      background: #0f172a; color: #fff; padding: 18px; border-radius: 14px; margin-bottom: 14px;
+    }}
+    .score-grid {{
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 12px;
+    }}
+    @media (max-width: 600px) {{ .score-grid {{ grid-template-columns: repeat(2, 1fr); }} }}
+    .stat-box {{
+      background: #1e293b; padding: 10px; border-radius: 10px; text-align: center;
+    }}
+    .stat-val {{ font-size: 18px; font-weight: 800; color: #facc15; }}
+    .stat-lbl {{ font-size: 11px; color: #cbd5e1; }}
+
+    .footer {{
+      text-align: center; font-size: 12px; color: var(--footer-bg); margin-top: 24px; font-weight: 600;
+    }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="banner">
+      <div class="inst">{header_text}</div>
+      <h1>{title_text}</h1>
+      <div class="meta">Subject: {subject} | Topic: {topic} | Total Questions: {len(clean_q_payload)} | Neg: -{neg_mark}</div>
+    </div>
+
+    <div class="mode-bar">
+      <button type="button" class="mode-btn active" id="tabCbt" onclick="switchMode('cbt')">🖥️ Mode 1: CBT Exam</button>
+      <button type="button" class="mode-btn" id="tabPractice" onclick="switchMode('practice')">📖 Mode 2: Practice</button>
+      <button type="button" class="mode-btn" id="tabWrong" onclick="switchMode('wrong')">🔄 Mode 3: Wrong-Only <span class="badge-wrong" id="wrongBadge">0</span></button>
+    </div>
+
+    <div id="appRoot"></div>
+
+    <div class="footer">{footer_text}</div>
+  </div>
+
+  <script>
+    const ALL_QUESTIONS = {safe_json_questions};
+    const TIMER_PER_Q = {timer_per_q};
+    const NEG_MARK = {neg_mark};
+    const STORAGE_KEY = "{storage_key}";
+    const LETTERS = ["A", "B", "C", "D"];
+
+    let currentMode = "cbt";
+    let cbtTimerInterval = null;
+    let cbtSecondsLeft = ALL_QUESTIONS.length * TIMER_PER_Q;
+    let cbtIdx = 0;
+    let cbtAnswers = {{}};   // qId -> chosenOptIdx
+    let cbtReview = {{}};    // qId -> bool
+    let cbtSubmitted = false;
+
+    function getWrongIds() {{
+      try {{
+        const raw = localStorage.getItem(STORAGE_KEY);
+        const arr = raw ? JSON.parse(raw) : [];
+        return Array.isArray(arr) ? arr : [];
+      }} catch (e) {{
+        return [];
+      }}
+    }}
+
+    function saveWrongIds(idsSet) {{
+      try {{
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(Array.from(idsSet)));
+      }} catch (e) {{}}
+      updateWrongBadge();
+    }}
+
+    function recordWrong(qId) {{
+      const s = new Set(getWrongIds());
+      s.add(qId);
+      saveWrongIds(s);
+    }}
+
+    function removeMastered(qId) {{
+      const s = new Set(getWrongIds());
+      if (s.delete(qId)) saveWrongIds(s);
+    }}
+
+    function updateWrongBadge() {{
+      document.getElementById("wrongBadge").textContent = String(getWrongIds().length);
+    }}
+
+    function switchMode(mode) {{
+      currentMode = mode;
+      document.getElementById("tabCbt").classList.toggle("active", mode === "cbt");
+      document.getElementById("tabPractice").classList.toggle("active", mode === "practice");
+      document.getElementById("tabWrong").classList.toggle("active", mode === "wrong");
+
+      if (cbtTimerInterval) {{
+        clearInterval(cbtTimerInterval);
+        cbtTimerInterval = null;
+      }}
+
+      if (mode === "cbt") {{
+        renderCbtView();
+        startCbtTimer();
+      }} else if (mode === "practice") {{
+        renderPracticeList(ALL_QUESTIONS, "Practice Mode — Instant Feedback & Explanations");
+      }} else if (mode === "wrong") {{
+        const wrongSet = new Set(getWrongIds());
+        const weakQs = ALL_QUESTIONS.filter(q => wrongSet.has(q.id));
+        renderWrongRetestView(weakQs);
+      }}
+    }}
+
+    // -------------------------------------------------------------------------
+    // MODE 1: CBT EXAM MODE
+    // -------------------------------------------------------------------------
+    function startCbtTimer() {{
+      if (cbtSubmitted) return;
+      cbtTimerInterval = setInterval(() => {{
+        if (cbtSubmitted) {{
+          clearInterval(cbtTimerInterval);
+          return;
+        }}
+        cbtSecondsLeft--;
+        const el = document.getElementById("cbtTimerVal");
+        if (el) el.textContent = formatTime(Math.max(0, cbtSecondsLeft));
+        if (cbtSecondsLeft <= 0) {{
+          clearInterval(cbtTimerInterval);
+          submitCbtExam();
+        }}
+      }}, 1000);
+    }}
+
+    function formatTime(sec) {{
+      const m = String(Math.floor(sec / 60)).padStart(2, "0");
+      const s = String(sec % 60).padStart(2, "0");
+      return `${{m}}:${{s}}`;
+    }}
+
+    function renderCbtView() {{
+      const root = document.getElementById("appRoot");
+      if (!ALL_QUESTIONS.length) {{
+        root.innerHTML = `<div class="card">No questions available.</div>`;
+        return;
+      }}
+
+      if (cbtSubmitted) {{
+        renderCbtScorecard();
+        return;
+      }}
+
+      const q = ALL_QUESTIONS[cbtIdx];
+      const chosen = cbtAnswers[q.id];
+
+      const optsHtml = q.opts.map((opt, idx) => `
+        <button type="button" class="opt-item ${{chosen === idx ? 'selected' : ''}}"
+          onclick="selectCbtOption(${{q.id}}, ${{idx}})">(${{LETTERS[idx]}}) ${{escapeHtml(opt)}}</button>
+      `).join("");
+
+      const palHtml = ALL_QUESTIONS.map((item, i) => {{
+        let cls = "pal-btn";
+        if (cbtReview[item.id]) cls += " review";
+        else if (cbtAnswers[item.id] !== undefined) cls += " answered";
+        if (i === cbtIdx) cls += " current";
+        return `<button type="button" class="${{cls}}" onclick="jumpCbt(${{i}})">${{i + 1}}</button>`;
+      }}).join("");
+
+      root.innerHTML = `
+        <div class="cbt-topbar">
+          <div>📝 Question ${{cbtIdx + 1}} of ${{ALL_QUESTIONS.length}}</div>
+          <div class="timer-pill">⏳ <span id="cbtTimerVal">${{formatTime(cbtSecondsLeft)}}</span></div>
+        </div>
+        <div class="cbt-grid">
+          <div class="card">
+            <div class="q-title">CBT EXAM MODE (Negative: -${{NEG_MARK}})</div>
+            <div class="q-text">${{escapeHtml(q.q)}}</div>
+            <div class="opt-list">${{optsHtml}}</div>
+            <div class="cbt-controls">
+              <div>
+                <button type="button" class="btn" onclick="prevCbt()">⬅️ Prev</button>
+                <button type="button" class="btn btn-primary" onclick="nextCbt()">Next ➡️</button>
+              </div>
+              <div>
+                <button type="button" class="btn btn-warn" onclick="toggleReview(${{q.id}})">🔖 ${{cbtReview[q.id] ? 'Unmark' : 'Mark Review'}}</button>
+                <button type="button" class="btn" onclick="clearCbtResponse(${{q.id}})">🧹 Clear</button>
+                <button type="button" class="btn btn-success" onclick="submitCbtExam()">✅ Submit Test</button>
+              </div>
+            </div>
+          </div>
+          <div class="card">
+            <div style="font-weight:800;font-size:13px;">Question Palette</div>
+            <div class="palette-grid">${{palHtml}}</div>
+            <div class="legend">
+              🟩 Answered &nbsp; 🟪 Marked for Review &nbsp; ⬜ Not Answered
+            </div>
+          </div>
+        </div>
+      `;
+    }}
+
+    function selectCbtOption(qId, optIdx) {{
+      cbtAnswers[qId] = optIdx;
+      renderCbtView();
+    }}
+
+    function clearCbtResponse(qId) {{
+      delete cbtAnswers[qId];
+      renderCbtView();
+    }}
+
+    function toggleReview(qId) {{
+      cbtReview[qId] = !cbtReview[qId];
+      renderCbtView();
+    }}
+
+    function jumpCbt(i) {{ cbtIdx = i; renderCbtView(); }}
+    function prevCbt() {{ if (cbtIdx > 0) {{ cbtIdx--; renderCbtView(); }} }}
+    function nextCbt() {{ if (cbtIdx < ALL_QUESTIONS.length - 1) {{ cbtIdx++; renderCbtView(); }} }}
+
+    function submitCbtExam() {{
+      cbtSubmitted = true;
+      if (cbtTimerInterval) clearInterval(cbtTimerInterval);
+
+      const wrongSet = new Set(getWrongIds());
+      ALL_QUESTIONS.forEach(q => {{
+        const chosen = cbtAnswers[q.id];
+        if (chosen === undefined || chosen !== q.ans) {{
+          wrongSet.add(q.id);
+        }} else {{
+          wrongSet.delete(q.id);
+        }}
+      }});
+      saveWrongIds(wrongSet);
+      renderCbtScorecard();
+    }}
+
+    function renderCbtScorecard() {{
+      let right = 0, wrong = 0, skipped = 0;
+      ALL_QUESTIONS.forEach(q => {{
+        const chosen = cbtAnswers[q.id];
+        if (chosen === undefined) skipped++;
+        else if (chosen === q.ans) right++;
+        else wrong++;
+      }});
+      const score = Math.round((right - (wrong * NEG_MARK)) * 100) / 100;
+
+      const reviewCards = ALL_QUESTIONS.map((q, idx) => {{
+        const chosen = cbtAnswers[q.id];
+        const statusTag = chosen === undefined ? "⏭️ Skipped" : (chosen === q.ans ? "✅ Correct" : "❌ Wrong");
+        const optsHtml = q.opts.map((opt, oIdx) => {{
+          let cls = "opt-item";
+          if (oIdx === q.ans) cls += " correct";
+          else if (chosen === oIdx && chosen !== q.ans) cls += " wrong";
+          return `<div class="${{cls}}">(${{LETTERS[oIdx]}}) ${{escapeHtml(opt)}}</div>`;
+        }}).join("");
+        return `
+          <div class="card">
+            <div class="q-title">Q${{idx + 1}} • ${{statusTag}}</div>
+            <div class="q-text">${{escapeHtml(q.q)}}</div>
+            <div class="opt-list">${{optsHtml}}</div>
+            <div class="exp-box show">
+              <div class="exp-ans">✅ Correct: (${{LETTERS[q.ans]}}) ${{escapeHtml(q.opts[q.ans])}}</div>
+              <div class="exp-body">💡 ${{escapeHtml(q.exp)}}</div>
+            </div>
+          </div>
+        `;
+      }}).join("");
+
+      document.getElementById("appRoot").innerHTML = `
+        <div class="score-summary">
+          <div style="font-size:16px;font-weight:800;">🏆 CBT Exam Scorecard</div>
+          <div class="score-grid">
+            <div class="stat-box"><div class="stat-val">${{score}}</div><div class="stat-lbl">Final Score</div></div>
+            <div class="stat-box"><div class="stat-val" style="color:#4ade80;">${{right}}</div><div class="stat-lbl">Correct</div></div>
+            <div class="stat-box"><div class="stat-val" style="color:#f87171;">${{wrong}}</div><div class="stat-lbl">Wrong</div></div>
+            <div class="stat-box"><div class="stat-val" style="color:#94a3b8;">${{skipped}}</div><div class="stat-lbl">Skipped</div></div>
+          </div>
+          <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary" onclick="restartCbt()">🔄 Re-attempt Full CBT</button>
+            <button type="button" class="btn btn-danger" onclick="switchMode('wrong')">🎯 Practice Wrong-Only Questions</button>
+          </div>
+        </div>
+        ${{reviewCards}}
+      `;
+    }}
+
+    function restartCbt() {{
+      cbtSubmitted = false;
+      cbtIdx = 0;
+      cbtAnswers = {{}};
+      cbtReview = {{}};
+      cbtSecondsLeft = ALL_QUESTIONS.length * TIMER_PER_Q;
+      renderCbtView();
+      startCbtTimer();
+    }}
+
+    // -------------------------------------------------------------------------
+    // MODE 2: PRACTICE MODE (Instant Feedback + Immediate Explanation Reveal)
+    // -------------------------------------------------------------------------
+    function renderPracticeList(qList, headingText) {{
+      const root = document.getElementById("appRoot");
+      const cards = qList.map((q, i) => `
+        <div class="card" id="pcard_${{q.id}}" data-done="false">
+          <div class="q-title">Question ${{i + 1}} (Original #${{q.id + 1}})</div>
+          <div class="q-text">${{escapeHtml(q.q)}}</div>
+          <div class="opt-list">
+            ${{q.opts.map((opt, oIdx) => `
+              <button type="button" class="opt-item" onclick="handlePracticeClick(${{q.id}}, ${{oIdx}}, false)">
+                (${{LETTERS[oIdx]}}) ${{escapeHtml(opt)}}
+              </button>
+            `).join("")}}
+          </div>
+          <div class="exp-box" id="pexp_${{q.id}}">
+            <div class="exp-ans">✅ सही उत्तर: (${{LETTERS[q.ans]}}) ${{escapeHtml(q.opts[q.ans])}}</div>
+            <div class="exp-body">💡 <strong>व्याख्या:</strong> ${{escapeHtml(q.exp)}}</div>
+          </div>
+        </div>
+      `).join("");
+
+      root.innerHTML = `
+        <div class="card" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+          <strong>📖 ${{headingText}}</strong>
+          <button type="button" class="btn btn-primary" onclick="revealAllPractice()">👁️ Show All Explanations</button>
+        </div>
+        ${{cards}}
+      `;
+    }}
+
+    function handlePracticeClick(qId, chosenIdx, isWrongRetestMode) {{
+      const card = document.getElementById(`pcard_${{qId}}`);
+      if (!card || card.dataset.done === "true") return;
+      card.dataset.done = "true";
+
+      const qObj = ALL_QUESTIONS.find(x => x.id === qId);
+      if (!qObj) return;
+
+      const btns = card.querySelectorAll(".opt-item");
+      btns.forEach((b, idx) => {{
+        if (idx === qObj.ans) b.classList.add("correct");
+        else if (idx === chosenIdx) b.classList.add("wrong");
+      }});
+
+      if (chosenIdx === qObj.ans) {{
+        if (isWrongRetestMode) removeMastered(qId);
+      }} else {{
+        recordWrong(qId);
+      }}
+
+      const expBox = document.getElementById(`pexp_${{qId}}`);
+      if (expBox) expBox.classList.add("show");
+    }}
+
+    function revealAllPractice() {{
+      ALL_QUESTIONS.forEach(q => {{
+        const card = document.getElementById(`pcard_${{q.id}}`);
+        if (!card) return;
+        card.querySelectorAll(".opt-item").forEach((b, idx) => {{
+          if (idx === q.ans) b.classList.add("correct");
+        }});
+        const expBox = document.getElementById(`pexp_${{q.id}}`);
+        if (expBox) expBox.classList.add("show");
+      }});
+    }}
+
+    // -------------------------------------------------------------------------
+    // MODE 3: WRONG-ONLY RETEST MODE (Drills Weak Questions Until Mastered)
+    // -------------------------------------------------------------------------
+    function renderWrongRetestView(weakQs) {{
+      const root = document.getElementById("appRoot");
+      if (!weakQs.length) {{
+        root.innerHTML = `
+          <div class="card" style="text-align:center;padding:32px;">
+            <div style="font-size:28px;">🎉</div>
+            <h3>कोई भी गलत या छूटा हुआ प्रश्न शेष नहीं है!</h3>
+            <p style="color:#475569;font-size:14px;">आपने सभी प्रश्नों को सफलतापूर्वक मास्टर कर लिया है। पहले CBT Exam या Practice Mode में प्रश्न हल करें।</p>
+            <button type="button" class="btn btn-primary" onclick="switchMode('cbt')">🖥️ Start CBT Exam</button>
+          </div>
+        `;
+        return;
+      }}
+
+      const cards = weakQs.map((q, i) => `
+        <div class="card" id="pcard_${{q.id}}" data-done="false">
+          <div class="q-title" style="color:#dc2626;">Weak Question ${{i + 1}} of ${{weakQs.length}} (Original #${{q.id + 1}})</div>
+          <div class="q-text">${{escapeHtml(q.q)}}</div>
+          <div class="opt-list">
+            ${{q.opts.map((opt, oIdx) => `
+              <button type="button" class="opt-item" onclick="handlePracticeClick(${{q.id}}, ${{oIdx}}, true)">
+                (${{LETTERS[oIdx]}}) ${{escapeHtml(opt)}}
+              </button>
+            `).join("")}}
+          </div>
+          <div class="exp-box" id="pexp_${{q.id}}">
+            <div class="exp-ans">✅ सही उत्तर: (${{LETTERS[q.ans]}}) ${{escapeHtml(q.opts[q.ans])}}</div>
+            <div class="exp-body">💡 <strong>व्याख्या:</strong> ${{escapeHtml(q.exp)}}</div>
+          </div>
+        </div>
+      `).join("");
+
+      root.innerHTML = `
+        <div class="card" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+          <div>
+            <strong>🔄 Wrong-Only Retest Mode (${{weakQs.length}} Weak Questions)</strong>
+            <div style="font-size:12px;color:#475569;">सही उत्तर देते ही प्रश्न Mastered सूची में चला जाएगा।</div>
+          </div>
+          <button type="button" class="btn btn-success" onclick="switchMode('wrong')">🔁 Refresh Remaining Weak Qs</button>
+        </div>
+        ${{cards}}
+      `;
+    }}
+
+    function escapeHtml(str) {{
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }}
+
+    // Initialize
+    updateWrongBadge();
+    switchMode("cbt");
+  </script>
+</body>
+</html>"""
+
+    safe_title = re.sub(r"[^A-Za-z0-9\u0900-\u097F_-]", "_", raw_title)[:45]
+    return full_html.encode("utf-8"), f"{safe_title}_Revision.html"
+
+
+# -----------------------------------------------------------------------------
+# 5. Interactive Telegram PDF Customization Studio (`/branding`, `/pdf_settings`, `/export_pdf`)
+# -----------------------------------------------------------------------------
+def _format_preset_dashboard(preset: Dict[str, Any], target_quiz_id: Optional[str] = None) -> str:
+    p = _hydrate_branding_defaults(preset)
+    wm_status = f"ON ✅ (Opacity: {int(float(p['watermark_opacity']) * 100)}%)" if p.get("watermark_enabled") else "OFF ❌"
+    wm_text = p.get("watermark_text") or "(Not Set)"
+    logo_status = "Uploaded ✅" if (p.get("logo_path") and os.path.exists(p["logo_path"])) else "None"
+    layout_name = LAYOUT_LABELS.get(p["layout_mode"], "Type 2: Explanation Just Below Answer")
+
+    lines = [
+        "🖨️ *CUSTOM PDF BRANDING & LAYOUT STUDIO*",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+    ]
+    if target_quiz_id:
+        lines.append(f"🎯 *Target Quiz ID:* `{target_quiz_id}`")
+    lines.extend(
+        [
+            f"🏛️ *Header Text:* {p.get('header_text') or '(None)'} (`{p['header_hex']}`)",
+            f"📌 *PDF Title:* {p.get('title_text') or '(Auto Quiz Title)'} (`{p['title_hex']}`)",
+            f"📝 *Subtitle:* {p.get('subtitle_text') or '(Auto Subject/Topic)'}",
+            f"📞 *Footer Text:* {p.get('footer_text') or '(Auto Date)'} (`{p['footer_hex']}`)",
+            f"💧 *Watermark:* {wm_status} — `{wm_text}` (`{p['watermark_hex']}`)",
+            f"✅ *Right Answer Highlight Color:* `{p['highlight_hex']}`",
+            f"🖼️ *Logo Image:* {logo_status}",
+            f"📐 *PDF Layout Type:* {layout_name}",
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            "नीचे दिए गए बटनों से लेआउट टाइप या किसी भी हिस्से का रंग (Hex / Swatch) चुनें:",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _pdf_studio_keyboard(preset: Dict[str, Any], has_target_quiz: bool) -> InlineKeyboardMarkup:
+    p = _hydrate_branding_defaults(preset)
+    wm_toggle_label = "💧 Watermark: ON ✅" if p.get("watermark_enabled") else "💧 Watermark: OFF ❌"
+    cur_layout = p["layout_mode"]
+
+    rows = [
+        [
+            InlineKeyboardButton("🏛️ Header Text", callback_data="pdfui:edit_header"),
+            InlineKeyboardButton("🎨 Header Color", callback_data="pdfui:pickcolor:header_hex"),
+        ],
+        [
+            InlineKeyboardButton("📌 Title Text", callback_data="pdfui:edit_title"),
+            InlineKeyboardButton("🎨 Title Color", callback_data="pdfui:pickcolor:title_hex"),
+        ],
+        [
+            InlineKeyboardButton("📞 Footer Text", callback_data="pdfui:edit_footer"),
+            InlineKeyboardButton("🎨 Footer Color", callback_data="pdfui:pickcolor:footer_hex"),
+        ],
+        [
+            InlineKeyboardButton("💧 Watermark Text", callback_data="pdfui:edit_wm_text"),
+            InlineKeyboardButton("🎨 WM Tint & Opacity", callback_data="pdfui:pickcolor:watermark_hex"),
+        ],
+        [
+            InlineKeyboardButton(wm_toggle_label, callback_data="pdfui:toggle_wm"),
+            InlineKeyboardButton("🖼️ Upload Logo", callback_data="pdfui:edit_logo"),
+        ],
+        [
+            InlineKeyboardButton("✅ Answer Highlight Color", callback_data="pdfui:pickcolor:highlight_hex"),
+        ],
+        [
+            InlineKeyboardButton(
+                f"{'🔘' if cur_layout == 'type_1' else '⚪'} Type 1: Answer Highlight Only",
+                callback_data="pdfui:layout:type_1",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                f"{'🔘' if cur_layout == 'type_2' else '⚪'} Type 2: Explanation Below Answer",
+                callback_data="pdfui:layout:type_2",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                f"{'🔘' if cur_layout == 'type_3' else '⚪'} Type 3: Test Series (Key at End)",
+                callback_data="pdfui:layout:type_3",
+            )
+        ],
+    ]
+
+    if has_target_quiz:
+        rows.append([InlineKeyboardButton("📥 GENERATE & DOWNLOAD PDF NOW", callback_data="pdfui:generate_now")])
+    rows.append([InlineKeyboardButton("✅ Save & Close", callback_data="pdfui:close")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _color_picker_keyboard(target_key: str) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("🔵 Royal Blue (#1E3A8A)", callback_data=f"pdfui:sethex:{target_key}:#1E3A8A"),
+            InlineKeyboardButton("🟢 Emerald (#16A34A)", callback_data=f"pdfui:sethex:{target_key}:#16A34A"),
+        ],
+        [
+            InlineKeyboardButton("🟠 Amber (#D97706)", callback_data=f"pdfui:sethex:{target_key}:#D97706"),
+            InlineKeyboardButton("🔴 Crimson (#DC2626)", callback_data=f"pdfui:sethex:{target_key}:#DC2626"),
+        ],
+        [
+            InlineKeyboardButton("🟣 Purple (#7C3AED)", callback_data=f"pdfui:sethex:{target_key}:#7C3AED"),
+            InlineKeyboardButton("⬛ Slate (#0F172A)", callback_data=f"pdfui:sethex:{target_key}:#0F172A"),
+        ],
+    ]
+    if target_key == "watermark_hex":
+        rows.append(
+            [
+                InlineKeyboardButton("Opacity 6%", callback_data="pdfui:wmop:0.06"),
+                InlineKeyboardButton("Opacity 10%", callback_data="pdfui:wmop:0.10"),
+                InlineKeyboardButton("Opacity 18%", callback_data="pdfui:wmop:0.18"),
+            ]
+        )
+    rows.append([InlineKeyboardButton("🔙 Back to PDF Studio", callback_data="pdfui:back_menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+@operator_only
+async def pdf_settings_entry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message:
+        return ConversationHandler.END
+
+    target_quiz_id: Optional[str] = None
+    if context.args and len(context.args) >= 1:
+        candidate = context.args[0].strip()
+        quiz_doc = await db.get_quiz(candidate)
+        if not quiz_doc:
+            await message.reply_text(f"❌ Quiz ID `{candidate}` नहीं मिला।", parse_mode="Markdown")
+            return ConversationHandler.END
+        target_quiz_id = candidate
+
+    preset = _hydrate_branding_defaults(await db.get_pdf_preset(user.id))
+    context.user_data["pdf_preset_draft"] = preset
+    context.user_data["pdf_target_quiz_id"] = target_quiz_id
+
+    await message.reply_text(
+        _format_preset_dashboard(preset, target_quiz_id),
+        parse_mode="Markdown",
+        reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
+    )
+    return PDF_STATE_MENU
+
+
+async def handle_pdf_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not user:
+        return ConversationHandler.END
+
+    data = query.data or ""
+    preset = _hydrate_branding_defaults(
+        context.user_data.get("pdf_preset_draft") or await db.get_pdf_preset(user.id)
+    )
+    context.user_data["pdf_preset_draft"] = preset
+    target_quiz_id = context.user_data.get("pdf_target_quiz_id")
+
+    if data == "pdfui:close":
+        await db.save_pdf_preset(user.id, preset)
+        await query.answer("✅ PDF Branding & Layout Saved!")
+        await query.edit_message_text("✅ आपकी PDF ब्रांडिंग और लेआउट सेटिंग्स सुरक्षित कर ली गई हैं।")
+        return ConversationHandler.END
+
+    if data == "pdfui:toggle_wm":
+        preset["watermark_enabled"] = not bool(preset.get("watermark_enabled", False))
+        await db.save_pdf_preset(user.id, preset)
+        await query.answer(f"Watermark {'ON' if preset['watermark_enabled'] else 'OFF'}")
+        await query.edit_message_text(
+            _format_preset_dashboard(preset, target_quiz_id),
+            parse_mode="Markdown",
+            reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
+        )
+        return PDF_STATE_MENU
+
+    if data.startswith("pdfui:layout:"):
+        preset["layout_mode"] = data.split(":")[-1]
+        await db.save_pdf_preset(user.id, preset)
+        await query.answer("📐 PDF Layout Type Updated!")
+        await query.edit_message_text(
+            _format_preset_dashboard(preset, target_quiz_id),
+            parse_mode="Markdown",
+            reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
+        )
+        return PDF_STATE_MENU
+
+    if data.startswith("pdfui:pickcolor:"):
+        target_key = data.split(":")[-1]
+        context.user_data["pdf_color_target"] = target_key
+        label = COLOR_TARGET_LABELS.get(target_key, target_key)
+        await query.answer()
+        await query.edit_message_text(
+            f"🎨 *{label}*\n\n"
+            "नीचे दिए गए प्रीसेट रंग चुनें या चैट में कोई भी 6-अंकों का Hex कोड टाइप करें (जैसे `#1E3A8A`, `#D97706`, `#16A34A`):",
+            parse_mode="Markdown",
+            reply_markup=_color_picker_keyboard(target_key),
+        )
+        return PDF_STATE_EDIT_COLOR
+
+    if data.startswith("pdfui:sethex:"):
+        parts = data.split(":")
+        if len(parts) == 4:
+            _, _, target_key, hex_code = parts
+            preset[target_key] = hex_code
+            await db.save_pdf_preset(user.id, preset)
+            await query.answer(f"🎨 Color set to {hex_code}")
+        else:
+            await query.answer()
+        await query.edit_message_text(
+            _format_preset_dashboard(preset, target_quiz_id),
+            parse_mode="Markdown",
+            reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
+        )
+        return PDF_STATE_MENU
+
+    if data.startswith("pdfui:wmop:"):
+        op_val = float(data.split(":")[-1])
+        preset["watermark_opacity"] = op_val
+        await db.save_pdf_preset(user.id, preset)
+        await query.answer(f"💧 Watermark opacity: {int(op_val * 100)}%")
+        await query.edit_message_text(
+            _format_preset_dashboard(preset, target_quiz_id),
+            parse_mode="Markdown",
+            reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
+        )
+        return PDF_STATE_MENU
+
+    if data == "pdfui:back_menu":
+        await query.answer()
+        await query.edit_message_text(
+            _format_preset_dashboard(preset, target_quiz_id),
+            parse_mode="Markdown",
+            reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
+        )
+        return PDF_STATE_MENU
+
+    if data == "pdfui:edit_header":
+        await query.answer()
+        await query.edit_message_text("🏛️ *Enter Header Text*\nसंस्थान का नाम/पता लिखें (हटाने के लिए `clear` लिखें):", parse_mode="Markdown")
+        return PDF_STATE_EDIT_HEADER
+
+    if data == "pdfui:edit_title":
+        await query.answer()
+        await query.edit_message_text("📌 *Enter PDF Title*\nमुख्य शीर्षक लिखें (डिफ़ॉल्ट के लिए `auto` लिखें):", parse_mode="Markdown")
+        return PDF_STATE_EDIT_TITLE
+
+    if data == "pdfui:edit_subtitle":
+        await query.answer()
+        await query.edit_message_text("📝 *Enter PDF Subtitle*\nसबटाइटल लिखें (डिफ़ॉल्ट के लिए `auto` लिखें):", parse_mode="Markdown")
+        return PDF_STATE_EDIT_SUBTITLE
+
+    if data == "pdfui:edit_footer":
+        await query.answer()
+        await query.edit_message_text("📞 *Enter Footer / Contact Info*\nसंपर्क नंबर/पता लिखें (डिफ़ॉल्ट के लिए `clear` लिखें):", parse_mode="Markdown")
+        return PDF_STATE_EDIT_FOOTER
+
+    if data == "pdfui:edit_wm_text":
+        await query.answer()
+        await query.edit_message_text("💧 *Enter Diagonal Watermark Text*\nवॉटरमार्क टेक्स्ट लिखें:", parse_mode="Markdown")
+        return PDF_STATE_EDIT_WATERMARK
+
+    if data == "pdfui:edit_logo":
+        await query.answer()
+        await query.edit_message_text("🖼️ *Upload Institute / Brand Logo*\nPNG या JPG लोगो भेजें (हटाने के लिए `clear` लिखें):", parse_mode="Markdown")
+        return PDF_STATE_EDIT_LOGO
+
+    if data == "pdfui:generate_now":
+        if not target_quiz_id:
+            await query.answer("⚠️ कोई Target Quiz ID नहीं चुनी गई है।", show_alert=True)
+            return PDF_STATE_MENU
+
+        await query.answer("⏳ Generating PDF...")
+        await db.save_pdf_preset(user.id, preset)
+        await query.edit_message_text(f"⏳ Building customized PDF for `{target_quiz_id}`...", parse_mode="Markdown")
+
+        try:
+            pdf_bytes, filename, count = await generate_custom_pdf(
+                quiz_id=target_quiz_id,
+                operator_id=user.id,
+                override_preset=preset,
+            )
+            await query.message.reply_document(
+                document=io.BytesIO(pdf_bytes),
+                filename=filename,
+                caption=f"📄 *{filename}* | ❓ Questions: {count}",
+                parse_mode="Markdown",
+            )
+        except Exception as exc:
+            await query.message.reply_text(f"❌ PDF generation error: {exc}")
+
+        return ConversationHandler.END
+
+    return PDF_STATE_MENU
+
+
+async def _return_to_pdf_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user = update.effective_user
+    preset = _hydrate_branding_defaults(context.user_data["pdf_preset_draft"])
+    context.user_data["pdf_preset_draft"] = preset
+    target_quiz_id = context.user_data.get("pdf_target_quiz_id")
+    await db.save_pdf_preset(user.id, preset)
+
+    await update.effective_message.reply_text(
+        _format_preset_dashboard(preset, target_quiz_id),
+        parse_mode="Markdown",
+        reply_markup=_pdf_studio_keyboard(preset, has_target_quiz=bool(target_quiz_id)),
+    )
+    return PDF_STATE_MENU
+
+
+async def handle_pdf_edit_header(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    val = (update.effective_message.text or "").strip()
+    context.user_data["pdf_preset_draft"]["header_text"] = "" if val.lower() == "clear" else val
+    return await _return_to_pdf_menu(update, context)
+
+
+async def handle_pdf_edit_title(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    val = (update.effective_message.text or "").strip()
+    context.user_data["pdf_preset_draft"]["title_text"] = "" if val.lower() == "auto" else val
+    return await _return_to_pdf_menu(update, context)
+
+
+async def handle_pdf_edit_subtitle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    val = (update.effective_message.text or "").strip()
+    context.user_data["pdf_preset_draft"]["subtitle_text"] = "" if val.lower() == "auto" else val
+    return await _return_to_pdf_menu(update, context)
+
+
+async def handle_pdf_edit_footer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    val = (update.effective_message.text or "").strip()
+    context.user_data["pdf_preset_draft"]["footer_text"] = "" if val.lower() == "clear" else val
+    return await _return_to_pdf_menu(update, context)
+
+
+async def handle_pdf_edit_watermark(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    val = (update.effective_message.text or "").strip()
+    if val.lower() == "clear":
+        context.user_data["pdf_preset_draft"]["watermark_text"] = ""
+        context.user_data["pdf_preset_draft"]["watermark_enabled"] = False
+    else:
+        context.user_data["pdf_preset_draft"]["watermark_text"] = val
+        context.user_data["pdf_preset_draft"]["watermark_enabled"] = True
+    return await _return_to_pdf_menu(update, context)
+
+
+async def handle_pdf_edit_color_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    raw = (update.effective_message.text or "").strip()
+    cleaned = raw if raw.startswith("#") else f"#{raw}"
+    if not re.match(r"^#[0-9A-Fa-f]{6}$", cleaned):
+        await update.effective_message.reply_text("⚠️ कृपया सही 6-अंकों का Hex Color कोड लिखें (जैसे `#1E3A8A` या `#16A34A`)।")
+        return PDF_STATE_EDIT_COLOR
+    target_key = context.user_data.get("pdf_color_target", "highlight_hex")
+    context.user_data["pdf_preset_draft"][target_key] = cleaned.upper()
+    return await _return_to_pdf_menu(update, context)
+
+
+async def handle_pdf_edit_logo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return PDF_STATE_EDIT_LOGO
+
+    if message.text and message.text.strip().lower() == "clear":
+        context.user_data["pdf_preset_draft"]["logo_path"] = ""
+        return await _return_to_pdf_menu(update, context)
+
+    try:
+        from admin_panel import save_persistent_logo_for_user
+
+        if message.photo:
+            tg_file = await message.photo[-1].get_file()
+        elif message.document and (message.document.mime_type or "").startswith("image/"):
+            tg_file = await message.document.get_file()
+        else:
+            await message.reply_text("⚠️ कृपया PNG/JPG इमेज भेजें या `clear` लिखें।", parse_mode="Markdown")
+            return PDF_STATE_EDIT_LOGO
+
+        buf = io.BytesIO()
+        await tg_file.download_to_memory(out=buf)
+        saved_path = await save_persistent_logo_for_user(user.id, buf.getvalue())
+        buf.close()
+
+        context.user_data["pdf_preset_draft"]["logo_path"] = saved_path
+        return await _return_to_pdf_menu(update, context)
+    except Exception as exc:
+        await message.reply_text(f"❌ Logo upload error: {exc}")
+        return PDF_STATE_EDIT_LOGO
+
+
+async def cancel_pdf_studio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if update.effective_message:
+        await update.effective_message.reply_text("❌ PDF customization cancelled.")
+    return ConversationHandler.END
+
+
+def build_pdf_studio_handler() -> ConversationHandler:
+    return ConversationHandler(
+        entry_points=[
+            CommandHandler("pdf_settings", pdf_settings_entry),
+            CommandHandler("export_pdf", pdf_settings_entry),
+        ],
+        states={
+            PDF_STATE_MENU: [CallbackQueryHandler(handle_pdf_menu_callback, pattern=r"^pdfui:")],
+            PDF_STATE_EDIT_HEADER: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_header)],
+            PDF_STATE_EDIT_TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_title)],
+            PDF_STATE_EDIT_SUBTITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_subtitle)],
+            PDF_STATE_EDIT_FOOTER: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_footer)],
+            PDF_STATE_EDIT_WATERMARK: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_watermark)],
+            PDF_STATE_EDIT_COLOR: [
+                CallbackQueryHandler(handle_pdf_menu_callback, pattern=r"^pdfui:"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_pdf_edit_color_text),
+            ],
+            PDF_STATE_EDIT_LOGO: [
+                MessageHandler(
+                    filters.PHOTO | filters.Document.IMAGE | (filters.TEXT & ~filters.COMMAND),
+                    handle_pdf_edit_logo,
+                ),
+            ],
+        },
+        fallbacks=[CommandHandler("cancel", cancel_pdf_studio)],
+        name="pdf_branding_studio",
+        persistent=False,
+        allow_reentry=True,
+    )
+
+
+def register_generator_handlers(application: Application) -> None:
+    application.add_handler(build_pdf_studio_handler(), group=0)
