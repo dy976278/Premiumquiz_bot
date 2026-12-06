@@ -5,9 +5,10 @@ Supports:
   1. Bulk Copy-Paste Raw Text (1 to 100+ MCQs)
   2. CSV (.csv) & Excel (.xlsx)
   3. PDF File (<20MB direct upload) & Google Drive Public Link (20MB–200MB+)
-     - Uses `pdf_parser.parse_pdf_file` (100% local 2-column PyMuPDF + OCR + State-Machine parser)
-     - Keeps user in `WAITING_PDF` state on 0 MCQs or error and always displays the exact
-       diagnostic line `(Reason: Extracted {char_count} chars across {page_count} pages | ...)`
+     - Uses `pdf_parser.parse_pdf_file` (100% local 2-column PyMuPDF + isolated subprocess RapidOCR
+       + State-Machine parser)
+     - Keeps user in `WAITING_PDF` state on 0 MCQs or error and always replies with the exact
+       diagnostic Reason line
   4. Photo / Screenshot OCR
   5. AI Topic / Exam Generator
   6. Interactive Custom Branded Explanation PDF Setup during Quiz Creation
@@ -368,7 +369,7 @@ async def handle_source_selection(update: Update, context: ContextTypes.DEFAULT_
     if choice == "src_pdf":
         await query.edit_message_text(
             "📄 *Upload PDF or Send Google Drive Link*\n\n"
-            "• **20MB से छोटी PDF:** सीधे यहाँ Document के रूप में अपलोड करें (सिंगल-कॉलम और 2-कॉलम घटना चक्र / यूथ बुक दोनों समर्थित)।\n"
+            "• **20MB से छोटी PDF:** सीधे यहाँ Document के रूप में अपलोड करें (सिंगल-कॉलम, 2-कॉलम घटना चक्र / यूथ बुक और लेगेसी फ़ॉन्ट PDF समर्थित)।\n"
             "• **20MB से 200MB+ PDF:** Google Drive का Public Share Link पेस्ट करें।\n\n"
             "👇 PDF फ़ाइल या Google Drive लिंक भेजें:",
             parse_mode="Markdown",
@@ -407,7 +408,6 @@ async def handle_raw_text_input(update: Update, context: ContextTypes.DEFAULT_TY
     raw_text = message.text.strip()
     status_msg = await message.reply_text("⏳ प्रश्नों को पार्स किया जा रहा है...")
 
-    # Try local state-machine parser first so raw text works offline too
     all_mcqs = parse_mcqs_with_regex(raw_text)
 
     if not all_mcqs:
@@ -479,7 +479,7 @@ async def handle_spreadsheet_input(update: Update, context: ContextTypes.DEFAULT
 
 
 # -----------------------------------------------------------------------------
-# Source 3: Bulletproof PDF Handler with Detailed Diagnostic Reason
+# Source 3: Crash-Proof PDF Handler with Isolated OCR Subprocess & Exact Reason
 # -----------------------------------------------------------------------------
 async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     message = update.effective_message
@@ -499,14 +499,14 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
             if "pdf" not in mime and not fname.endswith(".pdf"):
                 await status_msg.edit_text(
                     "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n"
-                    "(Reason: Extracted 0 chars across 0 pages | Local blocks found: 0 | Error/Note: Uploaded file is not a PDF)"
+                    "(Reason: Pages=0 | ExtractedChars=0 | OCR_Text_Sample=EMPTY | Error=Uploaded file is not a PDF)"
                 )
                 return WAITING_PDF
 
             if doc.file_size and doc.file_size > MAX_DIRECT_FILE_BYTES:
                 await status_msg.edit_text(
                     "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n"
-                    "(Reason: Extracted 0 chars across 0 pages | Local blocks found: 0 | Error/Note: File >20MB — upload to Google Drive and share public link)"
+                    "(Reason: Pages=0 | ExtractedChars=0 | OCR_Text_Sample=EMPTY | Error=File >20MB — upload to Google Drive and share public link)"
                 )
                 return WAITING_PDF
 
@@ -524,7 +524,7 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
         else:
             await status_msg.edit_text(
                 "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n"
-                "(Reason: Extracted 0 chars across 0 pages | Local blocks found: 0 | Error/Note: Please send a PDF document or Google Drive link)"
+                "(Reason: Pages=0 | ExtractedChars=0 | OCR_Text_Sample=EMPTY | Error=Please send a PDF document or Google Drive link)"
             )
             return WAITING_PDF
 
@@ -532,7 +532,11 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
 
         if not questions:
             base_msg = "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।"
-            full_msg = f"{base_msg}\n{diag_reason}" if diag_reason else base_msg
+            full_msg = (
+                f"{base_msg}\n{diag_reason}"
+                if diag_reason
+                else f"{base_msg}\n(Reason: Pages=0 | ExtractedChars=0 | OCR_Text_Sample=EMPTY | Error=No valid MCQs found)"
+            )
             await status_msg.edit_text(full_msg)
             return WAITING_PDF
 
@@ -545,7 +549,10 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
 
     except Exception as exc:
         logger.exception("PDF extraction exception in handle_pdf_or_link_input:")
-        diag = f"(Reason: Extracted 0 chars across 0 pages | Local blocks found: 0 | Error/Note: {type(exc).__name__}: {str(exc)[:110]})"
+        diag = (
+            f"(Reason: Pages=0 | ExtractedChars=0 | OCR_Text_Sample=EMPTY | "
+            f"Error={type(exc).__name__}: {str(exc)[:110]})"
+        )
         await status_msg.edit_text(
             f"⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n{diag}"
         )
