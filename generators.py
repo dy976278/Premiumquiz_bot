@@ -3,18 +3,6 @@
 Visual Scorecard, Top-3 Winner Certificates, Granular Hex-Branded Custom PDF Generator,
 Interactive `/branding` Studio (`brand_*` callbacks + `/color-picker` WebApp data),
 and 3-Mode Self-Contained Offline HTML WebApp Generator (`generators.py`).
-
-Explanation PDF Quality Fixes:
-  1. Enables Devanagari HarfBuzz text shaping via `self.set_text_shaping(True)` (inside
-     `try...except AttributeError: pass`) immediately after loading Devanagari fonts so Hindi
-     matras (`ि`, `ी`, `ु`, `ू`, conjuncts) render accurately.
-  2. Sanitizes garbled / legacy KrutiDev/Chanakya junk glyphs (`LXZ`, `B13हि`, `रउिम्र`,
-     `हृष`, `शंL`, `षC3`, or high ratios of stray non-Devanagari/non-Latin junk symbols)
-     before rendering `question`, `options`, `explanation`, `subject`, or `topic` into PDFs,
-     falling back cleanly to `"General Studies"` / `"Practice Quiz"` when `subject` or `topic`
-     is corrupted gibberish.
-  3. Cleans excessive whitespace/line-wrapping artifacts so long Hindi/English explanations wrap
-     neatly within page margins without cell overflow or overlap.
 """
 
 import asyncio
@@ -120,7 +108,7 @@ COLOR_TARGET_LABELS: Dict[str, str] = {
 
 # Known garbled / legacy-font junk tokens & mixed ASCII-Devanagari glyph artifacts
 _KNOWN_JUNK_TOKENS_RE = re.compile(
-    r"(?i)\b(?:LXZ|B13हि|रउिम्र|हृष|शंL|षC3|GgJ|PdfXpert|PdfTaskari)\b"
+    r"(?i)\b(?:LXZ|B13हि|रउिम्र|हृष|शंL|षC3|GgJ|RNइ|इस्त्|षीभा|त्लई|सथ|PdfXpert|PdfTaskari)\b"
 )
 _MIXED_SCRIPT_JUNK_RE = re.compile(
     r"(?:[A-Za-z]{1,4}[\u0900-\u097F]{1,4}|[\u0900-\u097F]{1,4}[A-Za-z]{1,4})"
@@ -135,10 +123,16 @@ def _is_garbled_token(token: str) -> bool:
         return False
     if _KNOWN_JUNK_TOKENS_RE.search(t) or _STRAY_JUNK_SYMBOLS_RE.search(t):
         return True
-    # Reject short mixed Latin+Devanagari fragments like "शंL", "षC3", "GgJ"
+    has_ascii_alpha = bool(re.search(r"[A-Za-z]", t))
+    has_deva = bool(re.search(r"[\u0900-\u097F]", t))
+    if has_ascii_alpha and has_deva:
+        return True
     if len(t) <= 6 and _MIXED_SCRIPT_JUNK_RE.search(t):
         return True
-    # Reject tokens with excessive non-letter, non-digit, non-standard-punctuation characters
+    if re.fullmatch(r"[A-Z]{2,5}", t):
+        return True
+    if t.count("/") >= 1 and len(t) <= 10:
+        return True
     valid_chars = sum(
         1
         for ch in t
@@ -157,7 +151,7 @@ def sanitize_pdf_text(raw_text: Any, fallback: str = "") -> str:
     """
     Sanitize `question`, `options`, `explanation`, `subject`, or `topic` before PDF rendering:
       - Removes control characters and stray legacy font symbols
-      - Strips or cleans garbled tokens/fragments (`LXZ`, `B13हि`, `रउिम्र`, `हृष`, `शंL`, `षC3`, etc.)
+      - Strips or cleans garbled tokens/fragments (`LXZ`, `B13हि`, `रउिम्र`, `हृष`, `शंL`, `षC3`, `RNइ`, etc.)
       - Collapses excess whitespace cleanly for smooth wrapping within PDF margins
     """
     if raw_text is None:
@@ -180,8 +174,7 @@ def sanitize_pdf_text(raw_text: Any, fallback: str = "") -> str:
             else:
                 kept_tokens.append(tok)
 
-        # If more than half of a short/medium line is garbled gibberish, drop the noisy line
-        if tokens and (garbled_count / float(len(tokens))) > 0.5 and len(tokens) <= 12:
+        if len(tokens) >= 3 and (garbled_count / float(len(tokens))) > 0.45:
             continue
 
         joined = re.sub(r"\s{2,}", " ", " ".join(kept_tokens)).strip()
@@ -199,7 +192,6 @@ def _sanitize_meta_field(raw_val: Any, fallback_label: str) -> str:
     cleaned = sanitize_pdf_text(raw_val, fallback="")
     if not cleaned:
         return fallback_label
-    # Ensure at least 2 real letters/Devanagari characters exist; otherwise treat as junk
     meaningful = re.findall(r"[A-Za-z\u0900-\u097F]", cleaned)
     if len(meaningful) < 2:
         return fallback_label
@@ -571,6 +563,7 @@ class CustomQuizPDF(FPDF):
         page_center_x = 105.0
         page_center_y = 152.0
 
+        # 1. Large Center Logo Watermark (~82mm / ~235px wide)
         if has_logo:
             logo_opacity = max(0.12, min(0.18, self.wm_opacity))
             wm_w, wm_h = _get_logo_aspect_dimensions(logo_path, target_width_mm=82.0)
@@ -582,6 +575,7 @@ class CustomQuizPDF(FPDF):
             except Exception as logo_err:
                 logger.warning("Could not render center logo watermark: %s", logo_err)
 
+        # 2. Darker, Larger Diagonal (45°) Text Watermark (54pt Bold)
         if has_text_wm:
             text_opacity = max(0.15, min(0.24, self.wm_opacity + 0.04))
             self.set_font(self.primary_font, style="B", size=54)
@@ -605,7 +599,9 @@ class CustomQuizPDF(FPDF):
         banner_w = 186.0
         banner_top = 8.0
 
-        raw_fallback_title = sanitize_pdf_text(self.quiz_meta.get("title", "Smart Quiz & Study Notes"), "Smart Quiz & Study Notes")
+        raw_fallback_title = sanitize_pdf_text(
+            self.quiz_meta.get("title", "Smart Quiz & Study Notes"), "Smart Quiz & Study Notes"
+        )
         display_header = header_text or raw_fallback_title
         soft_header_fill = _lighten_rgb(self.header_rgb, 0.90)
 
@@ -709,6 +705,11 @@ def _build_pdf_bytes_sync(
     sanitized_meta["topic"] = _sanitize_meta_field(quiz_doc.get("topic"), "Practice Quiz")
 
     pdf = CustomQuizPDF(preset=hydrated, quiz_meta=sanitized_meta)
+    try:
+        pdf.set_text_shaping(True)
+    except AttributeError:
+        pass
+
     pdf.alias_nb_pages()
     pdf.add_page()
 
@@ -858,7 +859,7 @@ async def generate_custom_pdf(
     base_preset = _hydrate_branding_defaults(base_preset)
 
     selected_questions = all_questions
-    safe_title = re.sub(r"[^A-Za-z0-9\u0900-\u097F_-]", "_", str(quiz_doc.get("title") or quiz_id))[:40]
+    safe_title = re.sub(r"[^A-Za-z0-9\u0900-\u097F_-]", "_", sanitize_pdf_text(quiz_doc.get("title") or quiz_id, quiz_id))[:40]
     filename_suffix = "Explanation_Notes"
 
     if user_wrong_only and user_id is not None:
@@ -869,7 +870,7 @@ async def generate_custom_pdf(
         if not selected_questions:
             raise ValueError("No matching revision questions found.")
         base_preset = dict(base_preset)
-        base_preset["title_text"] = f"Personal Wrong-Only Revision — {quiz_doc.get('title', quiz_id)}"
+        base_preset["title_text"] = f"Personal Wrong-Only Revision — {sanitize_pdf_text(quiz_doc.get('title', quiz_id), quiz_id)}"
         base_preset["layout_mode"] = "type_2"
         filename_suffix = f"Wrong_Only_Revision_{user_id}"
 
