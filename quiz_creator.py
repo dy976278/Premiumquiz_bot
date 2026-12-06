@@ -5,13 +5,12 @@ Supports:
   1. Bulk Copy-Paste Raw Text (1 to 100+ MCQs)
   2. CSV (.csv) & Excel (.xlsx)
   3. PDF File (<20MB direct upload) & Google Drive Public Link (20MB–200MB+)
-     - Uses `pdf_parser.parse_pdf_file` (100% local 2-column PyMuPDF + isolated subprocess RapidOCR
-       + State-Machine parser)
-     - Keeps user in `WAITING_PDF` state on 0 MCQs or error and always replies with the exact
-       diagnostic Reason line
+     - Uses `pdf_parser.parse_pdf_file` untouched
+     - Keeps user in `WAITING_PDF` state on 0 MCQs or error with exact diagnostic Reason
   4. Photo / Screenshot OCR
   5. AI Topic / Exam Generator
-  6. Interactive Custom Branded Explanation PDF Setup during Quiz Creation
+  6. Pre-Save PDF Layout Type Selector (Type 1 / Type 2 / Type 3) + Granular Hex Color
+     & Branding Customization (Header, Title, Watermark, Footer, Highlight Color)
 """
 
 import asyncio
@@ -44,6 +43,7 @@ from telegram.ext import (
 from auth import is_authorized, operator_only
 from config import config
 from database import db
+from generators import LAYOUT_LABELS, _hydrate_branding_defaults
 from pdf_parser import (
     FALLBACK_GEMINI_MODEL,
     PRIMARY_GEMINI_MODEL,
@@ -78,12 +78,13 @@ MAX_DIRECT_FILE_BYTES = 20 * 1024 * 1024  # 20 MB Telegram Bot API limit
     STATE_CUSTOM_NEGATIVE,
     STATE_CUSTOM_SHUFFLE_Q,
     STATE_CUSTOM_SHUFFLE_OPT,
+    STATE_CUSTOM_PDF_LAYOUT,
     STATE_CUSTOM_PDF_CHOICE,
     STATE_CUSTOM_PDF_HEADER,
-    STATE_CUSTOM_PDF_SUBTITLE,
     STATE_CUSTOM_PDF_WATERMARK,
     STATE_CUSTOM_PDF_FOOTER,
-) = range(24)
+    STATE_CUSTOM_PDF_COLORS,
+) = range(25)
 
 STATE_AWAIT_PDF_OR_LINK = WAITING_PDF
 
@@ -369,7 +370,7 @@ async def handle_source_selection(update: Update, context: ContextTypes.DEFAULT_
     if choice == "src_pdf":
         await query.edit_message_text(
             "📄 *Upload PDF or Send Google Drive Link*\n\n"
-            "• **20MB से छोटी PDF:** सीधे यहाँ Document के रूप में अपलोड करें (सिंगल-कॉलम, 2-कॉलम घटना चक्र / यूथ बुक और लेगेसी फ़ॉन्ट PDF समर्थित)।\n"
+            "• **20MB से छोटी PDF:** सीधे यहाँ Document के रूप में अपलोड करें।\n"
             "• **20MB से 200MB+ PDF:** Google Drive का Public Share Link पेस्ट करें।\n\n"
             "👇 PDF फ़ाइल या Google Drive लिंक भेजें:",
             parse_mode="Markdown",
@@ -398,7 +399,7 @@ async def handle_source_selection(update: Update, context: ContextTypes.DEFAULT_
 
 
 # -----------------------------------------------------------------------------
-# Source 1: Raw Text Handler (Local Regex First, AI Fallback)
+# Source 1: Raw Text Handler
 # -----------------------------------------------------------------------------
 async def handle_raw_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     message = update.effective_message
@@ -479,7 +480,7 @@ async def handle_spreadsheet_input(update: Update, context: ContextTypes.DEFAULT
 
 
 # -----------------------------------------------------------------------------
-# Source 3: Crash-Proof PDF Handler with Isolated OCR Subprocess & Exact Reason
+# Source 3: PDF Handler (Calls `pdf_parser.parse_pdf_file` Untouched)
 # -----------------------------------------------------------------------------
 async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     message = update.effective_message
@@ -499,14 +500,14 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
             if "pdf" not in mime and not fname.endswith(".pdf"):
                 await status_msg.edit_text(
                     "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n"
-                    "(Reason: Pages=0 | ExtractedChars=0 | OCR_Text_Sample=EMPTY | Error=Uploaded file is not a PDF)"
+                    "(Reason: Pages=0 | ExtractedChars=0 | Error=Uploaded file is not a PDF | Sample=EMPTY)"
                 )
                 return WAITING_PDF
 
             if doc.file_size and doc.file_size > MAX_DIRECT_FILE_BYTES:
                 await status_msg.edit_text(
                     "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n"
-                    "(Reason: Pages=0 | ExtractedChars=0 | OCR_Text_Sample=EMPTY | Error=File >20MB — upload to Google Drive and share public link)"
+                    "(Reason: Pages=0 | ExtractedChars=0 | Error=File >20MB — upload to Google Drive and share public link | Sample=EMPTY)"
                 )
                 return WAITING_PDF
 
@@ -524,7 +525,7 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
         else:
             await status_msg.edit_text(
                 "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n"
-                "(Reason: Pages=0 | ExtractedChars=0 | OCR_Text_Sample=EMPTY | Error=Please send a PDF document or Google Drive link)"
+                "(Reason: Pages=0 | ExtractedChars=0 | Error=Please send a PDF document or Google Drive link | Sample=EMPTY)"
             )
             return WAITING_PDF
 
@@ -532,11 +533,7 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
 
         if not questions:
             base_msg = "⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।"
-            full_msg = (
-                f"{base_msg}\n{diag_reason}"
-                if diag_reason
-                else f"{base_msg}\n(Reason: Pages=0 | ExtractedChars=0 | OCR_Text_Sample=EMPTY | Error=No valid MCQs found)"
-            )
+            full_msg = f"{base_msg}\n{diag_reason}" if diag_reason else base_msg
             await status_msg.edit_text(full_msg)
             return WAITING_PDF
 
@@ -550,8 +547,7 @@ async def handle_pdf_or_link_input(update: Update, context: ContextTypes.DEFAULT
     except Exception as exc:
         logger.exception("PDF extraction exception in handle_pdf_or_link_input:")
         diag = (
-            f"(Reason: Pages=0 | ExtractedChars=0 | OCR_Text_Sample=EMPTY | "
-            f"Error={type(exc).__name__}: {str(exc)[:110]})"
+            f"(Reason: Pages=0 | ExtractedChars=0 | Error={type(exc).__name__}: {str(exc)[:110]} | Sample=EMPTY)"
         )
         await status_msg.edit_text(
             f"⚠️ इस PDF से कोई वैध MCQ नहीं निकाला जा सका। कृपया दूसरी फ़ाइल आज़माएँ।\n{diag}"
@@ -729,12 +725,12 @@ async def handle_ai_count_and_generate(update: Update, context: ContextTypes.DEF
 
 
 # -----------------------------------------------------------------------------
-# Step-by-Step Quiz Customization + Custom Branded Explanation PDF Setup
+# Step-by-Step Quiz Customization + PDF Layout Type & Granular Color Setup
 # -----------------------------------------------------------------------------
 async def _prompt_quiz_id(message: Any) -> int:
     suggested_id = f"QZ_{uuid.uuid4().hex[:6].upper()}"
     await message.reply_text(
-        "🆔 *Quiz Customization — Step 1/9: Unique Quiz ID*\n\n"
+        "🆔 *Quiz Customization — Step 1/10: Unique Quiz ID*\n\n"
         f"यूनिक `quiz_id` दर्ज करें (Auto-ID के लिए `auto` लिखें): `{suggested_id}`",
         parse_mode="Markdown",
     )
@@ -759,7 +755,7 @@ async def handle_custom_quiz_id(update: Update, context: ContextTypes.DEFAULT_TY
 
     context.user_data.setdefault("quiz_draft", {})["quiz_id"] = quiz_id
     await message.reply_text(
-        f"✅ Quiz ID: `{quiz_id}`\n\n🏷️ *Step 2/9: Quiz Name / Title*\nक्विज़ का शीर्षक दर्ज करें:",
+        f"✅ Quiz ID: `{quiz_id}`\n\n🏷️ *Step 2/10: Quiz Name / Title*\nक्विज़ का शीर्षक दर्ज करें:",
         parse_mode="Markdown",
     )
     return STATE_CUSTOM_TITLE
@@ -773,7 +769,7 @@ async def handle_custom_title(update: Update, context: ContextTypes.DEFAULT_TYPE
     draft["title"] = title
     pre_subject = draft.get("subject", "")
     hint = f" (या `skip` लिखें `{pre_subject}` रखने के लिए)" if pre_subject else ""
-    await update.effective_message.reply_text(f"📘 *Step 3/9: Subject*{hint}\nविषय दर्ज करें:", parse_mode="Markdown")
+    await update.effective_message.reply_text(f"📘 *Step 3/10: Subject*{hint}\nविषय दर्ज करें:", parse_mode="Markdown")
     return STATE_CUSTOM_SUBJECT
 
 
@@ -786,7 +782,7 @@ async def handle_custom_subject(update: Update, context: ContextTypes.DEFAULT_TY
         draft["subject"] = text
     pre_topic = draft.get("topic", "")
     hint = f" (या `skip` लिखें `{pre_topic}` रखने के लिए)" if pre_topic else ""
-    await update.effective_message.reply_text(f"🔖 *Step 4/9: Topic*{hint}\nटॉपिक दर्ज करें:", parse_mode="Markdown")
+    await update.effective_message.reply_text(f"🔖 *Step 4/10: Topic*{hint}\nटॉपिक दर्ज करें:", parse_mode="Markdown")
     return STATE_CUSTOM_TOPIC
 
 
@@ -805,7 +801,7 @@ async def handle_custom_topic(update: Update, context: ContextTypes.DEFAULT_TYPE
         ]
     )
     await update.effective_message.reply_text(
-        "⏱️ *Step 5/9: Timer Per Question*\nबटन चुनें या सेकंड टाइप करें:",
+        "⏱️ *Step 5/10: Timer Per Question*\nबटन चुनें या सेकंड टाइप करें:",
         parse_mode="Markdown",
         reply_markup=kb,
     )
@@ -841,7 +837,7 @@ async def _prompt_negative_marking(message: Any, edit: bool, timer_val: int) -> 
             [InlineKeyboardButton("0.50", callback_data="neg_0.50"), InlineKeyboardButton("1.0", callback_data="neg_1.0")],
         ]
     )
-    text = f"✅ Timer: *{timer_val}s*\n\n➖ *Step 6/9: Negative Marking*\nचुनें या संख्या टाइप करें:"
+    text = f"✅ Timer: *{timer_val}s*\n\n➖ *Step 6/10: Negative Marking*\nचुनें या संख्या टाइप करें:"
     if edit:
         await message.edit_text(text, parse_mode="Markdown", reply_markup=kb)
     else:
@@ -873,7 +869,7 @@ async def handle_custom_negative_text(update: Update, context: ContextTypes.DEFA
 
 async def _prompt_shuffle_questions(message: Any, edit: bool, neg_val: float) -> int:
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Yes", callback_data="shufq_yes"), InlineKeyboardButton("❌ No", callback_data="shufq_no")]])
-    text = f"✅ Negative Marking: *-{neg_val}*\n\n🔀 *Step 7/9: Shuffle Questions?*"
+    text = f"✅ Negative Marking: *-{neg_val}*\n\n🔀 *Step 7/10: Shuffle Questions?*"
     if edit:
         await message.edit_text(text, parse_mode="Markdown", reply_markup=kb)
     else:
@@ -891,14 +887,15 @@ async def handle_custom_shuffle_q(update: Update, context: ContextTypes.DEFAULT_
 
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Yes", callback_data="shufopt_yes"), InlineKeyboardButton("❌ No", callback_data="shufopt_no")]])
     await query.edit_message_text(
-        f"✅ Shuffle Questions: *{'Yes' if shuffle_q else 'No'}*\n\n🔀 *Step 8/9: Shuffle Options?*",
+        f"✅ Shuffle Questions: *{'Yes' if shuffle_q else 'No'}*\n\n🔀 *Step 8/10: Shuffle Options?*",
         parse_mode="Markdown",
         reply_markup=kb,
     )
     return STATE_CUSTOM_SHUFFLE_OPT
 
 
-async def handle_custom_shuffle_opt_prompt_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+# Step 9/10: Ask User to Choose PDF Layout Type (Type 1 / Type 2 / Type 3)
+async def handle_custom_shuffle_opt_prompt_layout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     if not query:
         return STATE_CUSTOM_SHUFFLE_OPT
@@ -906,21 +903,51 @@ async def handle_custom_shuffle_opt_prompt_pdf(update: Update, context: ContextT
     shuffle_opt = query.data == "shufopt_yes"
     context.user_data.setdefault("quiz_draft", {})["shuffle_options"] = shuffle_opt
 
-    user_id = update.effective_user.id if update.effective_user else 0
-    saved_preset = await db.get_pdf_preset(user_id)
-
     kb = InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("⚡ Use Saved /branding Defaults & Save Quiz", callback_data="pdfb_default")],
-            [InlineKeyboardButton("✏️ Customize PDF Header, Watermark & Footer", callback_data="pdfb_custom")],
+            [InlineKeyboardButton("1️⃣ Type 1 — Answer Highlight Only", callback_data="pdflay:type_1")],
+            [InlineKeyboardButton("2️⃣ Type 2 — Explanation Just Below Answer", callback_data="pdflay:type_2")],
+            [InlineKeyboardButton("3️⃣ Type 3 — Test Series (Answer Key at End)", callback_data="pdflay:type_3")],
         ]
     )
     await query.edit_message_text(
         f"✅ Shuffle Options: *{'Yes' if shuffle_opt else 'No'}*\n\n"
-        "📄 *Step 9/9: Group Post-Quiz Explanation PDF Branding*\n"
-        "क्विज़ समाप्त होने पर ग्रुप में भेजी जाने वाली Explanation Notes PDF की ब्रांडिंग चुनें:\n"
-        f"• *Saved Header:* `{saved_preset.get('header_text') or 'Practice Test Series'}`\n"
-        f"• *Saved Watermark:* `{saved_preset.get('watermark_text') or 'None'}`",
+        "📐 *Step 9/10: Choose Explanation PDF Layout Type*\n"
+        "क्विज़ समाप्त होने पर ग्रुप में भेजी जाने वाली PDF का लेआउट चुनें:\n"
+        "• **Type 1:** केवल सही विकल्प हाइलाइट होगा (बिना व्याख्या, कॉम्पैक्ट रिवीज़न शीट)\n"
+        "• **Type 2:** हर प्रश्न के ठीक नीचे सही उत्तर और विस्तृत व्याख्या\n"
+        "• **Type 3:** पहले भाग में केवल प्रश्न-विकल्प और अंत में Answer Key + व्याख्या",
+        parse_mode="Markdown",
+        reply_markup=kb,
+    )
+    return STATE_CUSTOM_PDF_LAYOUT
+
+
+# Step 10/10: Choose Saved Branding Defaults or Customize Header/Watermark/Footer/Hex Colors
+async def handle_custom_pdf_layout_select(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    if not query:
+        return STATE_CUSTOM_PDF_LAYOUT
+    await query.answer()
+
+    layout_code = (query.data or "pdflay:type_2").split(":")[-1]
+    pdf_cfg = context.user_data.setdefault("quiz_draft", {}).setdefault("pdf_branding", {})
+    pdf_cfg["layout_mode"] = layout_code
+
+    user_id = update.effective_user.id if update.effective_user else 0
+    saved_preset = _hydrate_branding_defaults(await db.get_pdf_preset(user_id))
+
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("⚡ Use Saved /branding Colors & Save Quiz", callback_data="pdfb_default")],
+            [InlineKeyboardButton("🎨 Customize Header, Watermark, Footer & Colors", callback_data="pdfb_custom")],
+        ]
+    )
+    await query.edit_message_text(
+        f"✅ PDF Layout: *{LAYOUT_LABELS.get(layout_code, layout_code)}*\n\n"
+        "🎨 *Step 10/10: PDF Branding & Color Theme*\n"
+        f"• *Header:* `{saved_preset.get('header_text') or 'Practice Test Series'}` (`{saved_preset['header_hex']}`)\n"
+        f"• *Highlight:* `{saved_preset['highlight_hex']}` | *Watermark:* `{saved_preset.get('watermark_text') or 'None'}`",
         parse_mode="Markdown",
         reply_markup=kb,
     )
@@ -951,21 +978,7 @@ async def handle_custom_pdf_header(update: Update, context: ContextTypes.DEFAULT
         pdf_cfg["header_text"] = val
 
     await update.effective_message.reply_text(
-        "📝 *Custom PDF Branding (2/4): Sub-title / Batch Info*\n"
-        "PDF का सबटाइटल या बैच विवरण लिखें (डिफ़ॉल्ट Subject/Topic के लिए `skip` लिखें):",
-        parse_mode="Markdown",
-    )
-    return STATE_CUSTOM_PDF_SUBTITLE
-
-
-async def handle_custom_pdf_subtitle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    val = (update.effective_message.text or "").strip()
-    pdf_cfg = context.user_data.setdefault("quiz_draft", {}).setdefault("pdf_branding", {})
-    if val.lower() != "skip":
-        pdf_cfg["subtitle_text"] = val
-
-    await update.effective_message.reply_text(
-        "💧 *Custom PDF Branding (3/4): Diagonal Watermark Text*\n"
+        "💧 *Custom PDF Branding (2/4): Diagonal Watermark Text*\n"
         "हर पेज पर तिरछा दिखने वाला वॉटरमार्क टेक्स्ट लिखें (नहीं चाहिए तो `skip` लिखें):",
         parse_mode="Markdown",
     )
@@ -980,7 +993,7 @@ async def handle_custom_pdf_watermark(update: Update, context: ContextTypes.DEFA
         pdf_cfg["watermark_enabled"] = True
 
     await update.effective_message.reply_text(
-        "📞 *Custom PDF Branding (4/4): Footer / Contact Info*\n"
+        "📞 *Custom PDF Branding (3/4): Footer / Contact Info*\n"
         "हर पेज के नीचे दिखने वाला संपर्क नंबर / पता / Telegram लिंक लिखें (या `skip` लिखें):",
         parse_mode="Markdown",
     )
@@ -992,6 +1005,61 @@ async def handle_custom_pdf_footer(update: Update, context: ContextTypes.DEFAULT
     pdf_cfg = context.user_data.setdefault("quiz_draft", {}).setdefault("pdf_branding", {})
     if val.lower() != "skip":
         pdf_cfg["footer_text"] = val
+
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔵 Royal Blue + Emerald", callback_data="pdfcol:#1E3A8A:#16A34A"),
+                InlineKeyboardButton("🟠 Saffron + Crimson", callback_data="pdfcol:#D97706:#DC2626"),
+            ],
+            [
+                InlineKeyboardButton("🟣 Indigo + Purple", callback_data="pdfcol:#312E81:#7C3AED"),
+                InlineKeyboardButton("⬛ Classic Slate + Green", callback_data="pdfcol:#0F172A:#16A34A"),
+            ],
+            [InlineKeyboardButton("⏭️ Keep My Saved Colors", callback_data="pdfcol:skip")],
+        ]
+    )
+    await update.effective_message.reply_text(
+        "🎨 *Custom PDF Branding (4/4): Color Theme (Header & Answer Highlight)*\n"
+        "नीचे से कलर थीम चुनें या 2 Hex कोड लिखें (जैसे `#1E3A8A #16A34A`):",
+        parse_mode="Markdown",
+        reply_markup=kb,
+    )
+    return STATE_CUSTOM_PDF_COLORS
+
+
+async def handle_custom_pdf_colors_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    if not query:
+        return STATE_CUSTOM_PDF_COLORS
+    await query.answer()
+
+    data = query.data or ""
+    if data != "pdfcol:skip":
+        parts = data.split(":")
+        if len(parts) == 3:
+            pdf_cfg = context.user_data.setdefault("quiz_draft", {}).setdefault("pdf_branding", {})
+            pdf_cfg["header_hex"] = parts[1]
+            pdf_cfg["highlight_hex"] = parts[2]
+
+    return await _finalize_and_save_quiz(query.message, context, user=update.effective_user, edit=True)
+
+
+async def handle_custom_pdf_colors_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    raw = (update.effective_message.text or "").strip()
+    hex_codes = re.findall(r"#?[0-9A-Fa-f]{6}", raw)
+    if not hex_codes:
+        await update.effective_message.reply_text(
+            "⚠️ कृपया कम से कम एक सही 6-अंकों का Hex कोड लिखें (जैसे `#1E3A8A` या `#1E3A8A #16A34A`)।"
+        )
+        return STATE_CUSTOM_PDF_COLORS
+
+    pdf_cfg = context.user_data.setdefault("quiz_draft", {}).setdefault("pdf_branding", {})
+    first_hex = hex_codes[0] if hex_codes[0].startswith("#") else f"#{hex_codes[0]}"
+    pdf_cfg["header_hex"] = first_hex.upper()
+    if len(hex_codes) >= 2:
+        second_hex = hex_codes[1] if hex_codes[1].startswith("#") else f"#{hex_codes[1]}"
+        pdf_cfg["highlight_hex"] = second_hex.upper()
 
     return await _finalize_and_save_quiz(update.effective_message, context, user=update.effective_user, edit=False)
 
@@ -1024,6 +1092,7 @@ async def _finalize_and_save_quiz(
     try:
         saved_id = await db.save_quiz(quiz_doc)
         q_count = len(quiz_doc["questions"])
+        layout_label = LAYOUT_LABELS.get(pdf_branding.get("layout_mode", "type_2"), "Type 2")
 
         kb = InlineKeyboardMarkup(
             [
@@ -1039,8 +1108,9 @@ async def _finalize_and_save_quiz(
             f"🏷️ *Title:* {quiz_doc['title']}\n"
             f"📘 *Subject:* {quiz_doc['subject']} | *Topic:* {quiz_doc['topic']}\n"
             f"❓ *Questions:* {q_count} | ⏱️ *Timer:* {quiz_doc['timer']}s | ➖ *Neg:* -{quiz_doc['negative_marking']}\n"
+            f"📐 *PDF Layout:* {layout_label}\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
-            "✅ क्विज़ समाप्त होते ही ग्रुप में यह कस्टमाइज़्ड Explanation PDF + Offline HTML फ़ाइल और हर मेंबर को पर्सनल Wrong-Questions नोट्स अपने आप मिल जाएँगे!"
+            "✅ क्विज़ समाप्त होते ही ग्रुप में यह कस्टमाइज़्ड Explanation PDF + 3-Mode Offline HTML फ़ाइल और हर मेंबर को पर्सनल Wrong-Only नोट्स अपने आप मिल जाएँगे!"
         )
         if edit:
             await message.edit_text(summary, parse_mode="Markdown", reply_markup=kb)
@@ -1113,12 +1183,16 @@ def build_quiz_creator_handler() -> ConversationHandler:
                 MessageHandler(filters.TEXT & ~filters.COMMAND, handle_custom_negative_text),
             ],
             STATE_CUSTOM_SHUFFLE_Q: [CallbackQueryHandler(handle_custom_shuffle_q, pattern=r"^shufq_")],
-            STATE_CUSTOM_SHUFFLE_OPT: [CallbackQueryHandler(handle_custom_shuffle_opt_prompt_pdf, pattern=r"^shufopt_")],
+            STATE_CUSTOM_SHUFFLE_OPT: [CallbackQueryHandler(handle_custom_shuffle_opt_prompt_layout, pattern=r"^shufopt_")],
+            STATE_CUSTOM_PDF_LAYOUT: [CallbackQueryHandler(handle_custom_pdf_layout_select, pattern=r"^pdflay:")],
             STATE_CUSTOM_PDF_CHOICE: [CallbackQueryHandler(handle_custom_pdf_choice, pattern=r"^pdfb_")],
             STATE_CUSTOM_PDF_HEADER: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_custom_pdf_header)],
-            STATE_CUSTOM_PDF_SUBTITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_custom_pdf_subtitle)],
             STATE_CUSTOM_PDF_WATERMARK: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_custom_pdf_watermark)],
             STATE_CUSTOM_PDF_FOOTER: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_custom_pdf_footer)],
+            STATE_CUSTOM_PDF_COLORS: [
+                CallbackQueryHandler(handle_custom_pdf_colors_callback, pattern=r"^pdfcol:"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_custom_pdf_colors_text),
+            ],
         },
         fallbacks=[
             CommandHandler("cancel", cancel_quiz_creation),
