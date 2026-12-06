@@ -3,6 +3,18 @@
 Visual Scorecard, Top-3 Winner Certificates, Granular Hex-Branded Custom PDF Generator,
 Interactive `/branding` Studio (`brand_*` callbacks + `/color-picker` WebApp data),
 and 3-Mode Self-Contained Offline HTML WebApp Generator (`generators.py`).
+
+PDF Visual Branding Upgrades:
+  1. Attractive Boxed & Centered Header: Styled rounded/bordered banner box spanning the top
+     of every page, strictly horizontally centered between margins, 19pt bold Devanagari/English
+     font in `header_color`.
+  2. Larger, Bold Footer Text: 11.5pt bold footer text at the bottom of every page in `footer_color`,
+     separated by a clean divider line.
+  3. Darker, Larger Diagonal Text Watermark: 54pt bold diagonal (45°) text watermark across the
+     center of every page with richer opacity (`alpha ~ 0.16–0.22`) in `wm_color`.
+  4. Large Center Logo Watermark Alongside Text Watermark: Renders a large watermarked version of
+     the uploaded Logo Image (~82mm / ~235px wide) centered in the middle of every page at watermark
+     opacity (`alpha ~ 0.14`) behind the questions alongside the diagonal text watermark.
 """
 
 import asyncio
@@ -20,7 +32,15 @@ from zoneinfo import ZoneInfo
 import aiohttp
 from fpdf import FPDF
 from PIL import Image, ImageDraw, ImageFont
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update, WebAppInfo
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+    Update,
+    WebAppInfo,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -46,9 +66,17 @@ FONT_SOURCES: Dict[str, List[str]] = {
         "https://github.com/google/fonts/raw/main/ofl/notosansdevanagari/NotoSansDevanagari%5Bwdth%2Cwght%5D.ttf",
         "https://raw.githubusercontent.com/notofonts/devanagari/main/fonts/NotoSansDevanagari/full/ttf/NotoSansDevanagari-Regular.ttf",
     ],
+    "NotoSansDevanagari-Bold.ttf": [
+        "https://github.com/google/fonts/raw/main/ofl/notosansdevanagari/NotoSansDevanagari%5Bwdth%2Cwght%5D.ttf",
+        "https://raw.githubusercontent.com/notofonts/devanagari/main/fonts/NotoSansDevanagari/full/ttf/NotoSansDevanagari-Bold.ttf",
+    ],
     "NotoSans-Regular.ttf": [
         "https://github.com/google/fonts/raw/main/ofl/notosans/NotoSans%5Bwdth%2Cwght%5D.ttf",
         "https://raw.githubusercontent.com/notofonts/latin-greek-cyrillic/main/fonts/NotoSans/full/ttf/NotoSans-Regular.ttf",
+    ],
+    "NotoSans-Bold.ttf": [
+        "https://github.com/google/fonts/raw/main/ofl/notosans/NotoSans%5Bwdth%2Cwght%5D.ttf",
+        "https://raw.githubusercontent.com/notofonts/latin-greek-cyrillic/main/fonts/NotoSans/full/ttf/NotoSans-Bold.ttf",
     ],
     "NotoEmoji-Regular.ttf": [
         "https://github.com/google/fonts/raw/main/ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf",
@@ -57,7 +85,9 @@ FONT_SOURCES: Dict[str, List[str]] = {
 }
 
 FONT_DEVANAGARI_PATH = os.path.join(FONTS_DIR, "NotoSansDevanagari-Regular.ttf")
+FONT_DEVANAGARI_BOLD_PATH = os.path.join(FONTS_DIR, "NotoSansDevanagari-Bold.ttf")
 FONT_LATIN_PATH = os.path.join(FONTS_DIR, "NotoSans-Regular.ttf")
+FONT_LATIN_BOLD_PATH = os.path.join(FONTS_DIR, "NotoSans-Bold.ttf")
 FONT_EMOJI_PATH = os.path.join(FONTS_DIR, "NotoEmoji-Regular.ttf")
 
 (
@@ -106,7 +136,6 @@ def _hydrate_branding_defaults(preset: Dict[str, Any]) -> Dict[str, Any]:
     p = dict(preset or {})
     p["layout_mode"] = _normalize_layout_code(p.get("layout_mode", "type_2"))
 
-    # Sync legacy *_hex and canonical *_color keys seamlessly
     p["header_color"] = p.get("header_color") or p.get("header_hex") or "#1E3A8A"
     p["title_color"] = p.get("title_color") or p.get("title_hex") or "#0F172A"
     p["footer_color"] = p.get("footer_color") or p.get("footer_hex") or "#475569"
@@ -119,14 +148,14 @@ def _hydrate_branding_defaults(preset: Dict[str, Any]) -> Dict[str, Any]:
     p["watermark_hex"] = p["wm_color"]
     p["highlight_hex"] = p["highlight_color"]
 
-    raw_op = p.get("wm_opacity", p.get("watermark_opacity", 0.10))
+    raw_op = p.get("wm_opacity", p.get("watermark_opacity", 0.16))
     try:
         op = float(raw_op)
         if op > 1.0:
             op = op / 100.0
-        op = max(0.03, min(0.40, op))
+        op = max(0.12, min(0.40, op))
     except (ValueError, TypeError):
-        op = 0.10
+        op = 0.16
     p["wm_opacity"] = op
     p["watermark_opacity"] = op
     return p
@@ -199,6 +228,23 @@ def _lighten_rgb(rgb: Tuple[int, int, int], factor: float = 0.87) -> Tuple[int, 
         int(g + (255 - g) * factor),
         int(b + (255 - b) * factor),
     )
+
+
+def _get_logo_aspect_dimensions(logo_path: str, target_width_mm: float = 82.0) -> Tuple[float, float]:
+    """Compute proportional (width_mm, height_mm) for the centered logo watermark (~235px wide)."""
+    try:
+        with Image.open(logo_path) as img:
+            w_px, h_px = img.size
+            if w_px > 0 and h_px > 0:
+                aspect = h_px / float(w_px)
+                calc_h = target_width_mm * aspect
+                if calc_h > 95.0:
+                    calc_h = 95.0
+                    target_width_mm = calc_h / aspect
+                return target_width_mm, calc_h
+    except Exception:
+        pass
+    return target_width_mm, target_width_mm
 
 
 # -----------------------------------------------------------------------------
@@ -384,62 +430,138 @@ class CustomQuizPDF(FPDF):
         self.highlight_rgb = hex_to_rgb(self.preset["highlight_color"], (22, 163, 74))
         self.wm_opacity = float(self.preset["wm_opacity"])
 
-        self.set_auto_page_break(auto=True, margin=18)
+        self.set_auto_page_break(auto=True, margin=20)
 
+        # Register Regular & Bold Unicode fonts for Devanagari, Latin, and Emoji
         if os.path.exists(FONT_DEVANAGARI_PATH):
             self.add_font("NotoDeva", style="", fname=FONT_DEVANAGARI_PATH)
+            bold_deva = (
+                FONT_DEVANAGARI_BOLD_PATH
+                if os.path.exists(FONT_DEVANAGARI_BOLD_PATH)
+                else FONT_DEVANAGARI_PATH
+            )
+            self.add_font("NotoDeva", style="B", fname=bold_deva)
+
         if os.path.exists(FONT_LATIN_PATH):
             self.add_font("NotoSans", style="", fname=FONT_LATIN_PATH)
+            bold_latin = (
+                FONT_LATIN_BOLD_PATH
+                if os.path.exists(FONT_LATIN_BOLD_PATH)
+                else FONT_LATIN_PATH
+            )
+            self.add_font("NotoSans", style="B", fname=bold_latin)
+
         if os.path.exists(FONT_EMOJI_PATH):
             self.add_font("NotoEmoji", style="", fname=FONT_EMOJI_PATH)
 
         self.set_text_shaping(True)
-        fallbacks = [f for f, k in [("NotoSans", "notosans"), ("NotoEmoji", "notoemoji")] if k in self.fonts]
+        fallbacks = [
+            f for f, k in [("NotoSans", "notosans"), ("NotoEmoji", "notoemoji")] if k in self.fonts
+        ]
         if fallbacks:
             self.set_fallback_fonts(fallbacks)
         self.primary_font = "NotoDeva" if "notodeva" in self.fonts else "NotoSans"
 
+    def _render_center_watermarks(self) -> None:
+        """
+        Render both the Large Center Logo Watermark (~82mm / ~235px wide) AND the
+        Darker, Larger Diagonal (45°) Text Watermark behind page content on every page.
+        """
+        logo_path = str(self.preset.get("logo_path", "") or "").strip()
+        has_logo = bool(logo_path and os.path.exists(logo_path))
+
+        wm_enabled = bool(self.preset.get("watermark_enabled"))
+        wm_text = str(self.preset.get("watermark_text", "") or "").strip()[:48]
+        has_text_wm = bool(wm_enabled and wm_text)
+
+        if not has_logo and not has_text_wm:
+            return
+
+        page_center_x = 105.0
+        page_center_y = 152.0
+
+        # 1. Large Center Logo Watermark (220px–280px equivalent -> ~82mm wide)
+        if has_logo:
+            logo_opacity = max(0.12, min(0.18, self.wm_opacity))
+            wm_w, wm_h = _get_logo_aspect_dimensions(logo_path, target_width_mm=82.0)
+            logo_x = page_center_x - (wm_w / 2.0)
+            logo_y = (page_center_y - (wm_h / 2.0) - 18.0) if has_text_wm else (page_center_y - (wm_h / 2.0))
+            try:
+                with self.local_context(fill_opacity=logo_opacity, stroke_opacity=logo_opacity):
+                    self.image(logo_path, x=logo_x, y=logo_y, w=wm_w, h=wm_h)
+            except Exception as logo_err:
+                logger.warning("Could not render center logo watermark: %s", logo_err)
+
+        # 2. Darker, Larger Diagonal (45°) Text Watermark (54pt Bold)
+        if has_text_wm:
+            text_opacity = max(0.15, min(0.24, self.wm_opacity + 0.04))
+            self.set_font(self.primary_font, style="B", size=54)
+            self.set_text_color(*self.wm_rgb)
+            txt_width = self.get_string_width(wm_text)
+            text_y_anchor = page_center_y + 24.0 if has_logo else page_center_y + 8.0
+            with self.local_context(fill_opacity=text_opacity):
+                with self.rotation(angle=45, x=page_center_x, y=text_y_anchor):
+                    self.text(x=page_center_x - (txt_width / 2.0), y=text_y_anchor, text=wm_text)
+
     def header(self) -> None:
-        if self.preset.get("watermark_enabled") and self.preset.get("watermark_text"):
-            wm_text = str(self.preset["watermark_text"]).strip()[:48]
-            if wm_text:
-                with self.local_context(fill_opacity=self.wm_opacity):
-                    self.set_font(self.primary_font, size=38)
-                    self.set_text_color(*self.wm_rgb)
-                    with self.rotation(angle=38, x=105, y=148):
-                        self.text(x=32, y=155, text=wm_text)
+        # Layer center watermarks behind all page content first
+        self._render_center_watermarks()
 
         hr, hg, hb = self.header_rgb
         tr, tg, tb = self.title_rgb
         header_text = str(self.preset.get("header_text", "") or "").strip()
         logo_path = str(self.preset.get("logo_path", "") or "").strip()
+        has_logo = bool(logo_path and os.path.exists(logo_path))
+
+        # ---------------------------------------------------------------------
+        # 1. Attractive Boxed & Centered Header Banner (Every Page)
+        # ---------------------------------------------------------------------
+        banner_x = 12.0
+        banner_w = 186.0
+        banner_top = 8.0
+
+        display_header = header_text or str(self.quiz_meta.get("title", "Smart Quiz & Study Notes")).strip()
+        soft_header_fill = _lighten_rgb(self.header_rgb, 0.90)
+
+        self.set_font(self.primary_font, style="B", size=19)
+        line_h = 8.5
+        text_inner_w = banner_w - 28.0 if has_logo else banner_w - 10.0
+        est_lines = max(
+            1,
+            len(self.multi_cell(w=text_inner_w, h=line_h, text=display_header, dry_run=True, output="LINES")),
+        )
+        box_h = max(16.0, (est_lines * line_h) + 6.0)
+
+        self.set_fill_color(*soft_header_fill)
+        self.set_draw_color(hr, hg, hb)
+        self.set_line_width(0.65)
+        self.rect(x=banner_x, y=banner_top, w=banner_w, h=box_h, style="DF", round_corners=True, corner_radius=3.5)
+
+        self.set_fill_color(hr, hg, hb)
+        self.rect(x=banner_x, y=banner_top, w=banner_w, h=1.8, style="F")
+
+        if has_logo:
+            try:
+                badge_size = min(13.0, box_h - 4.0)
+                self.image(
+                    logo_path,
+                    x=banner_x + 3.5,
+                    y=banner_top + ((box_h - badge_size) / 2.0),
+                    w=badge_size,
+                    h=badge_size,
+                )
+            except Exception:
+                pass
+
+        text_y = banner_top + ((box_h - (est_lines * line_h)) / 2.0) + 0.5
+        self.set_xy(banner_x, text_y)
+        self.set_font(self.primary_font, style="B", size=19)
+        self.set_text_color(hr, hg, hb)
+        self.multi_cell(w=banner_w, h=line_h, text=display_header, align="C")
+
+        cursor_y = banner_top + box_h + 3.0
 
         if self.page_no() == 1:
-            banner_top = 8
-            banner_height = 22 if (logo_path and os.path.exists(logo_path)) else 15
-            self.set_fill_color(hr, hg, hb)
-            self.rect(x=14, y=banner_top, w=182, h=banner_height, style="F")
-
-            text_left = 18
-            if logo_path and os.path.exists(logo_path):
-                try:
-                    self.image(logo_path, x=17, y=banner_top + 2, w=18, h=18)
-                    text_left = 39
-                except Exception:
-                    pass
-
-            if header_text:
-                self.set_xy(text_left, banner_top + 4)
-                self.set_font(self.primary_font, size=13)
-                self.set_text_color(255, 255, 255)
-                self.multi_cell(w=193 - text_left, h=6, text=header_text, align="L")
-
-            box_y = banner_top + banner_height + 3
-            soft_title_bg = _lighten_rgb(self.title_rgb, 0.92)
-            self.set_fill_color(*soft_title_bg)
-            self.set_draw_color(tr, tg, tb)
-            self.set_line_width(0.4)
-
             title_text = str(
                 self.preset.get("title_text") or self.quiz_meta.get("title") or "Practice Question Paper"
             ).strip()
@@ -448,38 +570,45 @@ class CustomQuizPDF(FPDF):
                 or f"Subject: {self.quiz_meta.get('subject', 'General')}  |  Topic: {self.quiz_meta.get('topic', 'Mixed')}  |  Quiz ID: {self.quiz_meta.get('quiz_id', '')}"
             ).strip()
 
-            self.set_xy(14, box_y)
-            self.set_font(self.primary_font, size=13)
-            self.set_text_color(tr, tg, tb)
-            self.multi_cell(w=182, h=7.5, text=title_text, border="LTR", align="C", fill=True)
+            soft_title_bg = _lighten_rgb(self.title_rgb, 0.93)
+            self.set_fill_color(*soft_title_bg)
+            self.set_draw_color(tr, tg, tb)
+            self.set_line_width(0.4)
 
-            self.set_x(14)
-            self.set_font(self.primary_font, size=9.5)
+            self.set_xy(banner_x, cursor_y)
+            self.set_font(self.primary_font, style="B", size=13.5)
+            self.set_text_color(tr, tg, tb)
+            self.multi_cell(w=banner_w, h=7.5, text=title_text, border="LTR", align="C", fill=True)
+
+            self.set_x(banner_x)
+            self.set_font(self.primary_font, style="", size=10)
             self.set_text_color(71, 85, 105)
-            self.multi_cell(w=182, h=6, text=subtitle_text, border="LBR", align="C", fill=True)
+            self.multi_cell(w=banner_w, h=6.0, text=subtitle_text, border="LBR", align="C", fill=True)
             self.ln(4)
         else:
-            self.set_xy(14, 9)
-            self.set_font(self.primary_font, size=8.5)
-            self.set_text_color(hr, hg, hb)
-            running_title = header_text or str(self.quiz_meta.get("title", "Quiz Paper"))
-            self.cell(w=182, h=5, text=running_title[:90], align="R")
-            self.set_draw_color(hr, hg, hb)
-            self.line(14, 15, 196, 15)
-            self.set_y(18)
+            self.set_y(cursor_y + 1.5)
 
     def footer(self) -> None:
+        """
+        2. Larger, Bold Footer Text (11.5pt Bold) separated by a clean divider line.
+        """
         fr, fg, fb = self.footer_rgb
-        self.set_y(-13)
+        self.set_y(-15.5)
         self.set_draw_color(fr, fg, fb)
-        self.line(14, self.get_y(), 196, self.get_y())
-        self.set_font(self.primary_font, size=8.5)
+        self.set_line_width(0.45)
+        self.line(12.0, self.get_y(), 198.0, self.get_y())
+        self.ln(1.5)
+
+        self.set_font(self.primary_font, style="B", size=11.5)
         self.set_text_color(fr, fg, fb)
+
         date_str = datetime.now(IST).strftime("%d %b %Y")
         custom_footer = str(self.preset.get("footer_text", "") or "").strip()
-        left_footer = custom_footer[:75] if custom_footer else f"Generated on {date_str}"
-        self.cell(w=125, h=6, text=left_footer, align="L")
-        self.cell(w=57, h=6, text=f"Page {self.page_no()} of {{nb}}", align="R")
+        left_footer = custom_footer[:68] if custom_footer else f"Generated on {date_str}"
+
+        self.set_x(12.0)
+        self.cell(w=134.0, h=7.0, text=left_footer, align="L")
+        self.cell(w=52.0, h=7.0, text=f"Page {self.page_no()} of {{nb}}", align="R")
 
 
 def _build_pdf_bytes_sync(
@@ -506,69 +635,71 @@ def _build_pdf_bytes_sync(
             c_idx = 0
         explanation = str(q.get("explanation", "") or "").strip()
 
-        if pdf.get_y() > 245:
+        if pdf.get_y() > 242:
             pdf.add_page()
 
-        pdf.set_x(14)
-        pdf.set_font(pdf.primary_font, size=11)
+        pdf.set_x(12.0)
+        pdf.set_font(pdf.primary_font, style="B", size=11)
         pdf.set_text_color(15, 23, 42)
-        pdf.multi_cell(w=182, h=6.2, text=f"Q{idx}. {q_text}")
+        pdf.multi_cell(w=186.0, h=6.2, text=f"Q{idx}. {q_text}")
         pdf.ln(1)
 
         # TYPE 1: Answer Highlight Only (Compact Revision Sheet — No Explanations)
         if layout_type == "type_1":
             for o_i, opt_text in enumerate(options):
-                pdf.set_x(18)
-                pdf.set_font(pdf.primary_font, size=10.2)
+                pdf.set_x(16.0)
                 if o_i == c_idx:
+                    pdf.set_font(pdf.primary_font, style="B", size=10.3)
                     pdf.set_fill_color(*soft_highlight)
                     pdf.set_draw_color(r, g, b)
                     pdf.set_text_color(r, g, b)
-                    pdf.multi_cell(w=178, h=6.2, text=f"✓ ({opt_letters[o_i]}) {opt_text}", border=1, fill=True)
+                    pdf.multi_cell(w=182.0, h=6.4, text=f"✓ ({opt_letters[o_i]}) {opt_text}", border=1, fill=True)
                 else:
+                    pdf.set_font(pdf.primary_font, style="", size=10.2)
                     pdf.set_text_color(51, 65, 85)
-                    pdf.multi_cell(w=178, h=5.8, text=f"   ({opt_letters[o_i]}) {opt_text}")
+                    pdf.multi_cell(w=182.0, h=5.8, text=f"   ({opt_letters[o_i]}) {opt_text}")
             pdf.ln(3)
 
         # TYPE 3: Test Series / Mock Paper Style (Part 1: Questions + Options only)
         elif layout_type == "type_3":
             for o_i, opt_text in enumerate(options):
-                pdf.set_x(18)
-                pdf.set_font(pdf.primary_font, size=10.2)
+                pdf.set_x(16.0)
+                pdf.set_font(pdf.primary_font, style="", size=10.2)
                 pdf.set_text_color(51, 65, 85)
-                pdf.multi_cell(w=178, h=5.8, text=f"({opt_letters[o_i]}) {opt_text}")
+                pdf.multi_cell(w=182.0, h=5.8, text=f"({opt_letters[o_i]}) {opt_text}")
             pdf.ln(3)
 
         # TYPE 2 (Default): Explanation Just Below Answer
         else:
             for o_i, opt_text in enumerate(options):
-                pdf.set_x(18)
-                pdf.set_font(pdf.primary_font, size=10.2)
+                pdf.set_x(16.0)
                 if o_i == c_idx:
+                    pdf.set_font(pdf.primary_font, style="B", size=10.3)
                     pdf.set_fill_color(*soft_highlight)
                     pdf.set_draw_color(r, g, b)
                     pdf.set_text_color(r, g, b)
-                    pdf.multi_cell(w=178, h=6.2, text=f"✓ ({opt_letters[o_i]}) {opt_text}", border=1, fill=True)
+                    pdf.multi_cell(w=182.0, h=6.4, text=f"✓ ({opt_letters[o_i]}) {opt_text}", border=1, fill=True)
                 else:
+                    pdf.set_font(pdf.primary_font, style="", size=10.2)
                     pdf.set_text_color(51, 65, 85)
-                    pdf.multi_cell(w=178, h=5.8, text=f"   ({opt_letters[o_i]}) {opt_text}")
+                    pdf.multi_cell(w=182.0, h=5.8, text=f"   ({opt_letters[o_i]}) {opt_text}")
 
             if explanation:
                 pdf.ln(1)
-                pdf.set_x(18)
-                pdf.set_font(pdf.primary_font, size=9.5)
+                pdf.set_x(16.0)
+                pdf.set_font(pdf.primary_font, style="", size=9.6)
                 pdf.set_text_color(51, 65, 85)
-                pdf.multi_cell(w=178, h=5.4, text=f"💡 व्याख्या / Explanation: {explanation}")
+                pdf.multi_cell(w=182.0, h=5.4, text=f"💡 व्याख्या / Explanation: {explanation}")
             pdf.ln(3.5)
 
     # PART 2 for TYPE 3 (Test Series / Mock Paper Style): Answer Key + Full Explanations at End
     if layout_type == "type_3":
         pdf.add_page()
-        pdf.set_x(14)
+        pdf.set_x(12.0)
         pdf.set_fill_color(tr, tg, tb)
         pdf.set_text_color(255, 255, 255)
-        pdf.set_font(pdf.primary_font, size=12)
-        pdf.cell(w=182, h=8.5, text="  PART 2 — ANSWER KEY & DETAILED EXPLANATIONS", fill=True, ln=True)
+        pdf.set_font(pdf.primary_font, style="B", size=12.5)
+        pdf.cell(w=186.0, h=9.0, text="  PART 2 — ANSWER KEY & DETAILED EXPLANATIONS", fill=True, ln=True)
         pdf.ln(3)
 
         for idx, q in enumerate(questions, start=1):
@@ -578,26 +709,26 @@ def _build_pdf_bytes_sync(
                 c_idx = 0
             explanation = str(q.get("explanation", "") or "").strip()
 
-            if pdf.get_y() > 255:
+            if pdf.get_y() > 250:
                 pdf.add_page()
 
-            pdf.set_x(14)
+            pdf.set_x(12.0)
             pdf.set_fill_color(*soft_highlight)
             pdf.set_draw_color(r, g, b)
             pdf.set_text_color(r, g, b)
-            pdf.set_font(pdf.primary_font, size=10)
+            pdf.set_font(pdf.primary_font, style="B", size=10.2)
             pdf.multi_cell(
-                w=182,
-                h=6.0,
+                w=186.0,
+                h=6.2,
                 text=f"Q{idx}. Correct Answer: ({opt_letters[c_idx]}) {options[c_idx]}",
                 border=1,
                 fill=True,
             )
             if explanation:
-                pdf.set_x(18)
-                pdf.set_font(pdf.primary_font, size=9.3)
+                pdf.set_x(16.0)
+                pdf.set_font(pdf.primary_font, style="", size=9.5)
                 pdf.set_text_color(71, 85, 105)
-                pdf.multi_cell(w=178, h=5.2, text=f"💡 व्याख्या / Explanation: {explanation}")
+                pdf.multi_cell(w=182.0, h=5.3, text=f"💡 व्याख्या / Explanation: {explanation}")
             pdf.ln(2)
 
     output_bytes = bytes(pdf.output())
@@ -1307,9 +1438,9 @@ def _color_picker_keyboard(target_key: str) -> InlineKeyboardMarkup:
     if target_key == "wm_color":
         rows.append(
             [
-                InlineKeyboardButton("Opacity 6%", callback_data="brand_wmop:0.06"),
-                InlineKeyboardButton("Opacity 10%", callback_data="brand_wmop:0.10"),
+                InlineKeyboardButton("Opacity 12%", callback_data="brand_wmop:0.12"),
                 InlineKeyboardButton("Opacity 18%", callback_data="brand_wmop:0.18"),
+                InlineKeyboardButton("Opacity 25%", callback_data="brand_wmop:0.25"),
             ]
         )
     rows.append([InlineKeyboardButton("🔙 Back to Branding Studio", callback_data="brand_back_menu")])
@@ -1345,10 +1476,6 @@ async def pdf_settings_entry(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def branding_from_dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """
-    Entry point inside ConversationHandler when user clicks `🎨 PDF Branding (/branding)`
-    (`dash:pdf_settings`) or `📄 Custom PDF` (`dash:pdf:<quiz_id>`).
-    """
     query = update.callback_query
     user = update.effective_user
     if not query or not user:
@@ -1389,7 +1516,6 @@ async def handle_pdf_menu_callback(update: Update, context: ContextTypes.DEFAULT
     if not query or not user:
         return ConversationHandler.END
 
-    # Acknowledge callback immediately so Telegram never hangs
     await query.answer()
 
     data = query.data or ""
@@ -1434,7 +1560,7 @@ async def handle_pdf_menu_callback(update: Update, context: ContextTypes.DEFAULT
         context.user_data["pdf_color_target"] = target_key
         label = COLOR_TARGET_LABELS.get(target_key, target_key)
         cur_hex = preset.get(target_key, "#1E3A8A")
-        cur_op = int(float(preset.get("wm_opacity", 0.10)) * 100)
+        cur_op = int(float(preset.get("wm_opacity", 0.16)) * 100)
 
         await query.edit_message_text(
             f"🎨 *{label}*\n"
@@ -1446,7 +1572,6 @@ async def handle_pdf_menu_callback(update: Update, context: ContextTypes.DEFAULT
             reply_markup=_color_picker_keyboard(target_key),
         )
 
-        # Send WebAppInfo button for `/color-picker` if WEBAPP_URL is configured (private chats support sendData)
         if config.WEBAPP_URL and update.effective_chat and update.effective_chat.type == "private":
             picker_url = (
                 f"{config.WEBAPP_URL}/color-picker?field={target_key}"
@@ -1638,7 +1763,6 @@ async def handle_pdf_edit_color_text(update: Update, context: ContextTypes.DEFAU
 
 
 async def handle_pdf_edit_color_webapp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Receive JSON payload sent from `/color-picker` via `Telegram.WebApp.sendData(...)`."""
     message = update.effective_message
     if not message or not message.web_app_data:
         return BRAND_STATE_EDIT_COLOR
@@ -1653,7 +1777,7 @@ async def handle_pdf_edit_color_webapp(update: Update, context: ContextTypes.DEF
 
         if "opacity" in payload:
             op_pct = float(payload["opacity"])
-            op_val = max(0.03, min(0.40, op_pct / 100.0))
+            op_val = max(0.12, min(0.40, op_pct / 100.0))
             context.user_data["pdf_preset_draft"]["wm_opacity"] = op_val
             context.user_data["pdf_preset_draft"]["watermark_opacity"] = op_val
     except Exception as exc:
