@@ -7,11 +7,12 @@ Features:
   - Automatic scheduled group announcement (5 mins prior + exact start notice) and hands-free auto-start
   - Owner-only inline controls (`⏸ Pause`, `▶️ Resume`, `⏭ Skip`, `⏹ Stop`) + inactivity auto-pause
   - Instant plain-text group leaderboard at quiz end (Rank 🥇🥈🥉, Name, Score, Right/Wrong/Skipped, Total Time)
-  - Strictly Wrong/Skipped Personal DM Revision Notes:
+  - Strictly Wrong-Only Personal DM Revision Notes:
       * Sends ONLY the questions that specific user answered WRONG or SKIPPED (never correct ones)
-      * Includes Question text, all 4 Options, ❌ User's Selected Answer (or Skipped), ✅ Correct Answer,
-        and Detailed Explanation (plus personalized Wrong-Only PDF + group deep-link fallback button)
-  - Group post-quiz Custom Branded Explanation PDF + 3-Mode Interactive Offline `.html` WebApp file
+      * Includes Question text, Options (A)-(D), ❌ User's Selected Answer (or Skipped),
+        ✅ Correct Answer, and Detailed Explanation (plus personalized Wrong-Only PDF + group deep-link button)
+  - Group post-quiz Custom Branded Explanation PDF (3 Layout Types + Custom Hex Colors)
+  - Group post-quiz 3-Mode Interactive Offline `.html` WebApp file (`CBT`, `Practice`, `Wrong-Only Retest`)
 """
 
 import asyncio
@@ -724,7 +725,6 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if is_correct:
         p_state.correct_count += 1
-        # Ensure a correctly answered question is never marked wrong
         p_state.wrong_original_indices.discard(orig_q_idx)
         if session.mode == "fastest_finger":
             session.current_q_correct_arrivals.append((elapsed, user_id))
@@ -805,7 +805,6 @@ async def _job_on_question_timeout(context: ContextTypes.DEFAULT_TYPE) -> None:
     correct_text = q_item["options"][q_item["correct_index"]]
     explanation = q_item.get("explanation") or "No detailed explanation provided for this question."
 
-    # Mark ONLY participants who skipped this question (did not answer it) as wrong/skipped
     for uid, p_state in session.participants.items():
         if not p_state.eliminated and q_idx not in p_state.answered_q_indices:
             p_state.wrong_original_indices.add(orig_q_idx)
@@ -968,16 +967,16 @@ def _format_personal_dm_revision_text(
     chosen_map: Dict[int, str],
 ) -> str:
     """
-    Build strictly Wrong/Skipped-only personalized revision notes for private DM:
-      - Includes ONLY `wrong_indices` (never correctly answered questions)
-      - Shows Question text, Options (A)-(D), ❌ User's Selected Answer (or Skipped),
+    Strictly Wrong-Only Personal DM Revision Notes:
+      - Contains ONLY `wrong_indices` (questions answered wrong or skipped by this user)
+      - Shows Question, all 4 Options, ❌ User's Selected Answer (or Skipped),
         ✅ Correct Answer, and Detailed Explanation.
     """
     letters = ["A", "B", "C", "D"]
     lines = [
         "📩 *PERSONAL WRONG-ONLY REVISION NOTES*",
         f"📌 *Quiz:* {session_title} (`{quiz_id}`)",
-        f"🎯 *Only Your Wrong / Skipped Questions:* {len(wrong_indices)}",
+        f"🎯 *Total Wrong / Skipped Questions:* {len(wrong_indices)}",
         "━━━━━━━━━━━━━━━━━━━━━━",
     ]
     for count, orig_idx in enumerate(wrong_indices[:10], start=1):
@@ -1001,17 +1000,12 @@ def _format_personal_dm_revision_text(
             f"   💡 *व्याख्या:* {exp}\n"
         )
     if len(wrong_indices) > 10:
-        lines.append(f"_(सभी {len(wrong_indices)} गलत/छूटे प्रश्नों की पूरी व्याख्या संलग्न Wrong-Only PDF में दी गई है)_")
+        lines.append(
+            f"_(आपके सभी {len(wrong_indices)} गलत/छूटे प्रश्नों की पूरी व्याख्या नीचे संलग्न Wrong-Only PDF में दी गई है)_"
+        )
     return "\n".join(lines)[:4000]
 
 
-# -----------------------------------------------------------------------------
-# End-of-Quiz Finalization:
-#   1. Instant Plain-Text Group Ranking (No Download Needed)
-#   2. Personal DM Wrong-Only Revision Notes (Strictly Wrong/Skipped Questions Only) + PDF
-#   3. Custom Branded Group Explanation PDF (Using Selected Layout Type & Hex Colors)
-#   4. 3-Mode Interactive Offline `.html` File in Group (`CBT`, `Practice`, `Wrong-Only Retest`)
-# -----------------------------------------------------------------------------
 async def _finalize_quiz_session(application: Application, session: ActiveQuizSession) -> None:
     ACTIVE_SESSIONS.pop(session.chat_id, None)
     _clear_chat_jobs(application.job_queue, session.chat_id)
@@ -1056,7 +1050,6 @@ async def _finalize_quiz_session(application: Application, session: ActiveQuizSe
         total_time_sec = round(p.total_response_time, 1)
         avg_time = round(p.total_response_time / max(1, p.answered_count), 2)
 
-        # Build strictly wrong OR skipped original indices for this specific user
         answered_orig_indices = {
             session.prepared_questions[idx]["original_index"]
             for idx in p.answered_q_indices
@@ -1126,7 +1119,7 @@ async def _finalize_quiz_session(application: Application, session: ActiveQuizSe
     except TelegramError as exc:
         logger.warning("Failed sending plain-text group ranking: %s", exc)
 
-    # 2. Personal DM Wrong-Only Revision Notes (Strictly Wrong/Skipped Questions Only) + PDF
+    # 2. Strictly Wrong-Only Personal DM Revision Notes + Personalized PDF
     quiz_doc = await db.get_quiz(session.quiz_id) or {}
     raw_questions = quiz_doc.get("questions", [])
     quiz_custom_branding = quiz_doc.get("pdf_branding") or None
@@ -1136,7 +1129,6 @@ async def _finalize_quiz_session(application: Application, session: ActiveQuizSe
 
         for uid, wrong_indices in participant_wrong_map.items():
             if not wrong_indices:
-                # Participant got 100% right! Send congratulatory note instead of wrong notes
                 try:
                     await application.bot.send_message(
                         chat_id=uid,
@@ -1148,14 +1140,15 @@ async def _finalize_quiz_session(application: Application, session: ActiveQuizSe
                 continue
 
             try:
-                dm_text = _format_personal_dm_revision_text(
-                    session_title=session.title,
-                    quiz_id=session.quiz_id,
-                    raw_questions=raw_questions,
-                    wrong_indices=wrong_indices,
-                    chosen_map=participant_chosen_map.get(uid, {}),
-                )
-                await application.bot.send_message(chat_id=uid, text=dm_text, parse_mode="Markdown")
+                if len(wrong_indices) <= 10:
+                    dm_text = _format_personal_dm_revision_text(
+                        session_title=session.title,
+                        quiz_id=session.quiz_id,
+                        raw_questions=raw_questions,
+                        wrong_indices=wrong_indices,
+                        chosen_map=participant_chosen_map.get(uid, {}),
+                    )
+                    await application.bot.send_message(chat_id=uid, text=dm_text, parse_mode="Markdown")
 
                 rev_pdf, rev_fname, rev_cnt = await generate_custom_pdf(
                     quiz_id=session.quiz_id,
@@ -1177,7 +1170,7 @@ async def _finalize_quiz_session(application: Application, session: ActiveQuizSe
             except Exception as dm_exc:
                 logger.warning("Failed sending DM revision notes to %s: %s", uid, dm_exc)
 
-        # 3. Custom Branded Group Explanation PDF
+        # 3. Custom Branded Group Explanation PDF (Using Chosen Layout Type & Hex Colors)
         pdf_bytes, pdf_filename, q_cnt = await generate_custom_pdf(
             quiz_id=session.quiz_id,
             operator_id=session.creator_id,
@@ -1191,7 +1184,7 @@ async def _finalize_quiz_session(application: Application, session: ActiveQuizSe
             parse_mode="Markdown",
         )
 
-        # 4. 3-Mode Interactive Offline HTML WebApp File in Group
+        # 4. 3-Mode Interactive Offline HTML File in Group (`CBT`, `Practice`, `Wrong-Only Retest`)
         html_bytes, html_filename = await generate_interactive_html(
             quiz_id=session.quiz_id,
             operator_id=session.creator_id,
