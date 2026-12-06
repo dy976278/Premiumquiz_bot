@@ -4,17 +4,10 @@ Visual Scorecard, Top-3 Winner Certificates, Granular Hex-Branded Custom PDF Gen
 Interactive `/branding` Studio (`brand_*` callbacks + `/color-picker` WebApp data),
 and 3-Mode Self-Contained Offline HTML WebApp Generator (`generators.py`).
 
-PDF Visual Branding Upgrades:
-  1. Attractive Boxed & Centered Header: Styled rounded/bordered banner box spanning the top
-     of every page, strictly horizontally centered between margins, 19pt bold Devanagari/English
-     font in `header_color`.
-  2. Larger, Bold Footer Text: 11.5pt bold footer text at the bottom of every page in `footer_color`,
-     separated by a clean divider line.
-  3. Darker, Larger Diagonal Text Watermark: 54pt bold diagonal (45°) text watermark across the
-     center of every page with richer opacity (`alpha ~ 0.16–0.22`) in `wm_color`.
-  4. Large Center Logo Watermark Alongside Text Watermark: Renders a large watermarked version of
-     the uploaded Logo Image (~82mm / ~235px wide) centered in the middle of every page at watermark
-     opacity (`alpha ~ 0.14`) behind the questions alongside the diagonal text watermark.
+Devanagari HarfBuzz Text Shaping:
+  - Calls `self.set_text_shaping(True)` (wrapped in `try/except`) right after registering the
+    Devanagari TTF font so pre-base `ि` matras render accurately (e.g., "किस", "हिमाचल",
+    "प्रतिरोधकता" instead of "कसि", "हमिाचल").
 """
 
 import asyncio
@@ -432,7 +425,7 @@ class CustomQuizPDF(FPDF):
 
         self.set_auto_page_break(auto=True, margin=20)
 
-        # Register Regular & Bold Unicode fonts for Devanagari, Latin, and Emoji
+        # Load Devanagari TTF font and immediately enable HarfBuzz text shaping for proper `ि` matra placement
         if os.path.exists(FONT_DEVANAGARI_PATH):
             self.add_font("NotoDeva", style="", fname=FONT_DEVANAGARI_PATH)
             bold_deva = (
@@ -441,6 +434,10 @@ class CustomQuizPDF(FPDF):
                 else FONT_DEVANAGARI_PATH
             )
             self.add_font("NotoDeva", style="B", fname=bold_deva)
+            try:
+                self.set_text_shaping(True)
+            except Exception as shaping_err:
+                logger.warning("HarfBuzz text shaping initialization warning: %s", shaping_err)
 
         if os.path.exists(FONT_LATIN_PATH):
             self.add_font("NotoSans", style="", fname=FONT_LATIN_PATH)
@@ -454,7 +451,11 @@ class CustomQuizPDF(FPDF):
         if os.path.exists(FONT_EMOJI_PATH):
             self.add_font("NotoEmoji", style="", fname=FONT_EMOJI_PATH)
 
-        self.set_text_shaping(True)
+        try:
+            self.set_text_shaping(True)
+        except Exception:
+            pass
+
         fallbacks = [
             f for f, k in [("NotoSans", "notosans"), ("NotoEmoji", "notoemoji")] if k in self.fonts
         ]
@@ -463,10 +464,6 @@ class CustomQuizPDF(FPDF):
         self.primary_font = "NotoDeva" if "notodeva" in self.fonts else "NotoSans"
 
     def _render_center_watermarks(self) -> None:
-        """
-        Render both the Large Center Logo Watermark (~82mm / ~235px wide) AND the
-        Darker, Larger Diagonal (45°) Text Watermark behind page content on every page.
-        """
         logo_path = str(self.preset.get("logo_path", "") or "").strip()
         has_logo = bool(logo_path and os.path.exists(logo_path))
 
@@ -480,7 +477,7 @@ class CustomQuizPDF(FPDF):
         page_center_x = 105.0
         page_center_y = 152.0
 
-        # 1. Large Center Logo Watermark (220px–280px equivalent -> ~82mm wide)
+        # 1. Large Center Logo Watermark (~82mm / ~235px wide)
         if has_logo:
             logo_opacity = max(0.12, min(0.18, self.wm_opacity))
             wm_w, wm_h = _get_logo_aspect_dimensions(logo_path, target_width_mm=82.0)
@@ -504,7 +501,6 @@ class CustomQuizPDF(FPDF):
                     self.text(x=page_center_x - (txt_width / 2.0), y=text_y_anchor, text=wm_text)
 
     def header(self) -> None:
-        # Layer center watermarks behind all page content first
         self._render_center_watermarks()
 
         hr, hg, hb = self.header_rgb
@@ -513,9 +509,7 @@ class CustomQuizPDF(FPDF):
         logo_path = str(self.preset.get("logo_path", "") or "").strip()
         has_logo = bool(logo_path and os.path.exists(logo_path))
 
-        # ---------------------------------------------------------------------
-        # 1. Attractive Boxed & Centered Header Banner (Every Page)
-        # ---------------------------------------------------------------------
+        # Attractive Boxed & Centered Header Banner (Every Page)
         banner_x = 12.0
         banner_w = 186.0
         banner_top = 8.0
@@ -589,9 +583,6 @@ class CustomQuizPDF(FPDF):
             self.set_y(cursor_y + 1.5)
 
     def footer(self) -> None:
-        """
-        2. Larger, Bold Footer Text (11.5pt Bold) separated by a clean divider line.
-        """
         fr, fg, fb = self.footer_rgb
         self.set_y(-15.5)
         self.set_draw_color(fr, fg, fb)
