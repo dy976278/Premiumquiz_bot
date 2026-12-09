@@ -9,7 +9,7 @@ Features:
      - Mode 3: 3-Lifeline Survival (3 wrong answers allowed before elimination)
      - Mode 4: Fastest Finger First (speed + accuracy weighted scoring)
   2. Live Question Mechanics:
-     - Live Remaining Time countdown on the question message even after submissions
+     - Live Remaining Time countdown refreshed every 5 seconds (FloodWait-safe)
      - Instant post-expiry Live Explanation + 🚩 Report Question button -> Owner DM
      - Respects MongoDB `protect_content` setting
   3. APScheduler Smart Scheduler:
@@ -54,6 +54,7 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    filters,
 )
 
 from config import AUTO_PAUSE_MISSED_LIMIT, settings
@@ -166,6 +167,7 @@ class LiveQuizSession:
     answer_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     runner_task: asyncio.Task[Any] | None = None
     pause_notice_msg_id: int | None = None
+    flood_until: float = 0.0
 
     def __post_init__(self) -> None:
         self.resume_event.set()
@@ -274,7 +276,6 @@ def _prepare_session_questions(quiz: dict[str, Any]) -> list[PreparedQuestion]:
 def _register_report_token(session: LiveQuizSession, q: PreparedQuestion) -> str:
     """Store compact lookup metadata for the 🚩 Report Question button."""
     if len(REPORTABLE_QUESTIONS) > 2000:
-        # Evict oldest entries to prevent unbounded memory growth on 24x7 hosts
         oldest_keys = list(REPORTABLE_QUESTIONS.keys())[:500]
         for k in oldest_keys:
             REPORTABLE_QUESTIONS.pop(k, None)
@@ -330,29 +331,52 @@ async def _safe_edit_message(
     text: str,
     *,
     reply_markup: InlineKeyboardMarkup | None = None,
+    session: LiveQuizSession | None = None,
+    critical: bool = False,
 ) -> bool:
-    """Flood-safe message editor for live countdown updates."""
-    try:
-        await bot.edit_message_text(
-            chat_id=chat_id,
-            message_id=message_id,
-            text=text,
-            reply_markup=reply_markup,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
-        return True
-    except BadRequest as exc:
-        if "message is not modified" in str(exc).lower():
+    """
+    Flood-safe message editor.
+    - Non-critical countdown ticks skip edits cleanly during active FloodWait (`session.flood_until`)
+      so the quiz timer never stalls.
+    - Critical edits (final expired explanation + Report button, pause banner) honor `RetryAfter` and retry.
+    """
+    now_m = time.monotonic()
+    if session is not None and not critical and now_m < session.flood_until:
+        return False
+
+    max_attempts = 3 if critical else 1
+    for attempt in range(max_attempts):
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                reply_markup=reply_markup,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
             return True
-        logger.debug("Edit message BadRequest in chat %s: %s", chat_id, exc)
-        return False
-    except RetryAfter as exc:
-        await asyncio.sleep(float(exc.retry_after) + 0.5)
-        return False
-    except TelegramError as exc:
-        logger.debug("Edit message error in chat %s: %s", chat_id, exc)
-        return False
+        except BadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return True
+            logger.debug("Edit message BadRequest in chat %s: %s", chat_id, exc)
+            return False
+        except RetryAfter as exc:
+            wait_sec = float(exc.retry_after) + 1.0
+            logger.warning("Telegram RetryAfter (%ss) in chat %s during message edit.", exc.retry_after, chat_id)
+            if session is not None:
+                session.flood_until = max(session.flood_until, time.monotonic() + wait_sec)
+            if critical and attempt + 1 < max_attempts:
+                await asyncio.sleep(wait_sec)
+                continue
+            return False
+        except TelegramError as exc:
+            logger.debug("Edit message error in chat %s: %s", chat_id, exc)
+            if critical and attempt + 1 < max_attempts:
+                await asyncio.sleep(0.6)
+                continue
+            return False
+    return False
 
 
 # =============================================================================
@@ -409,11 +433,9 @@ def _build_live_question_keyboard(
         )
 
     rows: list[list[InlineKeyboardButton]] = []
-    # Arrange 2 buttons per row (clean on mobile screens)
     for i in range(0, len(opt_buttons), 2):
         rows.append(opt_buttons[i : i + 2])
 
-    # Owner Control Row (enforced strictly in callback handler)
     ctrl_btn = (
         InlineKeyboardButton("▶️ Resume", callback_data=f"lqctrl:{session.session_id}:resume")
         if session.paused
@@ -437,7 +459,6 @@ def _format_expired_question_text(
     correct_lbl = OPTION_LABELS[q.correct_index] if q.correct_index < len(OPTION_LABELS) else str(q.correct_index + 1)
     correct_opt = q.options[q.correct_index] if q.correct_index < len(q.options) else ""
 
-    # Per-question stats
     q_correct = 0
     q_wrong = 0
     fastest_name: str | None = None
@@ -461,7 +482,6 @@ def _format_expired_question_text(
         marker = "✅" if idx == q.correct_index else "▫️"
         option_lines.append(f"{marker} <b>({lbl})</b> {_h(opt)}")
 
-    # Build explanation block (support Hindi/English bilingual cleanly)
     exp_parts: list[str] = []
     if q.explanation_en:
         exp_parts.append(_h(q.explanation_en))
@@ -490,7 +510,7 @@ def _format_expired_question_text(
 
 
 # =============================================================================
-# LIVE QUIZ EXECUTION LOOP (COUNTDOWN + AUTO-PAUSE + END DELIVERABLES)
+# LIVE QUIZ EXECUTION LOOP (5-SEC COUNTDOWN + AUTO-PAUSE + END DELIVERABLES)
 # =============================================================================
 
 async def _run_animated_countdown(bot: Any, chat_id: int, quiz_title: str, mode: str, protect: bool) -> None:
@@ -578,7 +598,10 @@ async def _trigger_inactivity_autopause(bot: Any, session: LiveQuizSession) -> N
 
 
 async def _run_single_question(bot: Any, session: LiveQuizSession, q: PreparedQuestion) -> None:
-    """Send one question, run its live remaining countdown, reveal explanation & report button."""
+    """
+    Send one question, update Live Remaining Time strictly every 5 seconds with
+    RetryAfter (FloodWait) protection, and immediately reveal Live Explanation on expiry.
+    """
     session.current_q_index = q.index
     session.current_q_answered_users = set()
     session.current_q_remaining = float(session.timer_sec)
@@ -599,70 +622,68 @@ async def _run_single_question(bot: Any, session: LiveQuizSession, q: PreparedQu
         return
 
     session.current_q_msg_id = q_msg.message_id
-    session.current_q_started_at = time.monotonic()
+    now_m = time.monotonic()
+    session.current_q_started_at = now_m
+    deadline = now_m + float(session.timer_sec)
 
-    # Live countdown loop (updates remaining time cleanly without tripping Telegram flood limits)
-    remaining = float(session.timer_sec)
-    last_edit_at = time.monotonic()
-    last_displayed_sec = int(remaining)
-    last_displayed_answers = 0
+    # Strict 5-second countdown refresh cadence (prevents group FloodWait)
+    EDIT_INTERVAL_SEC = 5.0
+    next_edit_at = now_m + EDIT_INTERVAL_SEC
 
-    while remaining > 0 and not session.stopped:
-        # Handle mid-question manual Owner pause
+    while not session.stopped:
+        now_m = time.monotonic()
+        remaining = max(0.0, deadline - now_m)
+        session.current_q_remaining = remaining
+
+        if remaining <= 0.0:
+            break
+
+        # Handle mid-question manual Owner pause without losing remaining time
         if session.paused:
             session.current_q_accepting = False
-            session.current_q_remaining = remaining
+            frozen_remaining = remaining
             await _safe_edit_message(
                 bot,
                 session.chat_id,
                 q_msg.message_id,
-                _format_live_question_text(session, q, max(1, int(remaining)), paused_label="PAUSED BY OWNER"),
+                _format_live_question_text(session, q, max(1, int(round(frozen_remaining))), paused_label="PAUSED BY OWNER"),
                 reply_markup=_build_live_question_keyboard(session, q),
+                session=session,
+                critical=True,
             )
             ok = await _wait_if_paused(bot, session)
             if not ok or session.stopped:
                 break
-            # Restore answering upon resume
+            resumed_m = time.monotonic()
             session.current_q_accepting = True
-            session.current_q_started_at = time.monotonic() - (session.timer_sec - remaining)
-            last_edit_at = 0.0  # Force immediate UI refresh
-
-        tick = min(1.0, remaining)
-        await asyncio.sleep(tick)
-        remaining = max(0.0, remaining - tick)
-        session.current_q_remaining = remaining
-
-        if session.stopped or session.paused:
+            deadline = resumed_m + frozen_remaining
+            session.current_q_started_at = resumed_m - (session.timer_sec - frozen_remaining)
+            next_edit_at = resumed_m  # Refresh timer immediately upon resume
             continue
 
-        sec_int = int(round(remaining))
-        ans_cnt = len(session.current_q_answered_users)
-        now_m = time.monotonic()
-
-        # Smart edit cadence: every 3s when >10s left, every 2s when <=10s, or when answer count changes (min 2s gap)
-        min_gap = 2.0 if sec_int <= 10 else 3.5
-        should_refresh = (
-            sec_int > 0
-            and (now_m - last_edit_at) >= min_gap
-            and (sec_int != last_displayed_sec or ans_cnt != last_displayed_answers)
-        )
-        if should_refresh:
+        # Trigger live remaining time edit strictly every 5 seconds (when > 1s left)
+        if now_m >= next_edit_at and remaining > 1.0:
+            sec_int = max(1, int(round(remaining)))
             await _safe_edit_message(
                 bot,
                 session.chat_id,
                 q_msg.message_id,
                 _format_live_question_text(session, q, sec_int),
                 reply_markup=_build_live_question_keyboard(session, q),
+                session=session,
+                critical=False,
             )
-            last_edit_at = time.monotonic()
-            last_displayed_sec = sec_int
-            last_displayed_answers = ans_cnt
+            next_edit_at = time.monotonic() + EDIT_INTERVAL_SEC
 
-    # Close question immediately on timer expiry or stop
+        # Sleep in short responsive slices (0.5s) so pause/stop reacts instantly
+        # while Telegram message edits stay strictly capped at once per 5 seconds
+        await asyncio.sleep(min(0.5, remaining))
+
+    # Lock question immediately on expiry or stop
     session.current_q_accepting = False
     session.current_q_remaining = 0.0
 
-    # Update message with Live Explanation + 🚩 Report Question button
+    # Critical edit: immediately show Live Explanation + 🚩 Report Question button
     report_token = _register_report_token(session, q)
     expired_text = _format_expired_question_text(session, q)
     report_kb = InlineKeyboardMarkup(
@@ -674,6 +695,8 @@ async def _run_single_question(bot: Any, session: LiveQuizSession, q: PreparedQu
         q_msg.message_id,
         expired_text,
         reply_markup=report_kb,
+        session=session,
+        critical=True,
     )
 
     # Track consecutive unanswered questions for Auto-Pause
@@ -735,7 +758,6 @@ async def _session_runner(bot: Any, bot_username: str, session: LiveQuizSession)
             protect_content=session.protect_content,
         )
     finally:
-        # Remove active session registry entry cleanly
         if ACTIVE_SESSIONS.get(session.chat_id) is session:
             ACTIVE_SESSIONS.pop(session.chat_id, None)
 
@@ -756,7 +778,6 @@ def _build_ranked_results(session: LiveQuizSession) -> list[dict[str, Any]]:
         accuracy = round((player.correct_count / attempted) * 100.0, 2) if attempted > 0 else 0.0
         avg_time = round(player.total_time_sec / attempted, 2) if attempted > 0 else 0.0
 
-        # Compute exact score
         if session.mode == "fastest_finger":
             final_score = round(player.score, 2)
         else:
@@ -764,7 +785,6 @@ def _build_ranked_results(session: LiveQuizSession) -> list[dict[str, Any]]:
             deduction = round(player.wrong_count * session.negative_marking, 3)
             final_score = round(raw - deduction, 3)
 
-        # Build wrong_or_skipped_questions + full answer log for MongoDB & Revision PDF
         wrong_or_skipped: list[dict[str, Any]] = []
         answer_log: list[dict[str, Any]] = []
 
@@ -842,7 +862,6 @@ def _build_ranked_results(session: LiveQuizSession) -> list[dict[str, Any]]:
             }
         )
 
-    # Sort: highest score -> highest accuracy -> lowest average time -> most correct
     ranked.sort(
         key=lambda r: (
             -r["final_score"],
@@ -876,7 +895,6 @@ def _format_text_scorecard(session: LiveQuizSession, ranked: list[dict[str, Any]
         lines.append("\n<i>No answers were submitted during this quiz.</i>")
         return "\n".join(lines)
 
-    # Top-3 Special Awards & Badges Podium
     podium_badges = [
         ("🥇", "🏆 CHAMPION — Gold Medalist"),
         ("🥈", "⭐ RUNNER-UP — Silver Star"),
@@ -893,7 +911,6 @@ def _format_text_scorecard(session: LiveQuizSession, ranked: list[dict[str, Any]
             f"   └ Score: <b>{entry['final_score']:g}</b> | Acc: <b>{entry['accuracy']:.1f}%</b> | Avg: <b>{entry['avg_time']:.2f}s</b>"
         )
 
-    # Full Detailed Ranking Table (clean text format)
     lines.append("\n📊 <b>FULL LEADERBOARD</b>")
     for rank_num, entry in enumerate(ranked[:30], start=1):
         p = entry["player"]
@@ -914,10 +931,7 @@ def _format_text_scorecard(session: LiveQuizSession, ranked: list[dict[str, Any]
 
 
 def _generate_fallback_html_notes(quiz: dict[str, Any], preset: dict[str, Any] | None) -> Path:
-    """
-    Self-contained responsive Hindi/English HTML notes generator used as fallback
-    if `utils.pdf_maker.generate_quiz_notes_html` is not yet deployed.
-    """
+    """Self-contained responsive HTML notes fallback."""
     colors = dict(DEFAULT_PDF_COLORS)
     if preset and isinstance(preset.get("colors"), dict):
         colors.update(preset["colors"])
@@ -1075,30 +1089,17 @@ async def _finalize_session(bot: Any, bot_username: str, session: LiveQuizSessio
     html_path: Path | None = None
     try:
         try:
-            from utils.pdf_maker import generate_quiz_notes_pdf
+            from utils.pdf_maker import generate_quiz_notes_bundle
 
-            pdf_path = await asyncio.to_thread(
-                generate_quiz_notes_pdf,
+            pdf_path, html_path = await asyncio.to_thread(
+                generate_quiz_notes_bundle,
                 quiz=session.quiz_doc,
                 preset=preset,
             )
         except ImportError:
-            logger.warning("utils/pdf_maker.py not yet available; skipping auto PDF delivery.")
-        except Exception:
-            logger.exception("Auto Explanation Notes PDF generation failed for %s", session.quiz_id)
-
-        try:
-            from utils.pdf_maker import generate_quiz_notes_html
-
-            html_path = await asyncio.to_thread(
-                generate_quiz_notes_html,
-                quiz=session.quiz_doc,
-                preset=preset,
-            )
-        except (ImportError, AttributeError):
             html_path = await asyncio.to_thread(_generate_fallback_html_notes, session.quiz_doc, preset)
         except Exception:
-            logger.exception("Auto Explanation Notes HTML generation failed for %s", session.quiz_id)
+            logger.exception("Auto Explanation Notes bundle generation failed for %s", session.quiz_id)
 
         if pdf_path and pdf_path.is_file():
             with pdf_path.open("rb") as fp:
@@ -1617,7 +1618,6 @@ async def cb_submit_live_answer(update: Update, context: ContextTypes.DEFAULT_TY
             await query.answer()
             return
 
-        # Fetch or register participant
         player = session.players.get(user.id)
         if player is None:
             initial_lives = 1 if session.mode == "sudden_death" else 3
@@ -1629,7 +1629,6 @@ async def cb_submit_live_answer(update: Update, context: ContextTypes.DEFAULT_TY
             )
             session.players[user.id] = player
 
-        # Enforce elimination for Mode 2 (Sudden Death) & Mode 3 (3-Lifeline Survival)
         if player.eliminated:
             await query.answer(
                 f"💀 You were eliminated on Q{(player.eliminated_at_q or 0) + 1} in {MODE_META[session.mode]['name']}!",
@@ -1637,7 +1636,6 @@ async def cb_submit_live_answer(update: Update, context: ContextTypes.DEFAULT_TY
             )
             return
 
-        # Prevent changing answer after submission
         if q_idx in player.answers:
             prev_lbl = OPTION_LABELS[player.answers[q_idx]["selected_index"]]
             await query.answer(
@@ -1893,7 +1891,6 @@ async def cb_report_question(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await query.answer("ℹ️ Report window for this question has expired.", show_alert=False)
         return
 
-    # Prevent duplicate spam reports from the same user on the same question
     reporters: set[int] = meta.setdefault("reporters", set())
     if user.id in reporters:
         await query.answer("✅ You have already reported this question to the Owner.", show_alert=False)
@@ -2003,7 +2000,6 @@ async def cb_personal_revision_pdf(update: Update, context: ContextTypes.DEFAULT
         )
         filename = f"Revision_{qid}_{user.id}.pdf"
 
-        # Prefer sending personal revision PDF directly to user's DM; fallback to group if DM blocked
         try:
             with pdf_path.open("rb") as fp:
                 await context.bot.send_document(
