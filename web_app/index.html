@@ -1132,9 +1132,9 @@
 
         const hasHi = DEVANAGARI_RE.test(text);
         const hasEn = LATIN_RE.test(text);
-        if (!hasHi || !hasEn) return text; // Monolingual -> never hide content
+        if (!hasHi || !hasEn) return text;
 
-        // Case 1: Inline bilingual split with " / " or " | " on single-line options/questions
+        // Case 1: Inline bilingual split with " / " or " | "
         if (!text.includes("\n") && (text.includes(" / ") || text.includes(" | "))) {
           const sep = text.includes(" / ") ? " / " : " | ";
           const parts = text.split(sep).map((p) => p.trim()).filter(Boolean);
@@ -1148,7 +1148,7 @@
           }
         }
 
-        // Case 2: Multi-line bilingual blocks (filter lines by script)
+        // Case 2: Multi-line bilingual blocks
         const lines = text.split(/\r?\n/);
         const hiLines = [];
         const enLines = [];
@@ -1162,7 +1162,6 @@
           } else if (lineHasEn && !lineHasHi) {
             enLines.push(trimmed);
           } else {
-            // Mixed line (e.g. "1. (A) ..."): keep in both if needed, or split on " / "
             if (trimmed.includes(" / ")) {
               const parts = trimmed.split(" / ");
               if (parts.length === 2 && DEVANAGARI_RE.test(parts[0]) !== DEVANAGARI_RE.test(parts[1])) {
@@ -1199,7 +1198,6 @@
           if (en && en !== hi) return filterBilingualText(en, "en");
           return filterBilingualText(base || hi, "en") || "No explanation available.";
         }
-        // "all"
         if (en && hi && en !== hi) return en + "\n\n" + hi;
         return en || hi || base || "No detailed explanation provided for this question.";
       }
@@ -1314,7 +1312,6 @@
 
         renderLobby(fullData);
 
-        // If deep-linked directly with ?mode=wrong or ?mode=retest and user has wrong questions, start Wrong-Only Retest cleanly
         if ((urlMode === "wrong" || urlMode === "retest") && fullData.has_previous_wrong) {
           await window.startWrongOnlyRetest();
           return;
@@ -1418,6 +1415,10 @@
         state.resultData = null;
         state.sessionStartedAt = Date.now();
         state.questionEnteredAt = Date.now();
+
+        // QA Fix: Always re-enable the Confirm Submit button for Full & Wrong-Only Retests
+        const confirmBtn = document.getElementById("btn-confirm-submit");
+        if (confirmBtn) confirmBtn.disabled = false;
 
         document.getElementById("tab-warning-banner").classList.add("hidden");
 
@@ -1595,7 +1596,6 @@
         const q = state.questions[idx];
         if (!q) return;
 
-        // In Practice Mode, lock choice after first selection so learning feedback stays intact
         if (state.mode === "practice" && typeof state.answers[idx] === "number") {
           return;
         }
