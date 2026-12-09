@@ -2,7 +2,7 @@
 handlers/quiz_creator.py
 Production-ready Quiz Creation, Owner Administration, Live Model Switcher,
 Hybrid Customization Flow (Button + Typed Text Priority), Post-Creation Dashboard,
-Live Quiz Scheduler, and Custom PDF Branding Studio.
+APScheduler Live Quiz Scheduler, and Custom PDF/HTML Branding Studio.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ import html
 import logging
 import re
 import secrets
-import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -36,7 +35,6 @@ from ai_engine import ai_engine, to_db_questions
 from config import MAX_TELEGRAM_FILE_MB, settings
 from database import DEFAULT_PDF_COLORS, db
 from file_parser import (
-    FileParseError,
     FileTooLargeError,
     ParseResult,
     is_gdrive_url,
@@ -195,6 +193,29 @@ def _h(value: Any) -> str:
     return html.escape(str(value or ""))
 
 
+def _typed_text(update: Update) -> str | None:
+    """
+    Return user-typed text ONLY for genuine Message updates.
+    Never treats a CallbackQuery's underlying bot prompt message as typed text.
+    """
+    if update.callback_query is not None:
+        return None
+    if update.effective_message and update.effective_message.text:
+        return update.effective_message.text.strip()
+    return None
+
+
+def _build_cbt_webapp_url(quiz_id: str) -> str:
+    """Build normalized HTTPS Mini App URL regardless of whether WEBAPP_URL ends with /app."""
+    base = settings.WEBAPP_URL.rstrip("/")
+    if not base:
+        return ""
+    if not base.endswith("/app") and "?" not in base:
+        base = f"{base}/app"
+    sep = "&" if "?" in base else "?"
+    return f"{base}{sep}quiz_id={quiz_id}"
+
+
 def _parse_yes_no_text(raw: str) -> bool | None:
     token = (raw or "").strip().lower()
     if token in {"yes", "y", "true", "1", "on", "enable", "enabled", "haan", "han", "हां", "हाँ"}:
@@ -298,15 +319,15 @@ def _build_dashboard_content(
 
     clean_bot_user = bot_username.lstrip("@")
     group_launch_url = f"https://t.me/{clean_bot_user}?startgroup=launch_{qid}"
+    webapp_target = _build_cbt_webapp_url(qid)
 
     # Telegram allows WebAppInfo inline buttons ONLY in private chats
-    if settings.WEBAPP_URL and is_private_chat:
-        sep = "&" if "?" in settings.WEBAPP_URL else "?"
+    if webapp_target and is_private_chat:
         webapp_button = InlineKeyboardButton(
             text="📱 Launch in Bot Mini App",
-            web_app=WebAppInfo(url=f"{settings.WEBAPP_URL}{sep}quiz_id={qid}"),
+            web_app=WebAppInfo(url=webapp_target),
         )
-    elif settings.WEBAPP_URL:
+    elif webapp_target:
         webapp_button = InlineKeyboardButton(
             text="📱 Launch in Bot Mini App",
             url=f"https://t.me/{clean_bot_user}?start=cbt_{qid}",
@@ -513,12 +534,10 @@ def _render_models_panel(info: dict[str, Any]) -> tuple[str, InlineKeyboardMarku
         ]
     ]
 
-    # Top live Gemini models (capped cleanly so callback_data stays < 64 bytes)
     for idx, mid in enumerate(live_gemini[:8]):
         prefix = "⭐ " if active_gemini and active_gemini[0] == mid else "💎 "
         rows.append([InlineKeyboardButton(f"{prefix}{mid}", callback_data=f"mdl:setg:{idx}")])
 
-    # Top live Groq models
     for idx, mid in enumerate(live_groq[:5]):
         prefix = "⭐ " if active_groq and active_groq[0] == mid else "🦙 "
         rows.append([InlineKeyboardButton(f"{prefix}{mid}", callback_data=f"mdl:setr:{idx}")])
@@ -668,21 +687,11 @@ async def start_new_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     _clear_draft(context)
     keyboard = InlineKeyboardMarkup(
         [
-            [
-                InlineKeyboardButton("📝 Bulk Copy-Paste Text (100+ Qs)", callback_data="src:text"),
-            ],
-            [
-                InlineKeyboardButton("📄 PDF / CSV / Excel / Photo (≤20MB)", callback_data="src:file"),
-            ],
-            [
-                InlineKeyboardButton("☁️ Google Drive Link (>20MB)", callback_data="src:gdrive"),
-            ],
-            [
-                InlineKeyboardButton("✨ AI Topic Generator", callback_data="src:ai"),
-            ],
-            [
-                InlineKeyboardButton("❌ Cancel", callback_data="qc:cancel"),
-            ],
+            [InlineKeyboardButton("📝 Bulk Copy-Paste Text (100+ Qs)", callback_data="src:text")],
+            [InlineKeyboardButton("📄 PDF / CSV / Excel / Photo (≤20MB)", callback_data="src:file")],
+            [InlineKeyboardButton("☁️ Google Drive Link (>20MB)", callback_data="src:gdrive")],
+            [InlineKeyboardButton("✨ AI Topic Generator", callback_data="src:ai")],
+            [InlineKeyboardButton("❌ Cancel", callback_data="qc:cancel")],
         ]
     )
     text = (
@@ -771,14 +780,11 @@ async def cb_choose_source(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     return STATE_CHOOSE_SOURCE
 
 
-# --- Direct shortcut handlers when user immediately uploads/pastes in STATE_CHOOSE_SOURCE ---
-
 @authorized_only
 async def receive_direct_text_in_source(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    msg = update.effective_message
-    if msg is None or not msg.text:
+    text = _typed_text(update)
+    if not text:
         return STATE_CHOOSE_SOURCE
-    text = msg.text.strip()
     if is_gdrive_url(text):
         return await handle_gdrive_input(update, context)
     context.user_data["bulk_buffer"] = [text]
@@ -788,10 +794,10 @@ async def receive_direct_text_in_source(update: Update, context: ContextTypes.DE
 @authorized_only
 async def receive_bulk_text_chunk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     msg = update.effective_message
-    if msg is None or not msg.text:
+    text = _typed_text(update)
+    if msg is None or not text:
         return STATE_AWAIT_BULK_TEXT
 
-    text = msg.text.strip()
     if is_gdrive_url(text) and not context.user_data.get("bulk_buffer"):
         return await handle_gdrive_input(update, context)
 
@@ -869,7 +875,10 @@ async def _process_bulk_text_buffer(update: Update, context: ContextTypes.DEFAUL
         )
     except Exception as exc:
         logger.exception("Bulk text parsing failed")
-        await status_msg.edit_text(f"❌ Parsing failed: {_h(exc)}\n\nPlease re-paste cleanly or /cancel.", parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(
+            f"❌ Parsing failed: {_h(exc)}\n\nPlease re-paste cleanly or /cancel.",
+            parse_mode=ParseMode.HTML,
+        )
         return STATE_AWAIT_BULK_TEXT
 
     context.user_data.pop("bulk_buffer", None)
@@ -942,7 +951,10 @@ async def handle_file_upload(update: Update, context: ContextTypes.DEFAULT_TYPE)
     except Exception as exc:
         local_path.unlink(missing_ok=True)
         logger.exception("Telegram file parsing failed")
-        await status_msg.edit_text(f"❌ Could not parse file: {_h(exc)}\n\nSend another file or /cancel.", parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(
+            f"❌ Could not parse file: {_h(exc)}\n\nSend another file or /cancel.",
+            parse_mode=ParseMode.HTML,
+        )
         return STATE_AWAIT_FILE
 
     clean_stem = re.sub(r"[_\-]+", " ", Path(orig_name).stem).strip().title() or "Uploaded Quiz"
@@ -962,10 +974,10 @@ async def handle_file_upload(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def handle_gdrive_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Handle Google Drive link download & batched extraction (>20 MB files supported)."""
     msg = update.effective_message
-    if msg is None or not msg.text:
+    url = _typed_text(update)
+    if msg is None or not url:
         return STATE_AWAIT_GDRIVE
 
-    url = msg.text.strip()
     if not is_gdrive_url(url):
         await msg.reply_text(
             "⚠️ That does not look like a valid Google Drive link.\n"
@@ -990,7 +1002,10 @@ async def handle_gdrive_input(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
     except Exception as exc:
         logger.exception("Google Drive file parsing failed")
-        await status_msg.edit_text(f"❌ Google Drive parsing failed: {_h(exc)}\n\nSend another link or /cancel.", parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(
+            f"❌ Google Drive parsing failed: {_h(exc)}\n\nSend another link or /cancel.",
+            parse_mode=ParseMode.HTML,
+        )
         return STATE_AWAIT_GDRIVE
 
     ocr_note = f", OCR pages: {result.ocr_pages_count}" if result.ocr_pages_count else ""
@@ -1010,11 +1025,12 @@ async def handle_gdrive_input(update: Update, context: ContextTypes.DEFAULT_TYPE
 @authorized_only
 async def handle_ai_topic(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     msg = update.effective_message
-    if msg is None or not msg.text:
+    topic_text = _typed_text(update)
+    if msg is None or not topic_text:
         return STATE_AWAIT_AI_TOPIC
 
     draft = _get_draft(context)
-    draft["ai_topic"] = msg.text.strip()
+    draft["ai_topic"] = topic_text
 
     keyboard = InlineKeyboardMarkup(
         [
@@ -1044,16 +1060,16 @@ async def handle_ai_topic(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def handle_ai_count(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     draft = _get_draft(context)
     count: int | None = None
+    typed_raw = _typed_text(update)
 
-    if update.callback_query and update.callback_query.data:
+    if typed_raw is not None:
+        if typed_raw.isdigit():
+            count = int(typed_raw)
+    elif update.callback_query and update.callback_query.data:
         await update.callback_query.answer()
         val = update.callback_query.data.split(":", 1)[1]
         if val.isdigit():
             count = int(val)
-    elif update.effective_message and update.effective_message.text:
-        raw = update.effective_message.text.strip()
-        if raw.isdigit():
-            count = int(raw)
 
     if count is None or not (1 <= count <= 150):
         await _safe_edit_or_reply(update, "⚠️ Please tap a button or type a number between <b>1 and 150</b>.")
@@ -1082,11 +1098,13 @@ async def handle_ai_count(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 @authorized_only
 async def handle_ai_language_and_generate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     draft = _get_draft(context)
-    if update.callback_query and update.callback_query.data:
+    typed_raw = _typed_text(update)
+
+    if typed_raw is not None:
+        language = typed_raw
+    elif update.callback_query and update.callback_query.data:
         await update.callback_query.answer()
         language = update.callback_query.data.split(":", 1)[1]
-    elif update.effective_message and update.effective_message.text:
-        language = update.effective_message.text.strip()
     else:
         return STATE_AWAIT_AI_LANG
 
@@ -1117,7 +1135,10 @@ async def handle_ai_language_and_generate(update: Update, context: ContextTypes.
         )
     except Exception as exc:
         logger.exception("AI topic generation failed")
-        await status_msg.edit_text(f"❌ AI generation failed: {_h(exc)}\n\nPlease try again with /newquiz.", parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(
+            f"❌ AI generation failed: {_h(exc)}\n\nPlease try again with /newquiz.",
+            parse_mode=ParseMode.HTML,
+        )
         _clear_draft(context)
         return ConversationHandler.END
 
@@ -1196,10 +1217,11 @@ async def _prompt_quiz_id(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 @authorized_only
 async def step_quiz_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     draft = _get_draft(context)
+    typed_raw = _typed_text(update)
 
-    # PRIORITY RULE: Typed text ALWAYS overrides default/button
-    if update.effective_message and update.effective_message.text:
-        typed = update.effective_message.text.strip().upper()
+    # PRIORITY RULE: Genuine typed text ALWAYS overrides default/button
+    if typed_raw is not None:
+        typed = typed_raw.upper()
         if not QUIZ_ID_RE.match(typed):
             await update.effective_message.reply_text(
                 "⚠️ Custom Quiz ID must be 3–32 characters (letters, numbers, `-` or `_`). Try again or tap Auto ID."
@@ -1239,8 +1261,9 @@ async def step_quiz_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 @authorized_only
 async def step_title(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     draft = _get_draft(context)
-    if update.effective_message and update.effective_message.text:
-        draft["title"] = update.effective_message.text.strip()[:180]
+    typed_raw = _typed_text(update)
+    if typed_raw is not None:
+        draft["title"] = typed_raw[:180]
     elif update.callback_query and update.callback_query.data:
         await update.callback_query.answer()
         draft["title"] = (draft.get("suggested_title") or "Mock Test Paper")[:180]
@@ -1269,8 +1292,9 @@ async def step_title(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 @authorized_only
 async def step_subject(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     draft = _get_draft(context)
-    if update.effective_message and update.effective_message.text:
-        draft["subject"] = update.effective_message.text.strip()[:100]
+    typed_raw = _typed_text(update)
+    if typed_raw is not None:
+        draft["subject"] = typed_raw[:100]
     elif update.callback_query and update.callback_query.data:
         await update.callback_query.answer()
         draft["subject"] = update.callback_query.data.split(":", 1)[1][:100]
@@ -1298,8 +1322,9 @@ async def step_subject(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 @authorized_only
 async def step_topic(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     draft = _get_draft(context)
-    if update.effective_message and update.effective_message.text:
-        draft["topic"] = update.effective_message.text.strip()[:120]
+    typed_raw = _typed_text(update)
+    if typed_raw is not None:
+        draft["topic"] = typed_raw[:120]
     elif update.callback_query and update.callback_query.data:
         await update.callback_query.answer()
         val = update.callback_query.data.split(":", 1)[1]
@@ -1327,8 +1352,9 @@ async def step_topic(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 @authorized_only
 async def step_timer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     draft = _get_draft(context)
-    if update.effective_message and update.effective_message.text:
-        parsed_timer = _parse_timer_text(update.effective_message.text)
+    typed_raw = _typed_text(update)
+    if typed_raw is not None:
+        parsed_timer = _parse_timer_text(typed_raw)
         if parsed_timer is None:
             await update.effective_message.reply_text(
                 "⚠️ Invalid timer. Type a number between <b>5 and 600</b> seconds (e.g., <code>25</code>) or tap a button.",
@@ -1365,8 +1391,9 @@ async def step_timer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 @authorized_only
 async def step_negative(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     draft = _get_draft(context)
-    if update.effective_message and update.effective_message.text:
-        parsed_neg = _parse_negative_text(update.effective_message.text)
+    typed_raw = _typed_text(update)
+    if typed_raw is not None:
+        parsed_neg = _parse_negative_text(typed_raw)
         if parsed_neg is None:
             await update.effective_message.reply_text(
                 "⚠️ Invalid negative marking. Type a number between <b>0 and 5</b> (e.g., <code>0.25</code> or <code>1/3</code>).",
@@ -1402,8 +1429,9 @@ async def step_negative(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 @authorized_only
 async def step_shuffle_q(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     draft = _get_draft(context)
-    if update.effective_message and update.effective_message.text:
-        parsed_bool = _parse_yes_no_text(update.effective_message.text)
+    typed_raw = _typed_text(update)
+    if typed_raw is not None:
+        parsed_bool = _parse_yes_no_text(typed_raw)
         if parsed_bool is None:
             await update.effective_message.reply_text("⚠️ Please reply <b>Yes</b> or <b>No</b> (or tap a button).", parse_mode=ParseMode.HTML)
             return STATE_CUSTOM_SHUFFLE_Q
@@ -1436,8 +1464,9 @@ async def step_shuffle_q(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 @authorized_only
 async def step_shuffle_opt_and_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     draft = _get_draft(context)
-    if update.effective_message and update.effective_message.text:
-        parsed_bool = _parse_yes_no_text(update.effective_message.text)
+    typed_raw = _typed_text(update)
+    if typed_raw is not None:
+        parsed_bool = _parse_yes_no_text(typed_raw)
         if parsed_bool is None:
             await update.effective_message.reply_text("⚠️ Please reply <b>Yes</b> or <b>No</b> (or tap a button).", parse_mode=ParseMode.HTML)
             return STATE_CUSTOM_SHUFFLE_OPT
@@ -1490,53 +1519,8 @@ async def step_shuffle_opt_and_save(update: Update, context: ContextTypes.DEFAUL
 
 
 # =============================================================================
-# 6. LIVE QUIZ SCHEDULER FLOW (DATE & TIME PICKER + CUSTOM TEXT)
+# 6. LIVE QUIZ SCHEDULER FLOW (WIRED TO APSCHEDULER 5M / 1M / 3-2-1 ALERTS)
 # =============================================================================
-
-async def _execute_scheduled_quiz_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """JobQueue callback executed at the scheduled IST datetime."""
-    job = context.job
-    if job is None or not isinstance(job.data, dict):
-        return
-    data = job.data
-    quiz_id = data["quiz_id"]
-    target_chat_id = int(data["target_chat_id"])
-    host_user_id = int(data["host_user_id"])
-    job_key = data["job_key"]
-
-    scheduled_registry: dict[str, Any] = context.bot_data.setdefault("scheduled_quizzes", {})
-    scheduled_registry.pop(job_key, None)
-
-    try:
-        from handlers.live_quiz import launch_live_quiz_session
-
-        await launch_live_quiz_session(
-            context=context,
-            chat_id=target_chat_id,
-            quiz_id=quiz_id,
-            host_user_id=host_user_id,
-        )
-    except ImportError:
-        # Clean fallback if invoked before live_quiz module is wired
-        quiz = await db.get_quiz(quiz_id)
-        title = quiz["title"] if quiz else quiz_id
-        await context.bot.send_message(
-            chat_id=target_chat_id,
-            text=f"⏰ <b>Scheduled Quiz Ready:</b> {_h(title)} (<code>{_h(quiz_id)}</code>)\n"
-            f"Run <code>/startquiz {_h(quiz_id)}</code> to begin!",
-            parse_mode=ParseMode.HTML,
-        )
-    except Exception as exc:
-        logger.exception("Scheduled quiz execution failed for %s in chat %s", quiz_id, target_chat_id)
-        try:
-            await context.bot.send_message(
-                chat_id=host_user_id,
-                text=f"⚠️ Scheduled quiz <code>{_h(quiz_id)}</code> failed to launch in chat <code>{target_chat_id}</code>: {_h(exc)}",
-                parse_mode=ParseMode.HTML,
-            )
-        except TelegramError:
-            pass
-
 
 @authorized_only
 async def sched_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1577,12 +1561,15 @@ async def sched_set_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not sched_ctx:
         return ConversationHandler.END
 
-    if update.effective_message and update.effective_message.text:
-        raw = update.effective_message.text.strip()
-        if not raw.lstrip("-").isdigit():
-            await update.effective_message.reply_text("⚠️ Please enter a valid numeric Chat ID (e.g., <code>-1001234567890</code>).", parse_mode=ParseMode.HTML)
+    typed_raw = _typed_text(update)
+    if typed_raw is not None:
+        if not typed_raw.lstrip("-").isdigit():
+            await update.effective_message.reply_text(
+                "⚠️ Please enter a valid numeric Chat ID (e.g., <code>-1001234567890</code>).",
+                parse_mode=ParseMode.HTML,
+            )
             return STATE_SCHED_CHAT
-        sched_ctx["target_chat_id"] = int(raw)
+        sched_ctx["target_chat_id"] = int(typed_raw)
     elif update.callback_query and update.callback_query.data:
         await update.callback_query.answer()
         sched_ctx["target_chat_id"] = int(update.callback_query.data.split(":", 1)[1])
@@ -1621,11 +1608,9 @@ def _parse_ist_datetime(raw: str) -> datetime | None:
     now_ist = datetime.now(IST)
     for fmt in ("%Y-%m-%d %H:%M", "%d-%m-%Y %H:%M", "%Y/%m/%d %H:%M", "%d/%m/%Y %H:%M"):
         try:
-            dt = datetime.strptime(text, fmt).replace(tzinfo=IST)
-            return dt
+            return datetime.strptime(text, fmt).replace(tzinfo=IST)
         except ValueError:
             continue
-    # Time-only HH:MM
     try:
         t = datetime.strptime(text, "%H:%M")
         candidate = now_ist.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
@@ -1645,9 +1630,10 @@ async def sched_confirm_datetime(update: Update, context: ContextTypes.DEFAULT_T
 
     now_ist = datetime.now(IST)
     run_at: datetime | None = None
+    typed_raw = _typed_text(update)
 
-    if update.effective_message and update.effective_message.text:
-        run_at = _parse_ist_datetime(update.effective_message.text)
+    if typed_raw is not None:
+        run_at = _parse_ist_datetime(typed_raw)
     elif update.callback_query and update.callback_query.data:
         await update.callback_query.answer()
         parts = update.callback_query.data.split(":")
@@ -1670,44 +1656,40 @@ async def sched_confirm_datetime(update: Update, context: ContextTypes.DEFAULT_T
         )
         return STATE_SCHED_DATETIME
 
-    if context.job_queue is None:
-        await _safe_edit_or_reply(update, "❌ Scheduler JobQueue is not enabled on this bot instance.")
+    try:
+        from handlers.live_quiz import schedule_live_quiz_with_alerts
+
+        rec = await schedule_live_quiz_with_alerts(
+            application=context.application,
+            chat_id=int(sched_ctx["target_chat_id"]),
+            quiz_id=sched_ctx["quiz_id"],
+            host_user_id=user.id,
+            run_at_ist=run_at,
+            mode="normal",
+        )
+    except Exception as exc:
+        logger.exception("APScheduler scheduling failed")
+        await _safe_edit_or_reply(update, f"❌ Could not schedule quiz: {_h(exc)}")
         context.user_data.pop("sched_ctx", None)
         return ConversationHandler.END
 
-    delay_sec = max(1.0, (run_at - now_ist).total_seconds())
-    job_key = f"sched_{sched_ctx['quiz_id']}_{secrets.token_hex(3)}"
-    job_payload = {
-        "job_key": job_key,
-        "quiz_id": sched_ctx["quiz_id"],
-        "quiz_title": sched_ctx["quiz_title"],
-        "target_chat_id": sched_ctx["target_chat_id"],
-        "host_user_id": user.id,
-        "run_at_ist": run_at.strftime("%Y-%m-%d %H:%M IST"),
-    }
-
-    context.job_queue.run_once(
-        _execute_scheduled_quiz_job,
-        when=delay_sec,
-        data=job_payload,
-        name=job_key,
-    )
-    context.bot_data.setdefault("scheduled_quizzes", {})[job_key] = job_payload
     context.user_data.pop("sched_ctx", None)
-
     await _safe_edit_or_reply(
         update,
-        f"✅ <b>Live Quiz Scheduled!</b>\n\n"
-        f"📝 <b>Quiz:</b> {_h(job_payload['quiz_title'])} (<code>{_h(job_payload['quiz_id'])}</code>)\n"
-        f"📍 <b>Target Chat:</b> <code>{job_payload['target_chat_id']}</code>\n"
-        f"🗓 <b>Scheduled For:</b> <code>{_h(job_payload['run_at_ist'])}</code>\n"
-        f"🔑 <b>Job ID:</b> <code>{_h(job_key)}</code>",
+        f"✅ <b>Live Quiz Scheduled (APScheduler)!</b>\n\n"
+        f"📝 <b>Quiz:</b> {_h(rec['quiz_title'])} (<code>{_h(rec['quiz_id'])}</code>)\n"
+        f"📍 <b>Target Chat:</b> <code>{rec['chat_id']}</code>\n"
+        f"🗓 <b>Scheduled For:</b> <code>{_h(rec['run_at_ist'])}</code>\n"
+        f"🔑 <b>Schedule ID:</b> <code>{_h(rec['schedule_id'])}</code>\n\n"
+        "• 5-min Group Announcement: Enabled\n"
+        "• 1-min Warning Alert: Enabled\n"
+        "• 3-2-1 Animated Countdown: Enabled",
     )
     return ConversationHandler.END
 
 
 # =============================================================================
-# 7. INSTANT CUSTOM EXPLANATION NOTES PDF STUDIO & PRESET SAVER
+# 7. INSTANT CUSTOM EXPLANATION NOTES PDF/HTML STUDIO & PRESET SAVER
 # =============================================================================
 
 async def _build_initial_pdf_draft(quiz: dict[str, Any], user_id: int) -> dict[str, Any]:
@@ -1747,7 +1729,7 @@ def _render_pdf_studio_panel(pdf_ctx: dict[str, Any]) -> tuple[str, InlineKeyboa
         f"Right={'✅' if pdf_ctx.get('right_logo') else '❌'} | "
         f"Watermark={'✅' if pdf_ctx.get('watermark_logo') else '❌'}\n"
         f"• <b>Accent / Answer Colors:</b> <code>{_h(colors.get('accent_color'))}</code> / <code>{_h(colors.get('answer_color'))}</code>\n\n"
-        "<i>Customize any element below, generate the PDF immediately, or save your branding preset to MongoDB:</i>"
+        "<i>Customize any element below, generate PDF + HTML immediately, or save your branding preset to MongoDB:</i>"
     )
     keyboard = InlineKeyboardMarkup(
         [
@@ -1777,7 +1759,7 @@ def _render_pdf_studio_panel(pdf_ctx: dict[str, Any]) -> tuple[str, InlineKeyboa
                 InlineKeyboardButton("🎨 Answer Color", callback_data="pdfedit:color_answer_color"),
             ],
             [
-                InlineKeyboardButton("📄 Generate & Send PDF Now", callback_data="pdfact:generate"),
+                InlineKeyboardButton("📄 Generate & Send PDF + HTML Now", callback_data="pdfact:generate"),
             ],
             [
                 InlineKeyboardButton("💾 Save as Default PDF Preset", callback_data="pdfact:save_preset"),
@@ -1963,7 +1945,7 @@ async def pdf_studio_action(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return STATE_PDF_MENU
 
     if action == "generate":
-        await query.answer("Generating Custom PDF...")
+        await query.answer("Generating Custom PDF + HTML Notes...")
         quiz = await db.get_quiz(pdf_ctx["quiz_id"])
         if not quiz:
             await _safe_edit_or_reply(update, "❌ Quiz no longer exists.")
@@ -1971,43 +1953,55 @@ async def pdf_studio_action(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
         status = await context.bot.send_message(
             chat_id=chat.id,
-            text="📄 Rendering Hindi/English Explanation Notes PDF with WeasyPrint...",
+            text="📄 Rendering Hindi/English Explanation Notes (PDF + HTML) with WeasyPrint...",
         )
         pdf_path: Path | None = None
+        html_path: Path | None = None
         try:
-            from utils.pdf_maker import generate_quiz_notes_pdf
+            from utils.pdf_maker import generate_quiz_notes_bundle
 
-            pdf_path = await asyncio.to_thread(
-                generate_quiz_notes_pdf,
+            pdf_path, html_path = await asyncio.to_thread(
+                generate_quiz_notes_bundle,
                 quiz=quiz,
                 preset=pdf_ctx,
             )
             protect = await db.get_protect_content()
-            safe_filename = re.sub(r"[^A-Za-z0-9_\-]+", "_", quiz["title"])[:50] or quiz["quiz_id"]
+            safe_filename = re.sub(r"[^A-Za-z0-9_\-]+", "_", quiz["title"])[:46] or quiz["quiz_id"]
+
             with pdf_path.open("rb") as pdf_file:
                 await context.bot.send_document(
                     chat_id=chat.id,
                     document=pdf_file,
                     filename=f"{safe_filename}_{quiz['quiz_id']}_Notes.pdf",
                     caption=(
-                        f"📄 <b>{_h(quiz['title'])}</b>\n"
+                        f"📄 <b>{_h(quiz['title'])} (PDF)</b>\n"
                         f"🆔 Quiz ID: <code>{_h(quiz['quiz_id'])}</code> • {quiz.get('total_questions', 0)} Questions with Explanations"
                     ),
                     parse_mode=ParseMode.HTML,
                     protect_content=protect,
                 )
+
+            with html_path.open("rb") as html_file:
+                await context.bot.send_document(
+                    chat_id=chat.id,
+                    document=html_file,
+                    filename=f"{safe_filename}_{quiz['quiz_id']}_Notes.html",
+                    caption=f"🌐 <b>{_h(quiz['title'])} (Offline HTML)</b>",
+                    parse_mode=ParseMode.HTML,
+                    protect_content=protect,
+                )
+
             await status.delete()
-        except ImportError:
-            await status.edit_text("⚠️ PDF module `utils/pdf_maker.py` is not deployed yet.")
         except Exception as exc:
-            logger.exception("PDF generation failed for quiz %s", quiz["quiz_id"])
-            await status.edit_text(f"❌ PDF generation failed: {_h(exc)}", parse_mode=ParseMode.HTML)
+            logger.exception("PDF/HTML generation failed for quiz %s", quiz["quiz_id"])
+            await status.edit_text(f"❌ Export failed: {_h(exc)}", parse_mode=ParseMode.HTML)
         finally:
-            if pdf_path is not None:
-                try:
-                    pdf_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            for temp_f in (pdf_path, html_path):
+                if temp_f is not None:
+                    try:
+                        temp_f.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         return STATE_PDF_MENU
 
     return STATE_PDF_MENU
