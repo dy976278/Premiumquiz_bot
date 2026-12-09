@@ -1,0 +1,1985 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>CBT Exam Mini App</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: var(--tg-theme-bg-color, #f1f5f9);
+      --card: var(--tg-theme-secondary-bg-color, #ffffff);
+      --text: var(--tg-theme-text-color, #0f172a);
+      --muted: var(--tg-theme-hint-color, #64748b);
+      --accent: var(--tg-theme-button-color, #2563eb);
+      --accent-text: var(--tg-theme-button-text-color, #ffffff);
+      --border: rgba(100, 116, 139, 0.22);
+      --ok: #16a34a;
+      --ok-bg: rgba(22, 163, 74, 0.13);
+      --err: #dc2626;
+      --err-bg: rgba(220, 38, 38, 0.12);
+      --warn: #d97706;
+      --warn-bg: rgba(217, 119, 6, 0.14);
+      --review: #7c3aed;
+      --review-bg: rgba(124, 58, 237, 0.14);
+      --shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+      --radius: 14px;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", "Noto Sans Devanagari", Roboto, sans-serif;
+      font-size: 15px;
+      line-height: 1.5;
+      min-height: 100vh;
+      overscroll-behavior-y: contain;
+    }
+
+    .hidden { display: none !important; }
+
+    .container {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 12px 12px 92px 12px;
+    }
+
+    /* Cards & Common Elements */
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      box-shadow: var(--shadow);
+      margin-bottom: 12px;
+    }
+
+    .title-lg {
+      margin: 0 0 6px 0;
+      font-size: 19px;
+      font-weight: 800;
+      line-height: 1.3;
+    }
+
+    .subtitle {
+      margin: 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 10px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    .pill.accent { border-color: var(--accent); color: var(--accent); }
+    .pill.warn { border-color: var(--warn); color: var(--warn); background: var(--warn-bg); }
+    .pill.ok { border-color: var(--ok); color: var(--ok); background: var(--ok-bg); }
+    .pill.err { border-color: var(--err); color: var(--err); background: var(--err-bg); }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: 1px solid transparent;
+      border-radius: 11px;
+      padding: 11px 14px;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: transform 0.08s ease, opacity 0.15s ease, background 0.15s ease;
+      font-family: inherit;
+      text-decoration: none;
+    }
+
+    .btn:active { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-block { width: 100%; }
+
+    .btn-primary { background: var(--accent); color: var(--accent-text); }
+    .btn-success { background: var(--ok); color: #fff; }
+    .btn-danger { background: var(--err); color: #fff; }
+    .btn-review { background: var(--review); color: #fff; }
+    .btn-outline {
+      background: transparent;
+      color: var(--text);
+      border-color: var(--border);
+    }
+    .btn-soft {
+      background: var(--bg);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    .btn-sm {
+      padding: 7px 11px;
+      font-size: 12.5px;
+      border-radius: 9px;
+    }
+
+    /* Mode Selector Cards */
+    .mode-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+      margin-top: 12px;
+    }
+
+    .mode-card {
+      text-align: left;
+      background: var(--card);
+      border: 1.5px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      cursor: pointer;
+      color: var(--text);
+      transition: border-color 0.15s ease, transform 0.08s ease;
+    }
+
+    .mode-card:active { transform: scale(0.99); }
+    .mode-card.exam { border-left: 5px solid var(--accent); }
+    .mode-card.practice { border-left: 5px solid var(--ok); }
+    .mode-card.retest-full { border-left: 5px solid var(--warn); }
+    .mode-card.retest-wrong { border-left: 5px solid var(--err); }
+
+    .mode-title {
+      font-size: 15.5px;
+      font-weight: 800;
+      margin-bottom: 4px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .mode-desc {
+      font-size: 12.8px;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+
+    /* Sticky Exam Top Header */
+    .exam-topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      padding: 9px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .q-counter {
+      font-weight: 800;
+      font-size: 14px;
+      white-space: nowrap;
+    }
+
+    .timer-badge {
+      font-variant-numeric: tabular-nums;
+      font-weight: 800;
+      font-size: 13.5px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    .timer-badge.urgent {
+      background: var(--err-bg);
+      border-color: var(--err);
+      color: var(--err);
+      animation: pulse 1s infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.65; }
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* Toolbar Row (Bilingual, Bookmark, Mark for Review) */
+    .tools-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .lang-group {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 2px;
+    }
+
+    .lang-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 5px 9px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+
+    .lang-btn.active {
+      background: var(--accent);
+      color: var(--accent-text);
+    }
+
+    .flag-group {
+      display: flex;
+      gap: 6px;
+    }
+
+    .icon-toggle {
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      border-radius: 9px;
+      padding: 6px 10px;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .icon-toggle.bookmarked {
+      background: var(--warn-bg);
+      border-color: var(--warn);
+      color: var(--warn);
+    }
+
+    .icon-toggle.marked-review {
+      background: var(--review-bg);
+      border-color: var(--review);
+      color: var(--review);
+    }
+
+    /* Tab-Switch Warning Strip */
+    .warning-banner {
+      background: var(--err-bg);
+      border: 1px solid var(--err);
+      color: var(--err);
+      border-radius: 11px;
+      padding: 9px 12px;
+      font-size: 12.8px;
+      font-weight: 700;
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* Question Formatting (Statements, Assertion-Reason, Match the Following) */
+    .q-meta-strip {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+
+    .q-stem {
+      font-size: 16px;
+      font-weight: 700;
+      line-height: 1.58;
+      word-break: break-word;
+    }
+
+    .q-line { margin: 0 0 6px 0; }
+    .q-line:last-child { margin-bottom: 0; }
+
+    .q-ar-box {
+      background: var(--bg);
+      border-left: 3.5px solid var(--accent);
+      padding: 8px 10px;
+      border-radius: 0 8px 8px 0;
+      margin: 6px 0;
+      font-weight: 600;
+      font-size: 14.8px;
+    }
+
+    .q-stmt-item {
+      padding: 5px 9px;
+      margin: 5px 0;
+      background: var(--bg);
+      border-radius: 7px;
+      font-weight: 600;
+      font-size: 14.5px;
+    }
+
+    .q-match-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 8px 0;
+      font-size: 13.8px;
+      font-weight: 600;
+    }
+
+    .q-match-table td {
+      border: 1px solid var(--border);
+      padding: 7px 9px;
+      vertical-align: top;
+      width: 50%;
+    }
+
+    /* Options */
+    .options-list {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      margin-top: 14px;
+    }
+
+    .option-btn {
+      width: 100%;
+      text-align: left;
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 12px 13px;
+      border-radius: 12px;
+      border: 1.5px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      font-size: 14.6px;
+      line-height: 1.45;
+      cursor: pointer;
+      font-family: inherit;
+      transition: border-color 0.12s ease, background 0.12s ease;
+    }
+
+    .option-btn:active { transform: scale(0.995); }
+
+    .opt-key {
+      flex: 0 0 26px;
+      height: 26px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12.5px;
+      font-weight: 800;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      margin-top: 1px;
+    }
+
+    .opt-body {
+      flex: 1 1 auto;
+      word-break: break-word;
+    }
+
+    .option-btn.selected {
+      border-color: var(--accent);
+      background: rgba(37, 99, 235, 0.10);
+    }
+    .option-btn.selected .opt-key {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-text);
+    }
+
+    .option-btn.correct {
+      border-color: var(--ok);
+      background: var(--ok-bg);
+    }
+    .option-btn.correct .opt-key {
+      background: var(--ok);
+      border-color: var(--ok);
+      color: #fff;
+    }
+
+    .option-btn.wrong {
+      border-color: var(--err);
+      background: var(--err-bg);
+    }
+    .option-btn.wrong .opt-key {
+      background: var(--err);
+      border-color: var(--err);
+      color: #fff;
+    }
+
+    /* Practice Mode Instant Explanation Box */
+    .exp-box {
+      margin-top: 13px;
+      padding: 12px 13px;
+      border-radius: 11px;
+      background: var(--bg);
+      border-left: 4px solid var(--accent);
+      font-size: 13.8px;
+      line-height: 1.55;
+    }
+
+    .exp-box-title {
+      font-weight: 800;
+      font-size: 12.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--accent);
+      margin-bottom: 4px;
+    }
+
+    /* Sticky Bottom Navigation Bar */
+    .bottom-nav {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 45;
+      background: var(--card);
+      border-top: 1px solid var(--border);
+      padding: 9px 12px calc(9px + env(safe-area-inset-bottom));
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      max-width: 760px;
+      margin: 0 auto;
+    }
+
+    .bottom-nav .btn { flex: 1; }
+
+    /* Question Palette Slide-Up Drawer */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      background: rgba(15, 23, 42, 0.55);
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+    }
+
+    .drawer-sheet {
+      width: 100%;
+      max-width: 760px;
+      max-height: 82vh;
+      background: var(--card);
+      border-radius: 18px 18px 0 0;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .drawer-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+
+    .legend-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+
+    .legend-dot {
+      display: inline-block;
+      width: 11px;
+      height: 11px;
+      border-radius: 3px;
+      margin-right: 4px;
+      vertical-align: middle;
+    }
+
+    .palette-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(46px, 1fr));
+      gap: 8px;
+      overflow-y: auto;
+      padding: 2px 0 12px 0;
+    }
+
+    .pal-item {
+      position: relative;
+      height: 42px;
+      border-radius: 10px;
+      border: 1.5px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-weight: 800;
+      font-size: 13.5px;
+      cursor: pointer;
+    }
+
+    .pal-item.answered { background: var(--ok); border-color: var(--ok); color: #fff; }
+    .pal-item.review { background: var(--review); border-color: var(--review); color: #fff; }
+    .pal-item.answered-review {
+      background: linear-gradient(135deg, var(--ok) 50%, var(--review) 50%);
+      border-color: var(--review);
+      color: #fff;
+    }
+    .pal-item.current {
+      outline: 2.5px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .pal-bm-dot {
+      position: absolute;
+      top: -4px;
+      right: -4px;
+      font-size: 11px;
+      line-height: 1;
+    }
+
+    /* Scorecard & Results */
+    .text-scorecard {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      white-space: pre-wrap;
+      font-size: 13px;
+      line-height: 1.6;
+      margin: 10px 0 14px 0;
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .stat-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 10px 12px;
+    }
+
+    .stat-label { font-size: 11.8px; color: var(--muted); font-weight: 600; }
+    .stat-value { font-size: 18px; font-weight: 800; margin-top: 2px; }
+
+    .action-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      margin-top: 12px;
+    }
+
+    .filter-tabs {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+      margin-bottom: 10px;
+    }
+
+    .filter-tab {
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .filter-tab.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-text);
+    }
+
+    .review-card {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 13px;
+      margin-bottom: 10px;
+      background: var(--card);
+    }
+
+    .review-card.status-correct { border-left: 4px solid var(--ok); }
+    .review-card.status-wrong { border-left: 4px solid var(--err); }
+    .review-card.status-skipped { border-left: 4px solid var(--warn); }
+
+    /* Quiz Picker List (when opened without quiz_id) */
+    .quiz-list-item {
+      width: 100%;
+      text-align: left;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 13px;
+      margin-bottom: 9px;
+      cursor: pointer;
+      color: var(--text);
+    }
+
+    /* Toast & Modal */
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 78px;
+      transform: translateX(-50%);
+      z-index: 120;
+      background: #0f172a;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      max-width: 90vw;
+      text-align: center;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: rgba(15, 23, 42, 0.6);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+
+    .modal-box {
+      width: 100%;
+      max-width: 420px;
+      background: var(--card);
+      border-radius: 16px;
+      padding: 18px;
+      border: 1px solid var(--border);
+    }
+
+    .loader-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 60vh;
+      gap: 12px;
+      text-align: center;
+    }
+
+    .spinner {
+      width: 36px;
+      height: 36px;
+      border: 3.5px solid var(--border);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+
+  <!-- LOADING VIEW -->
+  <div id="view-loading" class="container">
+    <div class="loader-wrap">
+      <div class="spinner"></div>
+      <div id="loading-text" style="font-weight:700;">Verifying Telegram session &amp; loading quiz...</div>
+    </div>
+  </div>
+
+  <!-- ERROR VIEW -->
+  <div id="view-error" class="container hidden">
+    <div class="card" style="margin-top:24px; text-align:center;">
+      <div style="font-size:36px; margin-bottom:8px;">🔒</div>
+      <h2 class="title-lg" id="error-title">Unable to Load CBT Mini App</h2>
+      <p class="subtitle" id="error-desc" style="margin-bottom:14px;"></p>
+      <button class="btn btn-primary" onclick="window.location.reload()">🔄 Retry</button>
+    </div>
+  </div>
+
+  <!-- QUIZ PICKER VIEW (When opened at /app without ?quiz_id=...) -->
+  <div id="view-picker" class="container hidden">
+    <div class="card">
+      <h1 class="title-lg">📚 Select a CBT Quiz</h1>
+      <p class="subtitle" id="picker-user-greet">Choose any available test paper below to begin.</p>
+    </div>
+    <div id="picker-list"></div>
+  </div>
+
+  <!-- MODE LOBBY VIEW -->
+  <div id="view-lobby" class="container hidden">
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+        <div>
+          <span class="pill accent" id="lobby-qid">QZ-000</span>
+          <h1 class="title-lg" id="lobby-title" style="margin-top:8px;">Quiz Title</h1>
+          <p class="subtitle" id="lobby-sub">Subject • Topic</p>
+        </div>
+        <button class="btn btn-soft btn-sm" id="btn-back-picker" onclick="loadQuizList()">☰ All</button>
+      </div>
+
+      <div class="pill-row">
+        <span class="pill" id="lobby-qcount">❓ 0 Questions</span>
+        <span class="pill" id="lobby-timer">⏱ 30s / Q</span>
+        <span class="pill warn" id="lobby-neg">➖ Negative: 0</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:800; font-size:15px;">Select Your Mode</div>
+      <div class="subtitle">Choose Exam simulation, instant Practice feedback, or Targeted Retest.</div>
+
+      <div class="mode-grid">
+        <button class="mode-card exam" onclick="startSession('exam', 'full')">
+          <div class="mode-title">
+            <span>🎓 1. Exam Mode (CBT Simulation)</span>
+            <span class="pill accent">Timed</span>
+          </div>
+          <div class="mode-desc">
+            Live countdown timer, exact negative marking, Tab-Switch monitoring alert, question palette, and final submission scorecard.
+          </div>
+        </button>
+
+        <button class="mode-card practice" onclick="startSession('practice', 'full')">
+          <div class="mode-title">
+            <span>💡 2. Practice Mode (Learn Instantly)</span>
+            <span class="pill ok">Instant Exp</span>
+          </div>
+          <div class="mode-desc">
+            Immediate green/red answer verification with detailed bilingual explanation right after selecting any option.
+          </div>
+        </button>
+
+        <button class="mode-card retest-full" onclick="startSession('exam', 'full', true)">
+          <div class="mode-title">
+            <span>🔁 3A. Retest Mode — Full Quiz Retest</span>
+            <span class="pill warn">Full Paper</span>
+          </div>
+          <div class="mode-desc">
+            Re-attempt the entire quiz fresh in CBT mode to improve speed and accuracy.
+          </div>
+        </button>
+
+        <button class="mode-card retest-wrong" id="btn-lobby-wrong-retest" onclick="startWrongOnlyRetest()">
+          <div class="mode-title">
+            <span>🎯 3B. Retest Mode — Wrong &amp; Skipped Only</span>
+            <span class="pill err" id="lobby-wrong-badge">0 Qs</span>
+          </div>
+          <div class="mode-desc" id="lobby-wrong-desc">
+            Practice ONLY the questions you answered wrong or skipped in your previous attempt.
+          </div>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ACTIVE CBT EXAM / PRACTICE VIEW -->
+  <div id="view-cbt" class="hidden">
+    <header class="exam-topbar">
+      <div class="topbar-left">
+        <button class="btn btn-soft btn-sm" onclick="openPalette()" title="Question Palette">☰ Grid</button>
+        <span class="q-counter" id="cbt-q-counter">Q 1 / 20</span>
+      </div>
+      <div class="topbar-right">
+        <span class="timer-badge" id="cbt-timer">00:00</span>
+        <button class="btn btn-danger btn-sm" id="btn-top-submit" onclick="openSubmitModal()">Submit</button>
+      </div>
+    </header>
+
+    <div class="container">
+      <!-- Tab-Switch / Visibility Warning -->
+      <div id="tab-warning-banner" class="warning-banner hidden">
+        <span id="tab-warning-text">⚠️ Tab switch detected! Stay on the exam screen.</span>
+        <button class="btn btn-sm" style="background:transparent; color:var(--err); padding:2px 6px;" onclick="dismissTabBanner()">✕</button>
+      </div>
+
+      <!-- Pro Student Controls Bar -->
+      <div class="tools-row">
+        <div class="lang-group" id="bilingual-toggle">
+          <button class="lang-btn active" data-lang="all" onclick="setLanguageMode('all')">Both</button>
+          <button class="lang-btn" data-lang="en" onclick="setLanguageMode('en')">EN</button>
+          <button class="lang-btn" data-lang="hi" onclick="setLanguageMode('hi')">हिंदी</button>
+        </div>
+
+        <div class="flag-group">
+          <button class="icon-toggle" id="btn-bookmark" onclick="toggleBookmark()">🔖 Bookmark</button>
+          <button class="icon-toggle" id="btn-review" onclick="toggleMarkReview()">🟣 Review</button>
+        </div>
+      </div>
+
+      <!-- Question Card -->
+      <div class="card" id="question-card">
+        <div class="q-meta-strip">
+          <span id="cbt-mode-chip">🎓 Exam Mode</span>
+          <span id="cbt-marks-chip">+1 / -0</span>
+        </div>
+
+        <div class="q-stem" id="cbt-q-text"></div>
+        <div class="options-list" id="cbt-options"></div>
+
+        <!-- Clear Selection (Exam Mode) -->
+        <div id="clear-resp-row" style="margin-top:10px; text-align:right;">
+          <button class="btn btn-outline btn-sm" onclick="clearCurrentAnswer()">🧹 Clear Response</button>
+        </div>
+
+        <!-- Practice Mode Instant Explanation -->
+        <div id="practice-exp-box" class="exp-box hidden">
+          <div class="exp-box-title" id="practice-exp-header">Detailed Explanation</div>
+          <div id="practice-exp-body"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom Nav -->
+    <nav class="bottom-nav">
+      <button class="btn btn-outline" id="btn-prev" onclick="goPrev()">◀ Prev</button>
+      <button class="btn btn-soft" onclick="openPalette()">📋 Palette</button>
+      <button class="btn btn-primary" id="btn-next" onclick="goNext()">Next ▶</button>
+    </nav>
+  </div>
+
+  <!-- END SCREEN / RESULT SCORECARD VIEW -->
+  <div id="view-result" class="container hidden">
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+        <h1 class="title-lg" style="margin:0;">🏁 Exam Scorecard</h1>
+        <span class="pill accent" id="res-mode-pill">CBT Exam</span>
+      </div>
+      <p class="subtitle" id="res-quiz-title" style="margin-top:4px;"></p>
+
+      <div class="stats-grid" style="margin-top:12px;">
+        <div class="stat-box">
+          <div class="stat-label">Final Score</div>
+          <div class="stat-value" id="res-score" style="color:var(--accent);">0 / 0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Accuracy</div>
+          <div class="stat-value" id="res-accuracy" style="color:var(--ok);">0%</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Correct / Wrong / Skip</div>
+          <div class="stat-value" id="res-breakdown" style="font-size:15px;">0 / 0 / 0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Avg Time / Question</div>
+          <div class="stat-value" id="res-avgtime" style="font-size:16px;">0.0s</div>
+        </div>
+      </div>
+
+      <!-- Clean Text-Based Scorecard -->
+      <div class="text-scorecard" id="res-text-scorecard"></div>
+
+      <!-- Primary Post-Quiz Actions -->
+      <div class="action-stack">
+        <button class="btn btn-primary btn-block" id="btn-send-rev-pdf" onclick="sendPersonalRevisionPdf()">
+          📄 Get Personal Revision PDF (Wrong / Skipped)
+        </button>
+        <button class="btn btn-danger btn-block" id="btn-retest-wrong" onclick="startWrongOnlyRetest()">
+          🔄 Retest Wrong &amp; Skipped Questions
+        </button>
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-outline" style="flex:1;" onclick="returnToLobby()">🏠 Mode Lobby</button>
+          <button class="btn btn-soft" style="flex:1;" onclick="startSession('exam', 'full', true)">🔁 Full Retest</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Detailed Solution Review -->
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <h2 style="margin:0; font-size:16px; font-weight:800;">📖 Solution Review</h2>
+        <div class="lang-group">
+          <button class="lang-btn active" data-revlang="all" onclick="setReviewLang('all')">Both</button>
+          <button class="lang-btn" data-revlang="en" onclick="setReviewLang('en')">EN</button>
+          <button class="lang-btn" data-revlang="hi" onclick="setReviewLang('hi')">हिंदी</button>
+        </div>
+      </div>
+
+      <div class="filter-tabs" id="review-filter-tabs">
+        <button class="filter-tab active" data-filter="all" onclick="setReviewFilter('all')">All</button>
+        <button class="filter-tab" data-filter="wrong" onclick="setReviewFilter('wrong')">❌ Wrong</button>
+        <button class="filter-tab" data-filter="skipped" onclick="setReviewFilter('skipped')">⏭ Skipped</button>
+        <button class="filter-tab" data-filter="correct" onclick="setReviewFilter('correct')">✅ Correct</button>
+        <button class="filter-tab" data-filter="bookmarked" onclick="setReviewFilter('bookmarked')">🔖 Bookmarked</button>
+      </div>
+
+      <div id="review-list"></div>
+    </div>
+  </div>
+
+  <!-- QUESTION PALETTE DRAWER -->
+  <div id="palette-drawer" class="drawer-backdrop hidden" onclick="if(event.target===this) closePalette()">
+    <div class="drawer-sheet">
+      <div class="drawer-header">
+        <div>
+          <strong style="font-size:16px;">Question Palette</strong>
+          <div class="subtitle" id="palette-summary">0 Answered • 0 Unanswered • 0 Review</div>
+        </div>
+        <button class="btn btn-soft btn-sm" onclick="closePalette()">✕ Close</button>
+      </div>
+
+      <div class="legend-row">
+        <span><i class="legend-dot" style="background:var(--ok);"></i>Answered</span>
+        <span><i class="legend-dot" style="background:var(--bg); border:1.5px solid var(--border);"></i>Unanswered</span>
+        <span><i class="legend-dot" style="background:var(--review);"></i>Marked for Review</span>
+        <span>🔖 Bookmarked</span>
+      </div>
+
+      <div class="palette-grid" id="palette-grid"></div>
+
+      <button class="btn btn-danger btn-block" onclick="closePalette(); openSubmitModal();">
+        🏁 Final Submit Test
+      </button>
+    </div>
+  </div>
+
+  <!-- FINAL SUBMIT CONFIRMATION MODAL -->
+  <div id="submit-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeSubmitModal()">
+    <div class="modal-box">
+      <h3 style="margin:0 0 8px 0; font-size:17px;">Submit Test Now?</h3>
+      <p class="subtitle" id="submit-modal-summary" style="margin-bottom:14px;"></p>
+      <div style="display:flex; gap:8px;">
+        <button class="btn btn-outline" style="flex:1;" onclick="closeSubmitModal()">Continue Test</button>
+        <button class="btn btn-danger" style="flex:1;" id="btn-confirm-submit" onclick="submitTest(false)">✅ Submit</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const OPTION_LABELS = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
+      const tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+
+      if (tg) {
+        tg.ready();
+        tg.expand();
+        if (typeof tg.enableClosingConfirmation === "function") {
+          tg.enableClosingConfirmation();
+        }
+      }
+
+      const initData = tg ? (tg.initData || "") : "";
+      const urlParams = new URLSearchParams(window.location.search);
+      const initialQuizId = (urlParams.get("quiz_id") || "").trim().toUpperCase();
+      const initialUrlMode = (urlParams.get("mode") || "").trim().toLowerCase();
+
+      const state = {
+        user: null,
+        quizMeta: null,        // Full metadata loaded for lobby
+        activeQuiz: null,      // Active session quiz payload (full or wrong-only)
+        mode: "exam",          // "exam" | "practice"
+        isRetest: false,
+        isWrongOnly: false,
+        questions: [],
+        currentIndex: 0,
+        langMode: "all",       // "all" | "en" | "hi"
+        reviewLang: "all",
+        reviewFilter: "all",
+        answers: {},           // index -> selected_index (number)
+        markedReview: new Set(),
+        bookmarked: new Set(),
+        timeSpent: {},         // index -> cumulative seconds
+        questionEnteredAt: 0,
+        sessionStartedAt: 0,
+        remainingSec: 0,
+        timerHandle: null,
+        tabSwitches: 0,
+        submitting: false,
+        resultData: null,
+      };
+
+      // =========================================================================
+      // UTILITIES & API CLIENT
+      // =========================================================================
+
+      function haptic(type) {
+        try {
+          if (!tg || !tg.HapticFeedback) return;
+          if (type === "light" || type === "medium" || type === "heavy") {
+            tg.HapticFeedback.impactOccurred(type);
+          } else {
+            tg.HapticFeedback.notificationOccurred(type);
+          }
+        } catch (_) {}
+      }
+
+      let toastTimer = null;
+      function showToast(msg, durationMs) {
+        const el = document.getElementById("toast");
+        el.textContent = msg;
+        el.classList.remove("hidden");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.add("hidden"), durationMs || 2800);
+      }
+
+      function escapeHtml(str) {
+        return String(str == null ? "" : str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      function showView(viewId) {
+        ["view-loading", "view-error", "view-picker", "view-lobby", "view-cbt", "view-result"].forEach((id) => {
+          document.getElementById(id).classList.toggle("hidden", id !== viewId);
+        });
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
+
+      function showError(title, desc) {
+        document.getElementById("error-title").textContent = title;
+        document.getElementById("error-desc").textContent = desc;
+        showView("view-error");
+      }
+
+      async function apiRequest(path, options) {
+        if (!initData) {
+          throw new Error("Telegram authentication data (initData) is missing. Please open this CBT Mini App directly inside Telegram.");
+        }
+        const opts = Object.assign({ method: "GET" }, options || {});
+        const headers = Object.assign(
+          { "X-Telegram-Init-Data": initData },
+          opts.headers || {}
+        );
+        if (opts.body && !headers["Content-Type"]) {
+          headers["Content-Type"] = "application/json";
+        }
+        const resp = await fetch(path, Object.assign({}, opts, { headers }));
+        let data = {};
+        try {
+          data = await resp.json();
+        } catch (_) {}
+        if (!resp.ok) {
+          throw new Error(data.detail || data.message || ("HTTP Error " + resp.status));
+        }
+        return data;
+      }
+
+      function formatClock(totalSeconds) {
+        const s = Math.max(0, Math.floor(totalSeconds));
+        const hrs = Math.floor(s / 3600);
+        const mins = Math.floor((s % 3600) / 60);
+        const secs = s % 60;
+        const pad = (n) => String(n).padStart(2, "0");
+        return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+      }
+
+      // =========================================================================
+      // BILINGUAL TEXT SPLITTER & EXAM QUESTION FORMATTER
+      // =========================================================================
+
+      const DEVANAGARI_RE = /[\u0900-\u097F]/;
+      const LATIN_RE = /[A-Za-z]/;
+
+      function filterBilingualText(rawText, langMode) {
+        const text = String(rawText || "").trim();
+        if (!text || langMode === "all") return text;
+
+        const hasHi = DEVANAGARI_RE.test(text);
+        const hasEn = LATIN_RE.test(text);
+        if (!hasHi || !hasEn) return text; // Monolingual -> never hide content
+
+        // Case 1: Inline bilingual split with " / " or " | " on single-line options/questions
+        if (!text.includes("\n") && (text.includes(" / ") || text.includes(" | "))) {
+          const sep = text.includes(" / ") ? " / " : " | ";
+          const parts = text.split(sep).map((p) => p.trim()).filter(Boolean);
+          if (parts.length === 2) {
+            const p0Hi = DEVANAGARI_RE.test(parts[0]);
+            const p1Hi = DEVANAGARI_RE.test(parts[1]);
+            if (p0Hi !== p1Hi) {
+              if (langMode === "hi") return p0Hi ? parts[0] : parts[1];
+              if (langMode === "en") return p0Hi ? parts[1] : parts[0];
+            }
+          }
+        }
+
+        // Case 2: Multi-line bilingual blocks (filter lines by script)
+        const lines = text.split(/\r?\n/);
+        const hiLines = [];
+        const enLines = [];
+        lines.forEach((line) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          const lineHasHi = DEVANAGARI_RE.test(trimmed);
+          const lineHasEn = LATIN_RE.test(trimmed);
+          if (lineHasHi && !lineHasEn) {
+            hiLines.push(trimmed);
+          } else if (lineHasEn && !lineHasHi) {
+            enLines.push(trimmed);
+          } else {
+            // Mixed line (e.g. "1. (A) ..."): keep in both if needed, or split on " / "
+            if (trimmed.includes(" / ")) {
+              const parts = trimmed.split(" / ");
+              if (parts.length === 2 && DEVANAGARI_RE.test(parts[0]) !== DEVANAGARI_RE.test(parts[1])) {
+                if (DEVANAGARI_RE.test(parts[0])) {
+                  hiLines.push(parts[0].trim());
+                  enLines.push(parts[1].trim());
+                } else {
+                  enLines.push(parts[0].trim());
+                  hiLines.push(parts[1].trim());
+                }
+                return;
+              }
+            }
+            hiLines.push(trimmed);
+            enLines.push(trimmed);
+          }
+        });
+
+        if (langMode === "hi" && hiLines.length) return hiLines.join("\n");
+        if (langMode === "en" && enLines.length) return enLines.join("\n");
+        return text;
+      }
+
+      function getExplanationForLang(q, langMode) {
+        const en = String(q.explanation_en || "").trim();
+        const hi = String(q.explanation_hi || "").trim();
+        const base = String(q.explanation || "").trim();
+
+        if (langMode === "hi") {
+          if (hi) return hi;
+          return filterBilingualText(en || base, "hi") || "No explanation available.";
+        }
+        if (langMode === "en") {
+          if (en && en !== hi) return filterBilingualText(en, "en");
+          return filterBilingualText(base || hi, "en") || "No explanation available.";
+        }
+        // "all"
+        if (en && hi && en !== hi) return en + "\n\n" + hi;
+        return en || hi || base || "No detailed explanation provided for this question.";
+      }
+
+      function formatStructuredQuestionHtml(rawQuestion, langMode) {
+        const filtered = filterBilingualText(rawQuestion, langMode);
+        const lines = filtered.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        if (lines.length <= 1) {
+          return `<div class="q-line">${escapeHtml(filtered)}</div>`;
+        }
+
+        const out = [];
+        let matchRows = [];
+
+        const flushMatchTable = () => {
+          if (!matchRows.length) return;
+          const rowsHtml = matchRows
+            .map(([left, right]) => `<tr><td>${escapeHtml(left)}</td><td>${escapeHtml(right)}</td></tr>`)
+            .join("");
+          out.push(`<table class="q-match-table"><tbody>${rowsHtml}</tbody></table>`);
+          matchRows = [];
+        };
+
+        const arRe = /^(?:assertion|reason|कथन|कारण)\s*(?:\([ARar]\))?\s*[:\-–]/i;
+        const stmtRe = /^(?:\d+[\.\)]|[IVXivx]+[\.\)]|statement\s*\d+|कथन\s*\d+)\s+/i;
+        const matchRe = /^([A-Ea-e1-5][\.\)]\s*.+?)\s*(?:—|–|--|\||->)\s*([1-5A-Ea-e][\.\)]\s*.+)$/;
+
+        lines.forEach((line) => {
+          const m = line.match(matchRe);
+          if (m) {
+            matchRows.push([m[1].trim(), m[2].trim()]);
+            return;
+          }
+          flushMatchTable();
+
+          if (arRe.test(line)) {
+            out.push(`<div class="q-ar-box">${escapeHtml(line)}</div>`);
+          } else if (stmtRe.test(line)) {
+            out.push(`<div class="q-stmt-item">${escapeHtml(line)}</div>`);
+          } else {
+            out.push(`<div class="q-line">${escapeHtml(line)}</div>`);
+          }
+        });
+        flushMatchTable();
+
+        return out.join("");
+      }
+
+      // =========================================================================
+      // BOOTSTRAP: QUIZ PICKER OR DIRECT QUIZ LOBBY
+      // =========================================================================
+
+      async function bootstrap() {
+        showView("view-loading");
+        try {
+          if (initialQuizId) {
+            await loadQuizLobby(initialQuizId, initialUrlMode);
+          } else {
+            await loadQuizList();
+          }
+        } catch (err) {
+          showError("Authentication / Connection Error", err.message || String(err));
+        }
+      }
+
+      window.loadQuizList = async function () {
+        stopTimer();
+        document.getElementById("loading-text").textContent = "Loading available quizzes...";
+        showView("view-loading");
+        try {
+          const data = await apiRequest("/api/quizzes?limit=30");
+          state.user = data.user || null;
+          if (state.user && state.user.full_name) {
+            document.getElementById("picker-user-greet").textContent =
+              `Welcome, ${state.user.full_name}. Select a quiz to start CBT or Practice mode.`;
+          }
+          const listEl = document.getElementById("picker-list");
+          const quizzes = data.quizzes || [];
+          if (!quizzes.length) {
+            listEl.innerHTML = `<div class="card" style="text-align:center; color:var(--muted);">No quizzes saved yet. Create one in the Telegram Bot using /newquiz.</div>`;
+          } else {
+            listEl.innerHTML = quizzes.map((q) => `
+              <button class="quiz-list-item" onclick="openQuizFromPicker('${escapeHtml(q.quiz_id)}')">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                  <strong style="font-size:15px;">${escapeHtml(q.title)}</strong>
+                  <span class="pill accent">${escapeHtml(q.quiz_id)}</span>
+                </div>
+                <div class="subtitle" style="margin-top:4px;">
+                  ${escapeHtml(q.subject)} • ${escapeHtml(q.topic)} • ${q.total_questions} Qs • ${q.timer}s/Q
+                  ${q.negative_marking > 0 ? `• -${q.negative_marking} neg` : ""}
+                </div>
+              </button>
+            `).join("");
+          }
+          showView("view-picker");
+        } catch (err) {
+          showError("Could Not Load Quizzes", err.message || String(err));
+        }
+      };
+
+      window.openQuizFromPicker = async function (quizId) {
+        await loadQuizLobby(quizId, "");
+      };
+
+      async function loadQuizLobby(quizId, urlMode) {
+        document.getElementById("loading-text").textContent = `Loading Quiz ${quizId}...`;
+        showView("view-loading");
+
+        const fullData = await apiRequest(`/api/quiz/${encodeURIComponent(quizId)}?mode=full`);
+        state.quizMeta = fullData;
+        state.user = fullData.user || state.user;
+
+        renderLobby(fullData);
+
+        // If deep-linked directly with ?mode=wrong or ?mode=retest and user has wrong questions, start Wrong-Only Retest cleanly
+        if ((urlMode === "wrong" || urlMode === "retest") && fullData.has_previous_wrong) {
+          await window.startWrongOnlyRetest();
+          return;
+        }
+        showView("view-lobby");
+      }
+
+      function renderLobby(meta) {
+        document.getElementById("lobby-qid").textContent = meta.quiz_id;
+        document.getElementById("lobby-title").textContent = meta.title;
+        document.getElementById("lobby-sub").textContent = `${meta.subject} • ${meta.topic}`;
+        document.getElementById("lobby-qcount").textContent = `❓ ${meta.total_questions} Questions`;
+        document.getElementById("lobby-timer").textContent = `⏱ ${meta.timer}s / Q (Total ${formatClock(meta.timer * meta.total_questions)})`;
+        document.getElementById("lobby-neg").textContent =
+          meta.negative_marking > 0 ? `➖ Negative: -${meta.negative_marking}` : "➖ Negative: None";
+
+        const wrongBtn = document.getElementById("btn-lobby-wrong-retest");
+        const wrongBadge = document.getElementById("lobby-wrong-badge");
+        const wrongDesc = document.getElementById("lobby-wrong-desc");
+
+        if (meta.has_previous_wrong && meta.previous_wrong_count > 0) {
+          wrongBtn.disabled = false;
+          wrongBadge.textContent = `${meta.previous_wrong_count} Qs`;
+          wrongDesc.textContent = `Re-attempt ONLY your ${meta.previous_wrong_count} wrong/skipped questions from your latest attempt.`;
+        } else {
+          wrongBtn.disabled = true;
+          wrongBadge.textContent = "0 Qs";
+          wrongDesc.textContent = "No wrong or skipped questions found yet for this quiz. Complete an attempt first!";
+        }
+      }
+
+      window.returnToLobby = async function () {
+        stopTimer();
+        if (!state.quizMeta) {
+          await loadQuizList();
+          return;
+        }
+        try {
+          await loadQuizLobby(state.quizMeta.quiz_id, "");
+        } catch (_) {
+          showView("view-lobby");
+        }
+      };
+
+      // =========================================================================
+      // SESSION INITIALIZER (EXAM / PRACTICE / FULL RETEST / WRONG-ONLY RETEST)
+      // =========================================================================
+
+      window.startSession = async function (mode, scope, forceRetestFlag) {
+        if (!state.quizMeta) return;
+        const quizData = state.quizMeta;
+        if (!quizData.questions || !quizData.questions.length) {
+          showToast("This quiz has no questions.", 2500);
+          return;
+        }
+        launchActiveQuiz(quizData, mode, Boolean(forceRetestFlag), false);
+      };
+
+      window.startWrongOnlyRetest = async function () {
+        const qid = (state.quizMeta && state.quizMeta.quiz_id) || (state.activeQuiz && state.activeQuiz.quiz_id);
+        if (!qid) return;
+
+        stopTimer();
+        document.getElementById("loading-text").textContent = "Fetching your wrong & skipped questions...";
+        showView("view-loading");
+
+        try {
+          const uidParam = state.user && state.user.id ? `&user_id=${encodeURIComponent(state.user.id)}` : "";
+          const wrongData = await apiRequest(`/api/quiz/${encodeURIComponent(qid)}?mode=wrong${uidParam}`);
+          if (!wrongData.questions || !wrongData.questions.length) {
+            showToast("🎉 You have 0 wrong or skipped questions to retest!", 3200);
+            if (state.quizMeta) {
+              renderLobby(state.quizMeta);
+              showView("view-lobby");
+            } else {
+              await loadQuizList();
+            }
+            return;
+          }
+          launchActiveQuiz(wrongData, "exam", true, true);
+        } catch (err) {
+          showToast(err.message || "Failed loading wrong questions.", 3200);
+          showView("view-lobby");
+        }
+      };
+
+      function launchActiveQuiz(quizPayload, mode, isRetest, isWrongOnly) {
+        stopTimer();
+        state.activeQuiz = quizPayload;
+        state.mode = mode; // "exam" or "practice"
+        state.isRetest = Boolean(isRetest);
+        state.isWrongOnly = Boolean(isWrongOnly);
+        state.questions = quizPayload.questions || [];
+        state.currentIndex = 0;
+        state.answers = {};
+        state.markedReview = new Set();
+        state.bookmarked = new Set();
+        state.timeSpent = {};
+        state.tabSwitches = 0;
+        state.submitting = false;
+        state.resultData = null;
+        state.sessionStartedAt = Date.now();
+        state.questionEnteredAt = Date.now();
+
+        document.getElementById("tab-warning-banner").classList.add("hidden");
+
+        // Configure timer
+        const perQ = Math.max(5, Number(quizPayload.timer || 30));
+        state.remainingSec = perQ * state.questions.length;
+
+        const timerEl = document.getElementById("cbt-timer");
+        timerEl.classList.remove("urgent");
+        if (state.mode === "exam") {
+          timerEl.textContent = "⏱ " + formatClock(state.remainingSec);
+          startCountdownTimer();
+        } else {
+          timerEl.textContent = "💡 Practice";
+        }
+
+        const modeChip = document.getElementById("cbt-mode-chip");
+        if (state.isWrongOnly) {
+          modeChip.textContent = "🎯 Wrong/Skipped Retest";
+        } else if (state.mode === "practice") {
+          modeChip.textContent = "💡 Practice Mode";
+        } else if (state.isRetest) {
+          modeChip.textContent = "🔁 Full Quiz Retest";
+        } else {
+          modeChip.textContent = "🎓 CBT Exam Mode";
+        }
+
+        const neg = Number(quizPayload.negative_marking || 0);
+        document.getElementById("cbt-marks-chip").textContent = neg > 0 ? `+1 / -${neg}` : "+1 / 0";
+
+        showView("view-cbt");
+        renderCurrentQuestion();
+        haptic("light");
+      }
+
+      // =========================================================================
+      // COUNTDOWN TIMER & TAB-SWITCH / VISIBILITY MONITOR (EXAM MODE)
+      // =========================================================================
+
+      function startCountdownTimer() {
+        stopTimer();
+        state.timerHandle = setInterval(() => {
+          if (state.mode !== "exam" || state.submitting) return;
+          state.remainingSec = Math.max(0, state.remainingSec - 1);
+          const timerEl = document.getElementById("cbt-timer");
+          timerEl.textContent = "⏱ " + formatClock(state.remainingSec);
+          if (state.remainingSec <= 60) {
+            timerEl.classList.add("urgent");
+          }
+          if (state.remainingSec <= 0) {
+            stopTimer();
+            showToast("⏰ Time is up! Submitting your exam automatically...", 3000);
+            submitTest(true);
+          }
+        }, 1000);
+      }
+
+      function stopTimer() {
+        if (state.timerHandle) {
+          clearInterval(state.timerHandle);
+          state.timerHandle = null;
+        }
+      }
+
+      function recordCurrentQuestionTime() {
+        if (!state.questionEnteredAt || !state.questions.length) return;
+        const now = Date.now();
+        const delta = Math.max(0, (now - state.questionEnteredAt) / 1000);
+        const idx = state.currentIndex;
+        state.timeSpent[idx] = Number(((state.timeSpent[idx] || 0) + delta).toFixed(2));
+        state.questionEnteredAt = now;
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        const cbtVisible = !document.getElementById("view-cbt").classList.contains("hidden");
+        if (document.hidden && cbtVisible && state.mode === "exam" && !state.submitting) {
+          state.tabSwitches += 1;
+          const banner = document.getElementById("tab-warning-banner");
+          const txt = document.getElementById("tab-warning-text");
+          txt.textContent = `⚠️ Warning: Tab/App switch detected (${state.tabSwitches}x)! Stay on the CBT Exam screen.`;
+          banner.classList.remove("hidden");
+          haptic("warning");
+        }
+      });
+
+      window.dismissTabBanner = function () {
+        document.getElementById("tab-warning-banner").classList.add("hidden");
+      };
+
+      // =========================================================================
+      // QUESTION RENDERING & INTERACTIONS
+      // =========================================================================
+
+      function renderCurrentQuestion() {
+        const total = state.questions.length;
+        const idx = state.currentIndex;
+        const q = state.questions[idx];
+        if (!q) return;
+
+        document.getElementById("cbt-q-counter").textContent = `Q ${idx + 1} / ${total}`;
+        document.getElementById("cbt-q-text").innerHTML = formatStructuredQuestionHtml(q.question, state.langMode);
+
+        // Update bookmark & review toggle styles
+        const bmBtn = document.getElementById("btn-bookmark");
+        const isBm = state.bookmarked.has(idx);
+        bmBtn.classList.toggle("bookmarked", isBm);
+        bmBtn.textContent = isBm ? "🔖 Bookmarked" : "🔖 Bookmark";
+
+        const revBtn = document.getElementById("btn-review");
+        const isRev = state.markedReview.has(idx);
+        revBtn.classList.toggle("marked-review", isRev);
+        revBtn.textContent = isRev ? "🟣 Marked" : "🟣 Review";
+
+        // Render options
+        const selectedIdx = state.answers[idx];
+        const hasSelected = typeof selectedIdx === "number";
+        const isPracticeAnswered = state.mode === "practice" && hasSelected;
+
+        const optsEl = document.getElementById("cbt-options");
+        optsEl.innerHTML = (q.options || []).map((optText, oi) => {
+          const lbl = OPTION_LABELS[oi] || String(oi + 1);
+          const displayOpt = filterBilingualText(optText, state.langMode);
+          let cls = "option-btn";
+
+          if (isPracticeAnswered) {
+            if (oi === q.correct_index) cls += " correct";
+            else if (oi === selectedIdx) cls += " wrong";
+          } else if (hasSelected && oi === selectedIdx) {
+            cls += " selected";
+          }
+
+          return `
+            <button class="${cls}" onclick="selectOption(${oi})">
+              <span class="opt-key">${lbl}</span>
+              <span class="opt-body">${escapeHtml(displayOpt)}</span>
+            </button>
+          `;
+        }).join("");
+
+        // Show/hide Clear Response (Exam mode only)
+        document.getElementById("clear-resp-row").classList.toggle("hidden", state.mode !== "exam" || !hasSelected);
+
+        // Practice Mode Instant Explanation
+        const expBox = document.getElementById("practice-exp-box");
+        if (isPracticeAnswered) {
+          const isOk = selectedIdx === q.correct_index;
+          const correctLbl = OPTION_LABELS[q.correct_index] || String(q.correct_index + 1);
+          const headerEl = document.getElementById("practice-exp-header");
+          headerEl.textContent = isOk
+            ? `✅ Correct! Option (${correctLbl}) — Detailed Explanation`
+            : `❌ Incorrect! Correct Answer is (${correctLbl}) — Detailed Explanation`;
+          headerEl.style.color = isOk ? "var(--ok)" : "var(--err)";
+          expBox.style.borderLeftColor = isOk ? "var(--ok)" : "var(--err)";
+          document.getElementById("practice-exp-body").innerHTML =
+            escapeHtml(getExplanationForLang(q, state.langMode)).replace(/\n/g, "<br>");
+          expBox.classList.remove("hidden");
+        } else {
+          expBox.classList.add("hidden");
+        }
+
+        // Prev / Next button states
+        document.getElementById("btn-prev").disabled = idx === 0;
+        const nextBtn = document.getElementById("btn-next");
+        if (idx === total - 1) {
+          nextBtn.textContent = "Finish 🏁";
+          nextBtn.className = "btn btn-success";
+        } else {
+          nextBtn.textContent = "Next ▶";
+          nextBtn.className = "btn btn-primary";
+        }
+      }
+
+      window.selectOption = function (optIdx) {
+        const idx = state.currentIndex;
+        const q = state.questions[idx];
+        if (!q) return;
+
+        // In Practice Mode, lock choice after first selection so learning feedback stays intact
+        if (state.mode === "practice" && typeof state.answers[idx] === "number") {
+          return;
+        }
+
+        recordCurrentQuestionTime();
+        state.answers[idx] = optIdx;
+
+        if (state.mode === "practice") {
+          haptic(optIdx === q.correct_index ? "success" : "error");
+        } else {
+          haptic("light");
+        }
+        renderCurrentQuestion();
+      };
+
+      window.clearCurrentAnswer = function () {
+        if (state.mode !== "exam") return;
+        delete state.answers[state.currentIndex];
+        haptic("light");
+        renderCurrentQuestion();
+      };
+
+      window.toggleBookmark = function () {
+        const idx = state.currentIndex;
+        if (state.bookmarked.has(idx)) {
+          state.bookmarked.delete(idx);
+          showToast("Bookmark removed", 1400);
+        } else {
+          state.bookmarked.add(idx);
+          showToast("🔖 Question bookmarked", 1400);
+        }
+        haptic("light");
+        renderCurrentQuestion();
+      };
+
+      window.toggleMarkReview = function () {
+        const idx = state.currentIndex;
+        if (state.markedReview.has(idx)) {
+          state.markedReview.delete(idx);
+        } else {
+          state.markedReview.add(idx);
+          showToast("🟣 Marked for review", 1400);
+        }
+        haptic("light");
+        renderCurrentQuestion();
+      };
+
+      window.setLanguageMode = function (lang) {
+        state.langMode = lang;
+        document.querySelectorAll("#bilingual-toggle .lang-btn").forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.lang === lang);
+        });
+        renderCurrentQuestion();
+      };
+
+      window.goPrev = function () {
+        if (state.currentIndex <= 0) return;
+        recordCurrentQuestionTime();
+        state.currentIndex -= 1;
+        state.questionEnteredAt = Date.now();
+        renderCurrentQuestion();
+      };
+
+      window.goNext = function () {
+        recordCurrentQuestionTime();
+        if (state.currentIndex >= state.questions.length - 1) {
+          openSubmitModal();
+          return;
+        }
+        state.currentIndex += 1;
+        state.questionEnteredAt = Date.now();
+        renderCurrentQuestion();
+      };
+
+      window.jumpToQuestion = function (targetIdx) {
+        if (targetIdx < 0 || targetIdx >= state.questions.length) return;
+        recordCurrentQuestionTime();
+        state.currentIndex = targetIdx;
+        state.questionEnteredAt = Date.now();
+        closePalette();
+        renderCurrentQuestion();
+      };
+
+      // =========================================================================
+      // QUESTION PALETTE DRAWER
+      // =========================================================================
+
+      window.openPalette = function () {
+        const total = state.questions.length;
+        let answered = 0;
+        let reviewCount = 0;
+
+        const gridHtml = state.questions.map((_, idx) => {
+          const isAns = typeof state.answers[idx] === "number";
+          const isRev = state.markedReview.has(idx);
+          const isBm = state.bookmarked.has(idx);
+          if (isAns) answered += 1;
+          if (isRev) reviewCount += 1;
+
+          let cls = "pal-item";
+          if (isAns && isRev) cls += " answered-review";
+          else if (isRev) cls += " review";
+          else if (isAns) cls += " answered";
+          if (idx === state.currentIndex) cls += " current";
+
+          return `<button class="${cls}" onclick="jumpToQuestion(${idx})">${idx + 1}${isBm ? '<span class="pal-bm-dot">🔖</span>' : ""}</button>`;
+        }).join("");
+
+        const unanswered = total - answered;
+        document.getElementById("palette-summary").textContent =
+          `${answered} Answered • ${unanswered} Unanswered • ${reviewCount} Marked for Review`;
+        document.getElementById("palette-grid").innerHTML = gridHtml;
+        document.getElementById("palette-drawer").classList.remove("hidden");
+      };
+
+      window.closePalette = function () {
+        document.getElementById("palette-drawer").classList.add("hidden");
+      };
+
+      // =========================================================================
+      // SUBMISSION & AUTHORITATIVE BACKEND GRADING (/api/submit)
+      // =========================================================================
+
+      window.openSubmitModal = function () {
+        const total = state.questions.length;
+        const answered = Object.keys(state.answers).length;
+        const unanswered = total - answered;
+        const reviewCnt = state.markedReview.size;
+        const bmCnt = state.bookmarked.size;
+
+        document.getElementById("submit-modal-summary").textContent =
+          `Answered: ${answered}/${total} | Unanswered: ${unanswered} | Marked for Review: ${reviewCnt} | Bookmarked: ${bmCnt}.`;
+        document.getElementById("submit-modal").classList.remove("hidden");
+      };
+
+      window.closeSubmitModal = function () {
+        document.getElementById("submit-modal").classList.add("hidden");
+      };
+
+      window.submitTest = async function (autoTriggered) {
+        if (state.submitting || !state.activeQuiz) return;
+        state.submitting = true;
+        closeSubmitModal();
+        stopTimer();
+        recordCurrentQuestionTime();
+
+        const confirmBtn = document.getElementById("btn-confirm-submit");
+        if (confirmBtn) confirmBtn.disabled = true;
+
+        document.getElementById("loading-text").textContent = autoTriggered
+          ? "Time's up! Grading & saving your attempt..."
+          : "Grading your test & generating scorecard...";
+        showView("view-loading");
+
+        const totalTimeSec = Number(Math.max(1, (Date.now() - state.sessionStartedAt) / 1000).toFixed(2));
+        const answersPayload = [];
+        const wrongOrSkippedIndices = [];
+        const bookmarkedQids = [];
+        const questionIds = [];
+
+        state.questions.forEach((q, idx) => {
+          const sel = typeof state.answers[idx] === "number" ? state.answers[idx] : null;
+          const isBm = state.bookmarked.has(idx);
+          questionIds.push(q.q_id);
+          if (isBm) bookmarkedQids.push(q.q_id);
+          if (sel === null || sel !== q.correct_index) {
+            wrongOrSkippedIndices.push(idx);
+          }
+          answersPayload.push({
+            q_id: q.q_id,
+            question_index: idx,
+            selected_index: sel,
+            time_taken: Number((state.timeSpent[idx] || 0).toFixed(2)),
+            bookmarked: isBm,
+          });
+        });
+
+        try {
+          const result = await apiRequest("/api/submit", {
+            method: "POST",
+            body: JSON.stringify({
+              quiz_id: state.activeQuiz.quiz_id,
+              mode: state.isWrongOnly ? "retest" : "cbt_webapp",
+              total_time_sec: totalTimeSec,
+              answers: answersPayload,
+              wrong_or_skipped_indices: wrongOrSkippedIndices,
+              bookmarked_questions: bookmarkedQids,
+              question_ids: questionIds,
+            }),
+          });
+
+          state.resultData = result;
+          renderResultScreen(result);
+          showView("view-result");
+          haptic("success");
+        } catch (err) {
+          state.submitting = false;
+          if (confirmBtn) confirmBtn.disabled = false;
+          showError("Submission Failed", err.message || "Could not submit your attempt to the server.");
+        }
+      };
+
+      // =========================================================================
+      // END SCREEN SCORECARD, REVISION PDF & SOLUTION REVIEW
+      // =========================================================================
+
+      function getPerformanceGrade(pct) {
+        if (pct >= 90) return "🏆 Outstanding (Top Tier)";
+        if (pct >= 75) return "🥇 Excellent";
+        if (pct >= 60) return "🥈 Good — Keep Pushing";
+        if (pct >= 40) return "🥉 Average — Needs Revision";
+        return "📘 Needs Focused Practice";
+      }
+
+      function renderResultScreen(res) {
+        const pct = res.max_score > 0 ? Math.max(0, (res.final_score / res.max_score) * 100) : 0;
+        const grade = getPerformanceGrade(pct);
+
+        document.getElementById("res-mode-pill").textContent =
+          state.isWrongOnly ? "🎯 Retest (Wrong Only)" : (state.mode === "practice" ? "💡 Practice" : "🎓 CBT Exam");
+        document.getElementById("res-quiz-title").textContent = `${res.quiz_title} (${res.quiz_id})`;
+
+        document.getElementById("res-score").textContent = `${res.final_score} / ${res.max_score}`;
+        document.getElementById("res-accuracy").textContent = `${Number(res.accuracy).toFixed(1)}%`;
+        document.getElementById("res-breakdown").textContent =
+          `✅ ${res.correct_count}  ❌ ${res.wrong_count}  ⏭ ${res.skipped_count}`;
+        document.getElementById("res-avgtime").textContent = `${Number(res.avg_time_sec).toFixed(2)}s / Q`;
+
+        const studentName = (state.user && state.user.full_name) ? state.user.full_name : "Student";
+        const negLine = res.negative_marking > 0
+          ? `Negative Deduct. : -${res.negative_deduction} (-${res.negative_marking}/wrong)`
+          : `Negative Deduct. : None (0)`;
+        const tabLine = state.mode === "exam" ? `\nTab Switches     : ${state.tabSwitches}` : "";
+
+        const scorecardLines = [
+          `========== CBT EXAM SCORECARD ==========`,
+          `Student          : ${studentName}`,
+          `Quiz             : ${res.quiz_title} (${res.quiz_id})`,
+          `Status / Standing: ${grade}`,
+          `----------------------------------------`,
+          `Final Score      : ${res.final_score} / ${res.max_score} (${pct.toFixed(1)}%)`,
+          `Raw Correct Marks: +${res.raw_score}`,
+          negLine,
+          `Correct          : ${res.correct_count}`,
+          `Wrong            : ${res.wrong_count}`,
+          `Skipped          : ${res.skipped_count}`,
+          `Accuracy         : ${Number(res.accuracy).toFixed(2)}%`,
+          `Total Time       : ${formatClock(res.total_time_sec)} (${Number(res.total_time_sec).toFixed(1)}s)`,
+          `Avg Time / Q     : ${Number(res.avg_time_sec).toFixed(2)}s`,
+          `Bookmarked Qs    : ${(res.bookmarked_indices || []).length}` + tabLine,
+          `========================================`
+        ].join("\n");
+
+        document.getElementById("res-text-scorecard").textContent = scorecardLines;
+
+        // Toggle Revision PDF & Retest Wrong buttons
+        const hasWrong = Number(res.wrong_or_skipped_count || 0) > 0;
+        const pdfBtn = document.getElementById("btn-send-rev-pdf");
+        const retestBtn = document.getElementById("btn-retest-wrong");
+
+        pdfBtn.disabled = !hasWrong;
+        pdfBtn.textContent = hasWrong
+          ? `📄 Get Personal Revision PDF (${res.wrong_or_skipped_count} Wrong/Skipped)`
+          : "🎉 0 Wrong/Skipped — No Revision PDF Needed";
+
+        retestBtn.disabled = !hasWrong;
+        retestBtn.textContent = hasWrong
+          ? `🔄 Retest Wrong & Skipped Questions (${res.wrong_or_skipped_count})`
+          : "🎉 Perfect Score — Nothing to Retest";
+
+        state.reviewFilter = "all";
+        state.reviewLang = state.langMode;
+        syncReviewButtons();
+        renderSolutionReview();
+      }
+
+      window.sendPersonalRevisionPdf = async function () {
+        if (!state.resultData) return;
+        const btn = document.getElementById("btn-send-rev-pdf");
+        const origText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "⏳ Generating & Sending Revision PDF to Telegram...";
+
+        try {
+          const resp = await apiRequest("/api/send_revision_pdf", {
+            method: "POST",
+            body: JSON.stringify({
+              quiz_id: state.resultData.quiz_id,
+              attempt_id: state.resultData.attempt_id,
+            }),
+          });
+          haptic("success");
+          showToast(resp.message || "📘 Personal Revision PDF sent to your Telegram chat!", 4000);
+          btn.textContent = "✅ Sent to Your Telegram Chat!";
+        } catch (err) {
+          haptic("error");
+          showToast("❌ " + (err.message || "Failed to send Revision PDF"), 4000);
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+      };
+
+      function syncReviewButtons() {
+        document.querySelectorAll("#review-filter-tabs .filter-tab").forEach((b) => {
+          b.classList.toggle("active", b.dataset.filter === state.reviewFilter);
+        });
+        document.querySelectorAll("[data-revlang]").forEach((b) => {
+          b.classList.toggle("active", b.dataset.revlang === state.reviewLang);
+        });
+      }
+
+      window.setReviewFilter = function (filter) {
+        state.reviewFilter = filter;
+        syncReviewButtons();
+        renderSolutionReview();
+      };
+
+      window.setReviewLang = function (lang) {
+        state.reviewLang = lang;
+        syncReviewButtons();
+        renderSolutionReview();
+      };
+
+      function renderSolutionReview() {
+        const listEl = document.getElementById("review-list");
+        const items = (state.resultData && state.resultData.review) ? state.resultData.review : [];
+
+        const filtered = items.filter((item) => {
+          if (state.reviewFilter === "all") return true;
+          if (state.reviewFilter === "bookmarked") return Boolean(item.bookmarked);
+          return item.status === state.reviewFilter;
+        });
+
+        if (!filtered.length) {
+          listEl.innerHTML = `<div class="subtitle" style="text-align:center; padding:16px;">No questions match this filter.</div>`;
+          return;
+        }
+
+        listEl.innerHTML = filtered.map((item) => {
+          const statusBadge = item.status === "correct"
+            ? `<span class="pill ok">✅ Correct</span>`
+            : item.status === "wrong"
+              ? `<span class="pill err">❌ Wrong</span>`
+              : `<span class="pill warn">⏭ Skipped</span>`;
+
+          const bmBadge = item.bookmarked ? `<span class="pill warn">🔖</span>` : "";
+
+          const optsHtml = (item.options || []).map((o, oi) => {
+            const lbl = OPTION_LABELS[oi] || String(oi + 1);
+            const displayOpt = filterBilingualText(o, state.reviewLang);
+            let style = "padding:6px 9px; border-radius:8px; margin-top:5px; font-size:13.5px; border:1px solid var(--border); background:var(--bg);";
+            let tag = "";
+            if (oi === item.correct_index) {
+              style = "padding:6px 9px; border-radius:8px; margin-top:5px; font-size:13.5px; border:1px solid var(--ok); background:var(--ok-bg); font-weight:700;";
+              tag = " ✓ Correct";
+            } else if (item.selected_index !== null && oi === item.selected_index) {
+              style = "padding:6px 9px; border-radius:8px; margin-top:5px; font-size:13.5px; border:1px solid var(--err); background:var(--err-bg); font-weight:700;";
+              tag = " ✗ Your Choice";
+            }
+            return `<div style="${style}"><strong>(${lbl})</strong> ${escapeHtml(displayOpt)}${tag}</div>`;
+          }).join("");
+
+          const expText = getExplanationForLang(item, state.reviewLang);
+
+          return `
+            <div class="review-card status-${escapeHtml(item.status)}">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px;">
+                <strong style="font-size:13.5px;">Q.${item.index + 1} (${Number(item.time_taken || 0).toFixed(1)}s)</strong>
+                <div style="display:flex; gap:4px;">${bmBadge}${statusBadge}</div>
+              </div>
+              <div class="q-stem" style="font-size:14.6px;">${formatStructuredQuestionHtml(item.question, state.reviewLang)}</div>
+              <div style="margin-top:8px;">${optsHtml}</div>
+              <div class="exp-box" style="margin-top:10px;">
+                <div class="exp-box-title">Explanation</div>
+                <div>${escapeHtml(expText).replace(/\n/g, "<br>")}</div>
+              </div>
+            </div>
+          `;
+        }).join("");
+      }
+
+      // Start app
+      bootstrap();
+    })();
+  </script>
+</body>
+</html>
