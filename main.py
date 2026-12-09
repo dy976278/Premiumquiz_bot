@@ -43,6 +43,7 @@ from utils.pdf_maker import get_pdf_customizer_handlers
 from web_app.server import app as fastapi_app
 from web_app.server import set_bot_instance
 
+
 # =============================================================================
 # LOGGING CONFIGURATION
 # =============================================================================
@@ -237,7 +238,14 @@ def build_telegram_application() -> Application[Any, Any, Any, Any, Any, Any]:
     application = (
         ApplicationBuilder()
         .token(settings.BOT_TOKEN)
-        .rate_limiter(AIORateLimiter(overall_max_rate=25, overall_time_period=1, group_max_rate=18, group_time_period=60))
+        .rate_limiter(
+            AIORateLimiter(
+                overall_max_rate=25,
+                overall_time_period=1,
+                group_max_rate=18,
+                group_time_period=60,
+            )
+        )
         .concurrent_updates(True)
         .build()
     )
@@ -254,7 +262,7 @@ def build_telegram_application() -> Application[Any, Any, Any, Any, Any, Any]:
     for handler in get_pdf_customizer_handlers():
         application.add_handler(handler)
 
-    # 4. Live Quiz Engine (4 Modes, Countdown, Auto-Pause, APScheduler, Revision PDF)
+    # 4. Live Quiz Engine (4 Modes, 5s Countdown, Auto-Pause, APScheduler, Revision PDF)
     for handler in get_live_quiz_handlers():
         application.add_handler(handler)
 
@@ -319,87 +327,94 @@ async def run_application() -> None:
 
     logger.info("Booting Telegram CBT Quiz Bot with config: %s", settings.safe_summary())
 
-    # 2. Connect & verify MongoDB Native Async before starting Telegram/HTTP listeners
-    await db.connect()
-    if not await db.health_check():
-        raise RuntimeError("MongoDB health check failed immediately after connect().")
-
-    # 3. Build & initialize PTB Application
-    application = build_telegram_application()
-    await application.initialize()
-    await _register_bot_commands(application)
-
-    # 4. Bind APScheduler and inject Bot instance cleanly into web_app/server.py
-    init_live_scheduler(application)
-    set_bot_instance(application.bot)
-
-    # 5. Start Bot and Polling
-    await application.start()
-    if application.updater is None:
-        raise RuntimeError("PTB Updater is unavailable; cannot start polling.")
-
-    await application.updater.start_polling(
-        drop_pending_updates=True,
-        allowed_updates=Update.ALL_TYPES,
-    )
-    me = await application.bot.get_me()
-    logger.info("Telegram Bot '@%s' (id=%s) is online and polling.", me.username, me.id)
-
-    # 6. Configure Uvicorn inside the SAME running asyncio event loop
-    uvicorn_config = uvicorn.Config(
-        app=fastapi_app,
-        host=settings.HOST,
-        port=settings.PORT,
-        log_level=settings.LOG_LEVEL.lower(),
-        access_log=False,
-        lifespan="on",
-        proxy_headers=True,
-        forwarded_allow_ips="*",
-    )
-    uvicorn_server = uvicorn.Server(uvicorn_config)
-    # Disable Uvicorn's own signal handlers so our unified shutdown orchestrates BOTH Bot & Server
-    uvicorn_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
-
-    stop_event = asyncio.Event()
-
-    def _trigger_shutdown(sig_name: str) -> None:
-        logger.info("Received signal %s — initiating graceful shutdown...", sig_name)
-        uvicorn_server.should_exit = True
-        stop_event.set()
-
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, _trigger_shutdown, sig.name)
-        except NotImplementedError:
-            # Windows fallback
-            signal.signal(sig, lambda *_args, _s=sig.name: _trigger_shutdown(_s))
-
-    logger.info(
-        "FastAPI CBT Mini App & /health server listening on http://%s:%s",
-        settings.HOST,
-        settings.PORT,
-    )
+    application: Application[Any, Any, Any, Any, Any, Any] | None = None
+    bot_initialized = False
+    bot_started = False
 
     try:
+        # 2. Connect & verify MongoDB Native Async before starting Telegram/HTTP listeners
+        await db.connect()
+        if not await db.health_check():
+            raise RuntimeError("MongoDB health check failed immediately after connect().")
+
+        # 3. Build & initialize PTB Application (non-blocking async — NEVER run_polling())
+        application = build_telegram_application()
+        await application.initialize()
+        bot_initialized = True
+        await _register_bot_commands(application)
+
+        # 4. Bind APScheduler & inject Bot instance cleanly into web_app/server.py
+        init_live_scheduler(application)
+        set_bot_instance(application.bot)
+
+        # 5. Start Bot & non-blocking async Updater polling
+        await application.start()
+        bot_started = True
+        if application.updater is None:
+            raise RuntimeError("PTB Updater is unavailable; cannot start polling.")
+
+        await application.updater.start_polling(
+            drop_pending_updates=True,
+            allowed_updates=Update.ALL_TYPES,
+        )
+        me = await application.bot.get_me()
+        logger.info("Telegram Bot '@%s' (id=%s) is online and polling.", me.username, me.id)
+
+        # 6. Serve FastAPI inside the SAME running asyncio event loop
+        uvicorn_config = uvicorn.Config(
+            app=fastapi_app,
+            host=settings.HOST,
+            port=settings.PORT,
+            log_level=settings.LOG_LEVEL.lower(),
+            access_log=False,
+            lifespan="on",
+            proxy_headers=True,
+            forwarded_allow_ips="*",
+        )
+        uvicorn_server = uvicorn.Server(uvicorn_config)
+        # Disable Uvicorn's own signal handlers so our unified shutdown orchestrates BOTH Bot & Server
+        uvicorn_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+        def _trigger_shutdown(sig_name: str) -> None:
+            logger.info("Received signal %s — initiating graceful shutdown...", sig_name)
+            uvicorn_server.should_exit = True
+
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, _trigger_shutdown, sig.name)
+            except NotImplementedError:
+                signal.signal(sig, lambda *_args, _s=sig.name: _trigger_shutdown(_s))
+
+        logger.info(
+            "FastAPI CBT Mini App & /health server listening on http://%s:%s",
+            settings.HOST,
+            settings.PORT,
+        )
         await uvicorn_server.serve()
+
     finally:
         logger.info("Shutting down services cleanly...")
         set_bot_instance(None)
         await _graceful_stop_active_live_sessions()
         shutdown_live_scheduler()
 
-        try:
-            if application.updater and application.updater.running:
-                await application.updater.stop()
-        except Exception as exc:
-            logger.warning("Error stopping PTB updater: %s", exc)
-
-        try:
-            await application.stop()
-            await application.shutdown()
-        except Exception as exc:
-            logger.warning("Error shutting down PTB application: %s", exc)
+        if application is not None:
+            try:
+                if application.updater and application.updater.running:
+                    await application.updater.stop()
+            except Exception as exc:
+                logger.warning("Error stopping PTB updater: %s", exc)
+            if bot_started:
+                try:
+                    await application.stop()
+                except Exception as exc:
+                    logger.warning("Error stopping PTB application: %s", exc)
+            if bot_initialized:
+                try:
+                    await application.shutdown()
+                except Exception as exc:
+                    logger.warning("Error shutting down PTB application: %s", exc)
 
         await ai_engine.close()
         await db.close()
