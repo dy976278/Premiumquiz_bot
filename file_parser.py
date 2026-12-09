@@ -52,7 +52,7 @@ SCAN_DPI = 150
 MIN_PAGE_TEXT_CHARS = 65
 PDF_PAGE_BATCH_SIZE = 12
 
-OCR_SPACE_ENDPOINT = os.getenv("OCR_API_URL", "[https://api.ocr.space/parse/image](https://api.ocr.space/parse/image)").strip()
+OCR_SPACE_ENDPOINT = os.getenv("OCR_API_URL", "https://api.ocr.space/parse/image").strip()
 
 GDRIVE_URL_PATTERNS = (
     re.compile(r"drive\.google\.com/file/d/([a-zA-Z0-9_-]{10,})"),
@@ -130,7 +130,7 @@ def _detect_file_extension_from_magic(file_path: Path) -> str:
         return ".png"
     if head.startswith(b"\xff\xd8\xff"):
         return ".jpg"
-    if head.startswith(b"RIFF") and head == b"WEBP":
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
         return ".webp"
     if head.startswith(b"PK\x03\x04"):
         return ".xlsx"
@@ -157,11 +157,11 @@ async def download_gdrive_file(
         await progress_cb("Downloading file from Google Drive...")
 
     dest_dir.mkdir(parents=True, exist_ok=True)
-    direct_url = f"[https://drive.google.com/uc?id=](https://drive.google.com/uc?id=){file_id}"
+    direct_url = f"https://drive.google.com/uc?id={file_id}"
 
-    # Attempt 1: gdown in background thread
+    # Attempt 1: gdown in background thread (trailing os.sep ensures gdown treats dest_dir as a directory)
     def _run_gdown() -> str | None:
-        out_prefix = str(dest_dir / "")
+        out_prefix = f"{dest_dir}{os.sep}"
         return gdown.download(id=file_id, output=out_prefix, quiet=True, fuzzy=True)
 
     downloaded_path: Path | None = None
@@ -193,7 +193,6 @@ async def download_gdrive_file(
                         "Ensure the file is publicly shared ('Anyone with the link -> Viewer')."
                     )
 
-                # Extract filename from Content-Disposition if available
                 cd = resp.headers.get("content-disposition", "")
                 fn_match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', cd)
                 if fn_match:
@@ -213,14 +212,12 @@ async def download_gdrive_file(
             raise FileParseError("Downloaded Google Drive file is empty.")
         downloaded_path = fallback_target
 
-    # Enforce safety disk size limit
     if downloaded_path.stat().st_size > MAX_GDRIVE_FILE_BYTES:
         downloaded_path.unlink(missing_ok=True)
         raise FileParseError(
             f"Google Drive file is larger than the {MAX_GDRIVE_FILE_BYTES // (1024 * 1024)} MB limit."
         )
 
-    # Ensure file has a valid extension using magic bytes if absent
     if not downloaded_path.suffix:
         ext = _detect_file_extension_from_magic(downloaded_path)
         renamed = downloaded_path.with_suffix(ext)
@@ -274,12 +271,10 @@ def parse_bulk_text_deterministic(raw_text: str) -> list[dict[str, Any]]:
 
     parsed: list[dict[str, Any]] = []
     for block in blocks:
-        # Remove leading question number marker
         body = _Q_START_RE.sub("", block, count=1).strip()
         if not body:
             continue
 
-        # Extract Explanation block if present
         exp_text = ""
         exp_match = _EXP_LINE_RE.search(body)
         if exp_match:
@@ -288,14 +283,12 @@ def parse_bulk_text_deterministic(raw_text: str) -> list[dict[str, Any]]:
             exp_text = re.sub(r"\s+", " ", exp_text)
             body = body[: exp_match.start()].strip()
 
-        # Extract Answer line if present
         ans_raw: str | None = None
         ans_match = _ANS_LINE_RE.search(body)
         if ans_match:
             ans_raw = ans_match.group(1).strip()
             body = (body[: ans_match.start()] + "\n" + body[ans_match.end() :]).strip()
 
-        # Extract line-based options
         opt_matches = list(_OPT_LINE_RE.finditer(body))
         q_text = ""
         options: list[str] = []
@@ -309,7 +302,6 @@ def parse_bulk_text_deterministic(raw_text: str) -> list[dict[str, Any]]:
                 if opt_val:
                     options.append(opt_val)
         else:
-            # Handle single-line inline options: "(A) X  (B) Y  (C) Z  (D) W"
             inline_matches = list(_INLINE_OPTS_RE.finditer(body))
             if len(inline_matches) >= 4:
                 q_text = body[: inline_matches[0].start()].strip()
@@ -323,7 +315,6 @@ def parse_bulk_text_deterministic(raw_text: str) -> list[dict[str, Any]]:
         if not q_text or len(options) < 2:
             continue
 
-        # Require an explicit answer in deterministic mode; if missing, skip so AI handles it accurately
         if ans_raw is None:
             continue
 
@@ -384,7 +375,6 @@ async def parse_raw_text(
         det_questions = parse_bulk_text_deterministic(cleaned)
         estimated_q_markers = len(_Q_START_RE.findall(cleaned))
 
-        # Accept deterministic output if it captured >= 80% of visible numbered questions
         if det_questions and (
             mode == "never"
             or estimated_q_markers == 0
@@ -465,7 +455,6 @@ def _read_tabular_sync(file_path: Path) -> list[dict[str, Any]]:
     if df.empty:
         return []
 
-    # Normalize column headers for flexible matching (English & Hindi)
     col_map: dict[str, str] = {
         re.sub(r"[^a-z0-9\u0900-\u097f]+", "_", str(c).strip().lower()).strip("_"): str(c)
         for c in df.columns
@@ -493,7 +482,6 @@ def _read_tabular_sync(file_path: Path) -> list[dict[str, Any]]:
 
     combined_opts_col = _find_column(col_map, ("options", "choices", "विकल्प")) if len(opt_cols) < 2 else None
 
-    # Positional fallback if header names are non-standard (col 0=Q, cols 1..4=Opts, col 5=Ans, col 6=Exp)
     if not q_col and len(df.columns) >= 5:
         q_col = str(df.columns[0])
         opt_cols = [str(c) for c in df.columns[1:5]]
@@ -590,7 +578,6 @@ def _extract_page_text_column_aware(page: fitz.Page) -> str:
     mid_x = page_w / 2.0
     gutter_margin = page_w * 0.04
 
-    # Filter to valid text blocks (block_type == 0)
     text_blocks: list[tuple[float, float, float, float, str]] = []
     for blk in raw_blocks:
         if len(blk) < 7 or blk[6] != 0:
@@ -598,7 +585,6 @@ def _extract_page_text_column_aware(page: fitz.Page) -> str:
         x0, y0, x1, y1, txt = float(blk[0]), float(blk[1]), float(blk[2]), float(blk[3]), str(blk[4]).strip()
         if not txt:
             continue
-        # Skip tiny standalone page numbers at extreme top/bottom margins
         if (y1 < page_h * 0.05 or y0 > page_h * 0.95) and re.fullmatch(r"[\-\s\d/]+", txt):
             continue
         text_blocks.append((x0, y0, x1, y1, txt))
@@ -619,7 +605,6 @@ def _extract_page_text_column_aware(page: fitz.Page) -> str:
         else:
             full_blocks.append(blk)
 
-    # Detect 2-column layout: meaningful blocks on BOTH sides and fewer full-width crossing blocks
     is_two_column = (
         len(left_blocks) >= 2
         and len(right_blocks) >= 2
@@ -630,8 +615,6 @@ def _extract_page_text_column_aware(page: fitz.Page) -> str:
         ordered = sorted(text_blocks, key=lambda b: (round(b[1], 1), round(b[0], 1)))
         return "\n".join(b[4] for b in ordered).strip()
 
-    # 2-column ordering:
-    # Top full-width headers -> Left Column (top-to-bottom) -> Right Column (top-to-bottom) -> Bottom full-width footers
     col_top_y = min(min(b[1] for b in left_blocks), min(b[1] for b in right_blocks))
     col_bottom_y = max(max(b[3] for b in left_blocks), max(b[3] for b in right_blocks))
 
@@ -645,7 +628,6 @@ def _extract_page_text_column_aware(page: fitz.Page) -> str:
     left_sorted = sorted(left_blocks, key=lambda b: (round(b[1], 1), round(b[0], 1)))
     right_sorted = sorted(right_blocks, key=lambda b: (round(b[1], 1), round(b[0], 1)))
 
-    # If mid-spanning headers divide sections, place them above; otherwise strictly Left then Right
     ordered_final = top_headers + mid_spanning + left_sorted + right_sorted + bottom_footers
     return "\n".join(b[4] for b in ordered_final).strip()
 
@@ -663,7 +645,6 @@ def _text_needs_ocr(extracted_text: str) -> bool:
     stripped = re.sub(r"\s+", "", extracted_text or "")
     if len(stripped) < MIN_PAGE_TEXT_CHARS:
         return True
-    # Detect high ratio of Unicode replacement / private-use garbled glyphs
     bad_chars = sum(1 for ch in stripped if ch == "\ufffd" or 0xE000 <= ord(ch) <= 0xF8FF)
     if (bad_chars / max(1, len(stripped))) > 0.12:
         return True
@@ -682,7 +663,6 @@ async def _ocr_via_api_key(image_bytes: bytes, filename: str = "page.png") -> st
     upload_name = filename
     mime = "image/png"
 
-    # Compress to JPEG if > 950 KB so OCR.space free tier (1 MB limit) never rejects the page
     if len(payload_bytes) > 950 * 1024:
         def _compress_jpeg(raw: bytes) -> bytes:
             with Image.open(io.BytesIO(raw)) as img:
@@ -696,7 +676,6 @@ async def _ocr_via_api_key(image_bytes: bytes, filename: str = "page.png") -> st
         mime = "image/jpeg"
 
     async with httpx.AsyncClient(timeout=settings.HTTP_TIMEOUT_SEC) as client:
-        # Engine 2 supports multilingual scripts well; fallback to Engine 1 if needed
         for engine in ("2", "1"):
             try:
                 resp = await client.post(
@@ -912,7 +891,6 @@ async def parse_image_file(
     }
     mime_type = mime_map.get(ext, "image/png")
 
-    # Normalize uncommon image formats (BMP/TIFF) to PNG for Gemini & OCR APIs
     def _load_image_bytes() -> tuple[bytes, str]:
         if ext in {".bmp", ".tif", ".tiff"}:
             with Image.open(image_path) as img:
