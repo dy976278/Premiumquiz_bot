@@ -1,15 +1,16 @@
 """
 handlers/live_quiz.py
-Production-ready Live Quiz Engine for Groups & Private Chats using Native Telegram Quiz Polls.
+Production-ready Live Quiz Engine for Groups & Private Chats using Native Telegram Quiz Polls
+with Limited Operator Access & Strict Host-Only Control.
 
 Features:
   1. Native Telegram Quiz Polls (Poll.QUIZ):
      - Native Red ❌ / Green ✅, live % bars, View Votes, and Telegram built-in open_period countdown
      - Automatic safe length handling (<=300q & <=100opt inline; longer questions/options sent in
        full formatted HTML message first + companion Native Quiz Poll with <=95-char options)
-  2. Live Status & Owner Control Bar:
+  2. Live Status & Host/Owner Control Bar:
      - Compact status bar immediately below each poll:
-       "⏳ Remaining Time: {rem}s  |  👥 Answered: {count}" + Owner Pause/Stop buttons
+       "⏳ Remaining Time: {rem}s  |  👥 Answered: {count}" + Pause/Stop buttons
      - Safely updated every 5 seconds with silent RetryAfter (FloodWait) & BadRequest handling
   3. Real-Time Vote Tracking via PollAnswerHandler:
      - In-memory poll_id -> (LiveQuizSession, q_index) mapping with zero-leak teardown
@@ -19,18 +20,23 @@ Features:
        * Mode 2: 1-Strike Sudden Death (1 wrong eliminates user; subsequent votes ignored in scoring)
        * Mode 3: 3-Lifeline Survival (3 wrong answers eliminate user; subsequent votes ignored)
        * Mode 4: Fastest Finger First (speed + accuracy weighted scoring)
-     - Cleanly stops active poll via bot.stop_poll() on Owner Pause/Stop mid-question
-  4. Post-Timer Result & Complete Explanation Summary:
+     - Cleanly stops active poll via bot.stop_poll() on Pause/Stop mid-question
+  4. Strict Host-Only Control & Limited Operator Access:
+     - Any Authorized Operator (`is_authorized_operator`) or Main Owner (`is_owner`) can start
+       and schedule live quizzes in groups or DMs.
+     - Every active live session and scheduled job stores `started_by: int(user_id)`.
+     - /pause, /stop, manual /resume, and Pause/Stop inline buttons are permitted ONLY if
+       `int(user_id) == int(session.get("started_by", 0))` OR `is_owner(user_id)`.
+     - Main Owner retains full override authority on any running or scheduled quiz.
+     - 4-Question Inactivity Auto-Pause: ANY group member can tap Resume (and ONLY Resume, never Stop).
+  5. Post-Timer Result & Complete Explanation Summary:
      - Edits Live Status Bar into Time Up! summary with Correct/Wrong counts & percentages,
        full-length Detailed Explanation, and 🚩 Report Question button -> Owner DM
-  5. APScheduler Smart Scheduler & Inactivity Auto-Pause:
+  6. APScheduler Smart Scheduler & End-of-Quiz Deliverables:
      - T-5 min announcement, T-1 min warning, T-0 animated "3... 2... 1... Let's Go! 🚀"
-     - Owner-only Pause/Stop (Inline Buttons + /pause, /resume, /stop)
-     - 4-question Inactivity Auto-Pause where ANY group member can Resume (never Stop)
-  6. End-of-Quiz Deliverables:
      - Formatted TEXT Scorecard with Top-3 Awards & full leaderboard
      - Saves wrong/skipped questions per user to MongoDB (`user_attempts`)
-     - Auto-sends BOTH Explanation Notes PDF and HTML directly to the group
+     - Auto-sends BOTH Explanation Notes PDF and Offline Interactive CBT HTML directly to the group
      - Per-user Personal Revision Notes PDF button & CBT Mini App Retest link
 """
 
@@ -66,7 +72,7 @@ from telegram.ext import (
 )
 
 from config import AUTO_PAUSE_MISSED_LIMIT, settings
-from database import DEFAULT_PDF_COLORS, db
+from database import DEFAULT_PDF_COLORS, db, is_authorized_operator, is_owner
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +84,8 @@ POLL_OPTION_MAX_LEN = 100
 POLL_TRUNCATED_OPTION_MAX_LEN = 95
 # Grace window after natural timer expiry so late-arriving final-second Telegram PollAnswers are captured
 POLL_GRACE_PERIOD_SEC = 1.5
+
+HOST_ONLY_DENIED_MSG = "⛔ केवल वही व्यक्ति इस क्विज़ को रोक सकता है जिसने इसे शुरू किया है।"
 
 MODE_META: dict[str, dict[str, str]] = {
     "normal": {
@@ -154,6 +162,7 @@ class LiveQuizSession:
     quiz_id: str
     quiz_doc: dict[str, Any]
     host_user_id: int
+    started_by: int
     mode: str
     questions: list[PreparedQuestion]
     timer_sec: int
@@ -175,6 +184,7 @@ class LiveQuizSession:
 
     paused: bool = False
     auto_paused: bool = False
+    paused_by_label: str = "HOST"
     stopped: bool = False
     stopped_by_user_id: int | None = None
     consecutive_zero_answers: int = 0
@@ -188,21 +198,27 @@ class LiveQuizSession:
     flood_until: float = 0.0
 
     def __post_init__(self) -> None:
+        self.started_by = int(self.started_by or self.host_user_id)
+        self.host_user_id = int(self.host_user_id or self.started_by)
         self.resume_event.set()
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """Dict-style accessor so `session.get("started_by", 0)` always works cleanly."""
+        return getattr(self, key, default)
 
 
 # Global runtime registries
 ACTIVE_SESSIONS: dict[int, LiveQuizSession] = {}  # chat_id -> LiveQuizSession
 POLL_TO_SESSION: dict[str, tuple[LiveQuizSession, int]] = {}  # poll_id -> (session, q_index)
 REPORTABLE_QUESTIONS: dict[str, dict[str, Any]] = {}  # token -> metadata for Report Question button
-SCHEDULED_JOBS: dict[str, dict[str, Any]] = {}  # schedule_id -> metadata
+SCHEDULED_JOBS: dict[str, dict[str, Any]] = {}  # schedule_id -> metadata (includes "started_by")
 
 _LIVE_SCHEDULER: AsyncIOScheduler | None = None
 _BOUND_APPLICATION: Application[Any, Any, Any, Any, Any, Any] | None = None
 
 
 # =============================================================================
-# HELPER UTILITIES
+# HELPER UTILITIES & STRICT HOST-ONLY ACCESS CONTROL
 # =============================================================================
 
 def _h(value: Any) -> str:
@@ -216,30 +232,39 @@ def _truncate(text: str, limit: int) -> str:
     return s[: max(1, limit - 1)].rstrip() + "…"
 
 
-def _is_owner(user_id: int) -> bool:
-    return int(user_id) == settings.OWNER_ID
+async def _can_launch_or_schedule(user_id: int) -> bool:
+    """
+    Allow Main Owner (`is_owner`) and any Authorized Operator (`is_authorized_operator`),
+    with backward-compatible support for legacy `authorized_users`.
+    """
+    if await is_authorized_operator(user_id):
+        return True
+    return await db.is_user_authorized(user_id)
 
 
 def _can_pause_or_stop(user_id: int, session: LiveQuizSession) -> bool:
     """
-    Strict Owner Control Rule:
-    - Bot Owner can ALWAYS pause, resume, and stop any live quiz.
-    - Non-owners CANNOT pause or stop a group quiz.
-    - In a 1-on-1 private DM quiz, the authorized user running their own solo quiz may control it.
+    Strict Host-Only Control Rule:
+    - Permitted ONLY if `int(user_id) == int(session.get("started_by", 0))` OR `is_owner(user_id)`.
+    - An Operator CANNOT pause or stop a quiz started by the Main Owner or another Operator.
+    - Main Owner (`OWNER_ID`) always retains full override authority on any running quiz.
     """
-    uid = int(user_id)
-    if uid == settings.OWNER_ID:
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+
+    if is_owner(uid):
         return True
-    if session.is_private and uid == session.host_user_id:
-        return True
-    return False
+    return uid == int(session.get("started_by", 0))
 
 
 def _can_resume(user_id: int, session: LiveQuizSession) -> bool:
     """
-    Special Resume Rule:
-    - If paused due to 4-question inactivity auto-pause, ANY group member can resume.
-    - If paused manually by Owner, only the Owner (or private solo host) can resume.
+    Resume Rule:
+    - If paused due to 4-question inactivity auto-pause (`session.auto_paused == True`),
+      ANY group member can Resume (and ONLY Resume, never Stop).
+    - If paused manually, ONLY the Host (`started_by`) or Main Owner (`is_owner`) can Resume.
     """
     if session.auto_paused:
         return True
@@ -523,7 +548,7 @@ def _format_live_status_bar_text(
     *,
     paused_label: str | None = None,
 ) -> str:
-    """Compact Live Status & Owner Control Bar displayed immediately below the Native Quiz Poll."""
+    """Compact Live Status & Host/Owner Control Bar displayed immediately below the Native Quiz Poll."""
     mode_info = MODE_META.get(session.mode, MODE_META["normal"])
     total_q = len(session.questions)
     answered_cnt = len(session.current_q_answered_users)
@@ -540,8 +565,8 @@ def _format_live_status_bar_text(
     )
 
 
-def _build_owner_control_keyboard(session: LiveQuizSession) -> InlineKeyboardMarkup:
-    """Compact Owner Pause/Resume & Stop inline control row."""
+def _build_host_control_keyboard(session: LiveQuizSession) -> InlineKeyboardMarkup:
+    """Compact Host/Owner Pause/Resume & Stop inline control row."""
     ctrl_btn = (
         InlineKeyboardButton("▶️ Resume", callback_data=f"lqctrl:{session.session_id}:resume")
         if session.paused
@@ -682,15 +707,19 @@ async def _wait_if_paused(bot: Any, session: LiveQuizSession) -> bool:
 
 
 async def _trigger_inactivity_autopause(bot: Any, session: LiveQuizSession) -> None:
-    """Pause the quiz automatically after 4 consecutive unanswered questions."""
+    """
+    Pause the quiz automatically after 4 consecutive unanswered questions.
+    ANY group member can tap Resume (and ONLY Resume, never Stop).
+    """
     session.paused = True
     session.auto_paused = True
+    session.paused_by_label = "AUTO-PAUSED"
     session.resume_event.clear()
 
     kb = InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("▶️ Resume Quiz (Anyone Can Resume)", callback_data=f"lqctrl:{session.session_id}:resume")],
-            [InlineKeyboardButton("🛑 Stop Quiz (Owner Only)", callback_data=f"lqctrl:{session.session_id}:stop")],
+            [InlineKeyboardButton("🛑 Stop Quiz (Host / Owner Only)", callback_data=f"lqctrl:{session.session_id}:stop")],
         ]
     )
     msg = await _safe_send_message(
@@ -758,12 +787,12 @@ async def _run_single_question(bot: Any, session: LiveQuizSession, q: PreparedQu
     session.poll_ids.append(poll_id)
     POLL_TO_SESSION[poll_id] = (session, q.index)
 
-    # 3. Immediately send compact Live Status & Owner Control Bar below the poll
+    # 3. Immediately send compact Live Status & Host/Owner Control Bar below the poll
     status_msg = await _safe_send_message(
         bot,
         session.chat_id,
         _format_live_status_bar_text(session, q, session.timer_sec),
-        reply_markup=_build_owner_control_keyboard(session),
+        reply_markup=_build_host_control_keyboard(session),
         protect_content=session.protect_content,
     )
     if status_msg is not None:
@@ -783,7 +812,7 @@ async def _run_single_question(bot: Any, session: LiveQuizSession, q: PreparedQu
         if remaining <= 0.0:
             break
 
-        # Handle Owner Pause mid-question: cleanly stop the active poll via bot.stop_poll()
+        # Handle Host/Owner Pause mid-question: cleanly stop the active poll via bot.stop_poll()
         if session.paused:
             paused_mid_question = True
             session.current_q_accepting = False
@@ -797,9 +826,9 @@ async def _run_single_question(bot: Any, session: LiveQuizSession, q: PreparedQu
                         session,
                         q,
                         max(0, int(round(remaining))),
-                        paused_label="PAUSED BY OWNER (Poll Closed)",
+                        paused_label=f"PAUSED BY {session.paused_by_label} (Poll Closed)",
                     ),
-                    reply_markup=_build_owner_control_keyboard(session),
+                    reply_markup=_build_host_control_keyboard(session),
                     session=session,
                     critical=True,
                 )
@@ -817,7 +846,7 @@ async def _run_single_question(bot: Any, session: LiveQuizSession, q: PreparedQu
                 session.chat_id,
                 session.current_status_msg_id,
                 _format_live_status_bar_text(session, q, sec_int),
-                reply_markup=_build_owner_control_keyboard(session),
+                reply_markup=_build_host_control_keyboard(session),
                 session=session,
                 critical=False,
             )
@@ -825,8 +854,8 @@ async def _run_single_question(bot: Any, session: LiveQuizSession, q: PreparedQu
 
         await asyncio.sleep(min(0.5, remaining))
 
-    # 5. QA Fix: 1.5s network grace window on natural timeout so final-second PollAnswer votes aren't dropped
-    #    (while still reacting immediately if Owner calls /stop or /pause)
+    # 5. 1.5s network grace window on natural timeout so final-second PollAnswer votes aren't dropped
+    #    (while still reacting immediately if Host/Owner calls /stop or /pause)
     if not session.stopped and not paused_mid_question:
         grace_end = time.monotonic() + POLL_GRACE_PERIOD_SEC
         while not session.stopped and not session.paused and time.monotonic() < grace_end:
@@ -916,7 +945,7 @@ async def _session_runner(bot: Any, bot_username: str, session: LiveQuizSession)
                             break
                     await asyncio.sleep(1.0)
 
-        # Finalize: Persist attempts, send TEXT scorecard, auto-send PDF + HTML notes + Revision PDF button
+        # Finalize: Persist attempts, send TEXT scorecard, auto-send PDF + Interactive CBT HTML + Revision PDF button
         await _finalize_session(bot, bot_username, session)
 
     except asyncio.CancelledError:
@@ -940,7 +969,7 @@ async def _session_runner(bot: Any, bot_username: str, session: LiveQuizSession)
 
 
 # =============================================================================
-# END-OF-QUIZ SCORECARD, MONGODB PERSISTENCE & AUTO PDF/HTML DELIVERY
+# END-OF-QUIZ SCORECARD, MONGODB PERSISTENCE & AUTO PDF/CBT HTML DELIVERY
 # =============================================================================
 
 def _build_ranked_results(session: LiveQuizSession) -> list[dict[str, Any]]:
@@ -1190,7 +1219,7 @@ def _generate_fallback_html_notes(quiz: dict[str, Any], preset: dict[str, Any] |
 
 
 async def _finalize_session(bot: Any, bot_username: str, session: LiveQuizSession) -> None:
-    """Save attempts to MongoDB, post TEXT Scorecard, and auto-send Explanation Notes PDF + HTML."""
+    """Save attempts to MongoDB, post TEXT Scorecard, and auto-send Explanation Notes PDF + Interactive CBT HTML."""
     ranked = _build_ranked_results(session)
 
     # 1. Persist every participant's attempt & wrong/skipped questions in MongoDB
@@ -1261,7 +1290,7 @@ async def _finalize_session(bot: Any, bot_username: str, session: LiveQuizSessio
         protect_content=session.protect_content,
     )
 
-    # 3. Auto-generate & send BOTH Explanation Notes PDF AND HTML directly to the chat
+    # 3. Auto-generate & send BOTH Explanation Notes PDF AND Offline Interactive CBT HTML directly to the chat
     preset = await db.get_default_pdf_preset(settings.OWNER_ID)
     safe_stem = re.sub(r"[^A-Za-z0-9_\-]+", "_", str(session.quiz_doc.get("title", "Quiz")))[:48] or session.quiz_id
 
@@ -1300,10 +1329,10 @@ async def _finalize_session(bot: Any, bot_username: str, session: LiveQuizSessio
                 await bot.send_document(
                     chat_id=session.chat_id,
                     document=fh,
-                    filename=f"{safe_stem}_{session.quiz_id}_Explanation_Notes.html",
+                    filename=f"{safe_stem}_{session.quiz_id}_Interactive_CBT.html",
                     caption=(
-                        f"🌐 <b>Interactive Explanation Notes (HTML)</b>\n"
-                        f"📝 {_h(session.quiz_doc.get('title', 'Quiz'))} — Open in any browser offline!"
+                        f"🌐 <b>Offline Interactive CBT Quiz App (HTML)</b>\n"
+                        f"📝 {_h(session.quiz_doc.get('title', 'Quiz'))} — Exam Mode, Practice Mode &amp; Retest (Works 100% Offline!)"
                     ),
                     parse_mode=ParseMode.HTML,
                     protect_content=session.protect_content,
@@ -1330,11 +1359,13 @@ async def launch_live_quiz_session(
     chat_id: int,
     quiz_id: str,
     host_user_id: int,
+    started_by: int | None = None,
     mode: str = "normal",
 ) -> LiveQuizSession | None:
     """
     Launch a live quiz immediately in `chat_id`.
-    Callable directly from handlers, quiz_creator scheduler, or APScheduler jobs.
+    Records `started_by: int(user_id)` on the active LiveQuizSession to enforce
+    strict Host-Only Pause/Stop/Manual-Resume control (with Main Owner override).
     """
     bot = context.bot if context is not None else (application.bot if application is not None else None)
     if bot is None:
@@ -1344,7 +1375,7 @@ async def launch_live_quiz_session(
         await _safe_send_message(
             bot,
             chat_id,
-            "⚠️ A live quiz is already running in this chat. Wait for it to finish or ask the Owner to /stop it first.",
+            "⚠️ A live quiz is already running in this chat. Wait for it to finish or ask the Host/Owner to /stop it first.",
         )
         return None
 
@@ -1364,6 +1395,7 @@ async def launch_live_quiz_session(
 
     valid_mode = mode if mode in MODE_META else "normal"
     is_private = chat_id > 0
+    starter_id = int(started_by if started_by is not None else host_user_id)
 
     session = LiveQuizSession(
         session_id=secrets.token_hex(3),
@@ -1371,7 +1403,8 @@ async def launch_live_quiz_session(
         is_private=is_private,
         quiz_id=quiz["quiz_id"],
         quiz_doc=quiz,
-        host_user_id=int(host_user_id),
+        host_user_id=starter_id,
+        started_by=starter_id,
         mode=valid_mode,
         questions=prepared_qs,
         timer_sec=max(5, min(int(quiz.get("timer", 30)), 600)),
@@ -1446,7 +1479,13 @@ async def _aps_send_1min_warning(chat_id: int, quiz_id: str, quiz_title: str, mo
     )
 
 
-async def _aps_launch_scheduled_quiz(schedule_id: str, chat_id: int, quiz_id: str, host_user_id: int, mode: str) -> None:
+async def _aps_launch_scheduled_quiz(
+    schedule_id: str,
+    chat_id: int,
+    quiz_id: str,
+    started_by: int,
+    mode: str,
+) -> None:
     SCHEDULED_JOBS.pop(schedule_id, None)
     if _BOUND_APPLICATION is None:
         return
@@ -1454,7 +1493,8 @@ async def _aps_launch_scheduled_quiz(schedule_id: str, chat_id: int, quiz_id: st
         application=_BOUND_APPLICATION,
         chat_id=chat_id,
         quiz_id=quiz_id,
-        host_user_id=host_user_id,
+        host_user_id=int(started_by),
+        started_by=int(started_by),
         mode=mode,
     )
 
@@ -1467,12 +1507,13 @@ async def schedule_live_quiz_with_alerts(
     host_user_id: int,
     run_at_ist: datetime,
     mode: str = "normal",
+    started_by: int | None = None,
 ) -> dict[str, Any]:
     """
-    Register a 3-stage APScheduler launch pipeline:
+    Register a 3-stage APScheduler launch pipeline storing `"started_by": int(user_id)`:
       - T-5 min: Group announcement
       - T-1 min: Warning alert
-      - T-0: Animated 3-2-1 countdown & live quiz launch
+      - T-0: Animated 3-2-1 countdown & live quiz launch (owned by `started_by`)
     """
     scheduler = init_live_scheduler(application)
     quiz = await db.get_quiz(quiz_id)
@@ -1485,6 +1526,7 @@ async def schedule_live_quiz_with_alerts(
         raise ValueError("Scheduled time must be in the future (IST).")
 
     valid_mode = mode if mode in MODE_META else "normal"
+    starter_id = int(started_by if started_by is not None else host_user_id)
     schedule_id = f"SCH-{secrets.token_hex(3).upper()}"
     start_str = run_at.strftime("%Y-%m-%d %H:%M IST")
     job_ids: list[str] = []
@@ -1517,7 +1559,7 @@ async def schedule_live_quiz_with_alerts(
     scheduler.add_job(
         _aps_launch_scheduled_quiz,
         trigger=DateTrigger(run_date=run_at, timezone=IST),
-        args=[schedule_id, chat_id, quiz["quiz_id"], host_user_id, valid_mode],
+        args=[schedule_id, chat_id, quiz["quiz_id"], starter_id, valid_mode],
         id=j0,
         replace_existing=True,
     )
@@ -1528,7 +1570,8 @@ async def schedule_live_quiz_with_alerts(
         "quiz_id": quiz["quiz_id"],
         "quiz_title": quiz["title"],
         "chat_id": int(chat_id),
-        "host_user_id": int(host_user_id),
+        "host_user_id": starter_id,
+        "started_by": starter_id,
         "mode": valid_mode,
         "run_at_ist": start_str,
         "job_ids": job_ids,
@@ -1585,9 +1628,9 @@ async def cmd_startquiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if user is None or msg is None:
         return
 
-    if not (_is_owner(user.id) or await db.is_user_authorized(user.id)):
+    if not await _can_launch_or_schedule(user.id):
         if update.effective_chat and update.effective_chat.type == ChatType.PRIVATE:
-            await msg.reply_text("🔒 Only authorized users can launch quizzes.")
+            await msg.reply_text("🔒 Only the Main Owner or Authorized Operators can launch quizzes.")
         return
 
     if not context.args:
@@ -1611,7 +1654,7 @@ async def cmd_start_deeplink_group(update: Update, context: ContextTypes.DEFAULT
     if not payload.startswith("launch_"):
         return
 
-    if not (_is_owner(user.id) or await db.is_user_authorized(user.id)):
+    if not await _can_launch_or_schedule(user.id):
         return
 
     qid = payload.removeprefix("launch_").strip().upper()
@@ -1619,15 +1662,15 @@ async def cmd_start_deeplink_group(update: Update, context: ContextTypes.DEFAULT
 
 
 async def cb_select_live_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Start the live quiz immediately in the chosen game mode."""
+    """Start the live quiz immediately in the chosen game mode (Main Owner or Authorized Operator)."""
     query = update.callback_query
     user = update.effective_user
     chat = update.effective_chat
     if query is None or not query.data or user is None or chat is None:
         return
 
-    if not (_is_owner(user.id) or await db.is_user_authorized(user.id)):
-        await query.answer("🔒 Only authorized hosts or the Owner can launch a live quiz.", show_alert=True)
+    if not await _can_launch_or_schedule(user.id):
+        await query.answer("🔒 Only authorized Operators or the Main Owner can launch a live quiz.", show_alert=True)
         return
 
     parts = query.data.split(":")
@@ -1654,13 +1697,14 @@ async def cb_select_live_mode(update: Update, context: ContextTypes.DEFAULT_TYPE
         chat_id=chat.id,
         quiz_id=qid,
         host_user_id=user.id,
+        started_by=user.id,
         mode=mode,
     )
 
 
 async def cmd_schedulelive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    Direct APScheduler command for Groups/DMs:
+    Direct APScheduler command for Groups/DMs (Main Owner & Authorized Operators):
     /schedulelive <QUIZ_ID> <YYYY-MM-DD> <HH:MM> [normal|sudden_death|survival_3|fastest_finger]
     """
     user = update.effective_user
@@ -1669,7 +1713,9 @@ async def cmd_schedulelive(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if user is None or chat is None or msg is None:
         return
 
-    if not (_is_owner(user.id) or await db.is_user_authorized(user.id)):
+    if not await _can_launch_or_schedule(user.id):
+        if chat.type == ChatType.PRIVATE:
+            await msg.reply_text("🔒 Only the Main Owner or Authorized Operators can schedule live quizzes.")
         return
 
     if len(context.args) < 3:
@@ -1698,6 +1744,7 @@ async def cmd_schedulelive(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             chat_id=chat.id,
             quiz_id=qid,
             host_user_id=user.id,
+            started_by=user.id,
             run_at_ist=run_at,
             mode=mode,
         )
@@ -1720,29 +1767,48 @@ async def cmd_schedulelive(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def cmd_cancelschedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner command: /cancelschedule <SCHEDULE_ID>."""
+    """
+    View or cancel scheduled live quizzes: /scheduled or /cancelschedule <SCHEDULE_ID>.
+    - Main Owner can view and cancel ANY scheduled quiz.
+    - Authorized Operators can view and cancel ONLY the scheduled quizzes they created (`started_by`).
+    """
     user = update.effective_user
     msg = update.effective_message
-    if user is None or msg is None or not _is_owner(user.id):
+    if user is None or msg is None:
         return
 
+    if not await _can_launch_or_schedule(user.id):
+        return
+
+    main_owner = is_owner(user.id)
+
     if not context.args:
-        if not SCHEDULED_JOBS:
+        visible_jobs = [
+            (sid, rec)
+            for sid, rec in SCHEDULED_JOBS.items()
+            if main_owner or int(rec.get("started_by", 0)) == int(user.id)
+        ]
+        if not visible_jobs:
             await msg.reply_text("📭 No active scheduled live quizzes.")
             return
         lines = ["🗓 <b>Active Scheduled Quizzes</b>\n"]
-        for sid, rec in SCHEDULED_JOBS.items():
+        for sid, rec in visible_jobs:
             lines.append(f"• <code>{_h(sid)}</code> — {_h(rec['quiz_title'])} at <code>{_h(rec['run_at_ist'])}</code>")
         lines.append("\nCancel with: <code>/cancelschedule &lt;SCHEDULE_ID&gt;</code>")
         await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
         return
 
     sid = context.args[0].strip().upper()
-    rec = SCHEDULED_JOBS.pop(sid, None)
+    rec = SCHEDULED_JOBS.get(sid)
     if not rec:
         await msg.reply_text(f"❌ Schedule ID <code>{_h(sid)}</code> not found.", parse_mode=ParseMode.HTML)
         return
 
+    if not (main_owner or int(rec.get("started_by", 0)) == int(user.id)):
+        await msg.reply_text(HOST_ONLY_DENIED_MSG)
+        return
+
+    SCHEDULED_JOBS.pop(sid, None)
     if _LIVE_SCHEDULER is not None:
         for jid in rec.get("job_ids", []):
             try:
@@ -1855,14 +1921,16 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 # =============================================================================
-# PAUSE / RESUME / STOP CONTROLS (INLINE BUTTONS + /pause, /resume, /stop)
+# PAUSE / RESUME / STOP CONTROLS (STRICT HOST-ONLY + MAIN OWNER OVERRIDE)
 # =============================================================================
 
-async def _execute_pause(session: LiveQuizSession, actor_name: str, bot: Any) -> str:
+async def _execute_pause(session: LiveQuizSession, actor_id: int, actor_name: str, bot: Any) -> str:
     if session.paused:
         return "ℹ️ Quiz is already paused."
+    role_title = "Owner" if is_owner(actor_id) else "Host"
     session.paused = True
     session.auto_paused = False
+    session.paused_by_label = role_title.upper()
     session.current_q_accepting = False
     session.resume_event.clear()
 
@@ -1872,12 +1940,13 @@ async def _execute_pause(session: LiveQuizSession, actor_name: str, bot: Any) ->
     await _safe_send_message(
         bot,
         session.chat_id,
-        f"⏸ <b>Quiz Paused by Owner ({_h(actor_name)})</b>\n<i>Only the Owner can resume or stop.</i>",
+        f"⏸ <b>Quiz Paused by {role_title} ({_h(actor_name)})</b>\n"
+        "<i>Only the quiz Host or Main Owner can resume or stop.</i>",
         reply_markup=InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton("▶️ Resume (Owner)", callback_data=f"lqctrl:{session.session_id}:resume"),
-                    InlineKeyboardButton("🛑 Stop (Owner)", callback_data=f"lqctrl:{session.session_id}:stop"),
+                    InlineKeyboardButton("▶️ Resume (Host/Owner)", callback_data=f"lqctrl:{session.session_id}:resume"),
+                    InlineKeyboardButton("🛑 Stop (Host/Owner)", callback_data=f"lqctrl:{session.session_id}:stop"),
                 ]
             ]
         ),
@@ -1886,7 +1955,7 @@ async def _execute_pause(session: LiveQuizSession, actor_name: str, bot: Any) ->
     return "⏸ Quiz paused."
 
 
-async def _execute_resume(session: LiveQuizSession, actor_name: str, bot: Any) -> str:
+async def _execute_resume(session: LiveQuizSession, actor_id: int, actor_name: str, bot: Any) -> str:
     if not session.paused:
         return "ℹ️ Quiz is already running."
     was_auto = session.auto_paused
@@ -1894,7 +1963,11 @@ async def _execute_resume(session: LiveQuizSession, actor_name: str, bot: Any) -
     session.auto_paused = False
     session.consecutive_zero_answers = 0
     session.resume_event.set()
-    who = f"{_h(actor_name)} (Inactivity Resume)" if was_auto else f"Owner ({_h(actor_name)})"
+    if was_auto:
+        who = f"{_h(actor_name)} (Inactivity Resume)"
+    else:
+        role_title = "Owner" if is_owner(actor_id) else "Host"
+        who = f"{role_title} ({_h(actor_name)})"
     await _safe_send_message(
         bot,
         session.chat_id,
@@ -1907,6 +1980,7 @@ async def _execute_resume(session: LiveQuizSession, actor_name: str, bot: Any) -
 async def _execute_stop(session: LiveQuizSession, actor_id: int, actor_name: str, bot: Any) -> str:
     if session.stopped:
         return "ℹ️ Quiz is already stopping."
+    role_title = "Owner" if is_owner(actor_id) else "Host"
     session.stopped = True
     session.stopped_by_user_id = actor_id
     session.current_q_accepting = False
@@ -1920,14 +1994,18 @@ async def _execute_stop(session: LiveQuizSession, actor_id: int, actor_name: str
     await _safe_send_message(
         bot,
         session.chat_id,
-        f"🛑 <b>Live Quiz Stopped by Owner ({_h(actor_name)}).</b>\nGenerating final scorecard &amp; notes...",
+        f"🛑 <b>Live Quiz Stopped by {role_title} ({_h(actor_name)}).</b>\nGenerating final scorecard &amp; notes...",
         protect_content=session.protect_content,
     )
     return "🛑 Stopping quiz..."
 
 
 async def cb_live_control(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle inline Pause / Resume / Stop buttons with strict Owner + Special Auto-Pause Resume rules."""
+    """
+    Handle inline Pause / Resume / Stop buttons:
+    - Pause, Stop, and Manual Resume: ONLY `started_by` OR `is_owner(user.id)`.
+    - Auto-Pause Resume (`session.auto_paused == True`): ANY group member can tap Resume (never Stop).
+    """
     query = update.callback_query
     user = update.effective_user
     chat = update.effective_chat
@@ -1949,28 +2027,28 @@ async def cb_live_control(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if action == "pause":
         if not _can_pause_or_stop(user.id, session):
-            await query.answer("⛔ Only the Bot Owner can pause this live quiz!", show_alert=True)
+            await query.answer(HOST_ONLY_DENIED_MSG, show_alert=True)
             return
-        reply = await _execute_pause(session, actor_name, context.bot)
+        reply = await _execute_pause(session, user.id, actor_name, context.bot)
         await query.answer(reply, show_alert=False)
 
     elif action == "stop":
         if not _can_pause_or_stop(user.id, session):
-            await query.answer("⛔ Only the Bot Owner can stop this live quiz!", show_alert=True)
+            await query.answer(HOST_ONLY_DENIED_MSG, show_alert=True)
             return
         reply = await _execute_stop(session, user.id, actor_name, context.bot)
         await query.answer(reply, show_alert=False)
 
     elif action == "resume":
         if not _can_resume(user.id, session):
-            await query.answer("⛔ Quiz was manually paused by the Owner. Only the Owner can resume!", show_alert=True)
+            await query.answer(HOST_ONLY_DENIED_MSG, show_alert=True)
             return
-        reply = await _execute_resume(session, actor_name, context.bot)
+        reply = await _execute_resume(session, user.id, actor_name, context.bot)
         await query.answer(reply, show_alert=False)
 
 
 async def cmd_pause_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Text command: /pause — Owner-only pause."""
+    """Text command: /pause — strictly Host (`started_by`) or Main Owner (`is_owner`)."""
     user = update.effective_user
     chat = update.effective_chat
     msg = update.effective_message
@@ -1979,19 +2057,23 @@ async def cmd_pause_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     session = ACTIVE_SESSIONS.get(chat.id)
     if session is None:
-        if _is_owner(user.id):
+        if await _can_launch_or_schedule(user.id):
             await msg.reply_text("ℹ️ No live quiz is currently running in this chat.")
         return
 
     if not _can_pause_or_stop(user.id, session):
-        await msg.reply_text("⛔ Only the Bot Owner can pause a live quiz.")
+        await msg.reply_text(HOST_ONLY_DENIED_MSG)
         return
 
-    await _execute_pause(session, user.full_name or str(user.id), context.bot)
+    await _execute_pause(session, user.id, user.full_name or str(user.id), context.bot)
 
 
 async def cmd_resume_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Text command: /resume — Owner always allowed; ANY group member allowed if auto-paused."""
+    """
+    Text command: /resume
+    - Auto-paused (4 consecutive unanswered Qs): ANY group member allowed.
+    - Manually paused: strictly Host (`started_by`) or Main Owner (`is_owner`).
+    """
     user = update.effective_user
     chat = update.effective_chat
     msg = update.effective_message
@@ -2000,19 +2082,19 @@ async def cmd_resume_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     session = ACTIVE_SESSIONS.get(chat.id)
     if session is None:
-        if _is_owner(user.id):
+        if await _can_launch_or_schedule(user.id):
             await msg.reply_text("ℹ️ No live quiz is currently running in this chat.")
         return
 
     if not _can_resume(user.id, session):
-        await msg.reply_text("⛔ This quiz was manually paused by the Owner. Only the Owner can resume it.")
+        await msg.reply_text(HOST_ONLY_DENIED_MSG)
         return
 
-    await _execute_resume(session, user.full_name or str(user.id), context.bot)
+    await _execute_resume(session, user.id, user.full_name or str(user.id), context.bot)
 
 
 async def cmd_stop_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Text command: /stop — Owner-only stop."""
+    """Text command: /stop — strictly Host (`started_by`) or Main Owner (`is_owner`)."""
     user = update.effective_user
     chat = update.effective_chat
     msg = update.effective_message
@@ -2021,12 +2103,12 @@ async def cmd_stop_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     session = ACTIVE_SESSIONS.get(chat.id)
     if session is None:
-        if _is_owner(user.id):
+        if await _can_launch_or_schedule(user.id):
             await msg.reply_text("ℹ️ No live quiz is currently running in this chat.")
         return
 
     if not _can_pause_or_stop(user.id, session):
-        await msg.reply_text("⛔ Only the Bot Owner can stop a live quiz.")
+        await msg.reply_text(HOST_ONLY_DENIED_MSG)
         return
 
     await _execute_stop(session, user.id, user.full_name or str(user.id), context.bot)
@@ -2214,16 +2296,16 @@ def get_live_quiz_handlers() -> list[BaseHandler[Any, Any]]:
     return [
         # Real-time Native Quiz Poll Vote Tracker
         PollAnswerHandler(handle_poll_answer),
-        # Launch & Deep-link commands
+        # Launch & Deep-link commands (Main Owner & Authorized Operators)
         CommandHandler(["startquiz", "livequiz"], cmd_startquiz),
         CommandHandler("start", cmd_start_deeplink_group, filters=filters.ChatType.GROUPS),
         CommandHandler("schedulelive", cmd_schedulelive),
         CommandHandler(["scheduled", "cancelschedule"], cmd_cancelschedule),
-        # Owner / Inactivity Resume text controls
+        # Host-Only / Main Owner Override / Auto-Pause Resume text controls
         CommandHandler("pause", cmd_pause_quiz),
         CommandHandler("resume", cmd_resume_quiz),
         CommandHandler("stop", cmd_stop_quiz),
-        # Callbacks (Mode Picker, Owner Controls, Report Question, Personal Revision PDF)
+        # Callbacks (Mode Picker, Host/Owner Controls, Report Question, Personal Revision PDF)
         CallbackQueryHandler(cb_select_live_mode, pattern=r"^lqmode:.+:(?:normal|sudden_death|survival_3|fastest_finger)$"),
         CallbackQueryHandler(cb_live_control, pattern=r"^lqctrl:[a-f0-9]+:(?:pause|resume|stop)$"),
         CallbackQueryHandler(cb_report_question, pattern=r"^lqrep:[a-f0-9]+$"),
