@@ -2,12 +2,12 @@
 handlers/quiz_creator.py
 Production-ready Quiz Creation, Owner Administration, Live Model Switcher,
 Hybrid Customization Flow (Button + Typed Text Priority), Post-Creation Dashboard,
-APScheduler Live Quiz Scheduler, and Custom PDF/HTML Branding Studio.
+and APScheduler Live Quiz Scheduler.
+Custom PDF/HTML Studio & Preset Builder are cleanly unified in utils/pdf_maker.py.
 """
 
 from __future__ import annotations
 
-import asyncio
 import functools
 import html
 import logging
@@ -33,7 +33,7 @@ from telegram.ext import (
 
 from ai_engine import ai_engine, to_db_questions
 from config import MAX_TELEGRAM_FILE_MB, settings
-from database import DEFAULT_PDF_COLORS, db
+from database import db
 from file_parser import (
     FileTooLargeError,
     ParseResult,
@@ -47,7 +47,6 @@ from file_parser import (
 logger = logging.getLogger(__name__)
 
 IST = ZoneInfo("Asia/Kolkata")
-LOGO_DIR = settings.BASE_DIR / "assets" / "logos"
 
 # =============================================================================
 # CONVERSATION STATES
@@ -73,10 +72,7 @@ LOGO_DIR = settings.BASE_DIR / "assets" / "logos"
     # Scheduler Flow
     STATE_SCHED_CHAT,
     STATE_SCHED_DATETIME,
-    # PDF Customizer Flow
-    STATE_PDF_MENU,
-    STATE_PDF_EDIT_VALUE,
-) = range(19)
+) = range(17)
 
 PRESET_SUBJECTS: tuple[str, ...] = (
     "General Studies",
@@ -91,24 +87,7 @@ PRESET_SUBJECTS: tuple[str, ...] = (
 
 PRESET_TIMERS: tuple[int, ...] = (10, 15, 30, 45, 60)
 PRESET_NEGATIVES: tuple[float, ...] = (0.0, 0.25, 0.33, 0.5)
-HEX_RE = re.compile(r"^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 QUIZ_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,31}$")
-
-PDF_EDITABLE_FIELDS: dict[str, tuple[str, str]] = {
-    "header": ("Header Banner Text", "text"),
-    "title": ("Document Title Override", "text"),
-    "watermark_text": ("Watermark Text", "text"),
-    "footer": ("Footer Text", "text"),
-    "left_logo": ("Left Logo (Send Photo or Image URL, or type 'none')", "media"),
-    "right_logo": ("Right Logo (Send Photo or Image URL, or type 'none')", "media"),
-    "watermark_logo": ("Watermark Logo (Send Photo or Image URL, or type 'none')", "media"),
-    "color_header_color": ("Header Hex Color (e.g. #1E3A8A)", "color"),
-    "color_title_color": ("Title Hex Color (e.g. #0F172A)", "color"),
-    "color_watermark_color": ("Watermark Hex Color (e.g. #CBD5E1)", "color"),
-    "color_footer_color": ("Footer Hex Color (e.g. #475569)", "color"),
-    "color_accent_color": ("Accent Hex Color (e.g. #2563EB)", "color"),
-    "color_answer_color": ("Correct Answer Hex Color (e.g. #15803D)", "color"),
-}
 
 HandlerFunc = Callable[..., Awaitable[Any]]
 
@@ -338,13 +317,14 @@ def _build_dashboard_content(
             callback_data=f"dash:webapp_missing:{qid}",
         )
 
+    # Routes directly into utils/pdf_maker.py's unified Pro Customizer (with 4 PDF Layout Types)
     keyboard = InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("🚀 Launch Live in Group", url=group_launch_url)],
             [webapp_button],
             [InlineKeyboardButton("🗓 Schedule Live Quiz", callback_data=f"sched:open:{qid}")],
-            [InlineKeyboardButton("🎨 Custom Explanation Notes PDF", callback_data=f"pdf:open:{qid}")],
-            [InlineKeyboardButton("💾 Save Customize PDF Preset", callback_data=f"pdf:save_preset:{qid}")],
+            [InlineKeyboardButton("🎨 Custom Explanation Notes PDF", callback_data=f"pdfm:open:{qid}")],
+            [InlineKeyboardButton("💾 Save Customize PDF Preset", callback_data=f"pdfm:save_preset:{qid}")],
         ]
     )
     return summary_text, keyboard
@@ -699,7 +679,7 @@ async def start_new_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         "Select a source below, <b>OR</b> directly paste text / upload a file / send a Google Drive link right now:\n\n"
         f"• Direct Telegram file limit: <b>{MAX_TELEGRAM_FILE_MB} MB</b>\n"
         "• Larger PDFs/Books: Use a public <b>Google Drive link</b>\n"
-        "• Supports Hindi, English &amp; Bilingual exam patterns (Statement, Assertion-Reason, Match-the-Following)"
+        "• Supports Hindi (including Kruti Dev/Chanakya PDFs), English &amp; Bilingual exam patterns"
     )
     await _safe_edit_or_reply(update, text, reply_markup=keyboard)
     return STATE_CHOOSE_SOURCE
@@ -711,7 +691,6 @@ async def cancel_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE
     if update.callback_query:
         await update.callback_query.answer("Cancelled")
     _clear_draft(context)
-    context.user_data.pop("pdf_ctx", None)
     context.user_data.pop("sched_ctx", None)
     await _safe_edit_or_reply(update, "❌ Operation cancelled.")
     return ConversationHandler.END
@@ -748,7 +727,7 @@ async def cb_choose_source(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             update,
             f"📄 <b>Upload File or Photo (Max {MAX_TELEGRAM_FILE_MB} MB)</b>\n\n"
             "Send any of the following:\n"
-            "• <b>PDF</b> (Normal, 2-Column Book, or Scanned PDF)\n"
+            "• <b>PDF</b> (Normal, 2-Column Book, Legacy Hindi Font, or Scanned PDF)\n"
             "• <b>CSV / Excel (.xlsx)</b>\n"
             "• <b>Photo / Screenshot</b> of exam questions\n"
             "• <b>.txt</b> file\n\n"
@@ -1689,326 +1668,7 @@ async def sched_confirm_datetime(update: Update, context: ContextTypes.DEFAULT_T
 
 
 # =============================================================================
-# 7. INSTANT CUSTOM EXPLANATION NOTES PDF/HTML STUDIO & PRESET SAVER
-# =============================================================================
-
-async def _build_initial_pdf_draft(quiz: dict[str, Any], user_id: int) -> dict[str, Any]:
-    """Load Owner/user default PDF preset from MongoDB and merge quiz defaults."""
-    preset = await db.get_default_pdf_preset(user_id)
-    if preset is None and user_id != settings.OWNER_ID:
-        preset = await db.get_default_pdf_preset(settings.OWNER_ID)
-
-    colors = dict(DEFAULT_PDF_COLORS)
-    if preset and isinstance(preset.get("colors"), dict):
-        colors.update(preset["colors"])
-
-    return {
-        "quiz_id": quiz["quiz_id"],
-        "preset_name": (preset or {}).get("name") or "Custom Brand Preset",
-        "left_logo": (preset or {}).get("left_logo"),
-        "right_logo": (preset or {}).get("right_logo"),
-        "header": (preset or {}).get("header") or "PRACTICE QUIZ & EXPLANATIONS",
-        "title": quiz.get("title") or (preset or {}).get("title") or "Mock Test Notes",
-        "watermark_logo": (preset or {}).get("watermark_logo"),
-        "watermark_text": (preset or {}).get("watermark_text") or "STUDY MATERIAL",
-        "footer": (preset or {}).get("footer") or "Generated via Telegram CBT Quiz Bot",
-        "colors": colors,
-    }
-
-
-def _render_pdf_studio_panel(pdf_ctx: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
-    colors = pdf_ctx.get("colors") or DEFAULT_PDF_COLORS
-    text = (
-        f"🎨 <b>Custom Explanation Notes PDF Studio</b>\n"
-        f"🆔 Quiz: <code>{_h(pdf_ctx['quiz_id'])}</code>\n\n"
-        f"• <b>Header:</b> {_h(pdf_ctx.get('header') or '—')} (<code>{_h(colors.get('header_color'))}</code>)\n"
-        f"• <b>Title:</b> {_h(pdf_ctx.get('title') or '—')} (<code>{_h(colors.get('title_color'))}</code>)\n"
-        f"• <b>Watermark Text:</b> {_h(pdf_ctx.get('watermark_text') or '—')} (<code>{_h(colors.get('watermark_color'))}</code>)\n"
-        f"• <b>Footer:</b> {_h(pdf_ctx.get('footer') or '—')} (<code>{_h(colors.get('footer_color'))}</code>)\n"
-        f"• <b>Logos:</b> Left={'✅' if pdf_ctx.get('left_logo') else '❌'} | "
-        f"Right={'✅' if pdf_ctx.get('right_logo') else '❌'} | "
-        f"Watermark={'✅' if pdf_ctx.get('watermark_logo') else '❌'}\n"
-        f"• <b>Accent / Answer Colors:</b> <code>{_h(colors.get('accent_color'))}</code> / <code>{_h(colors.get('answer_color'))}</code>\n\n"
-        "<i>Customize any element below, generate PDF + HTML immediately, or save your branding preset to MongoDB:</i>"
-    )
-    keyboard = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("✏️ Header", callback_data="pdfedit:header"),
-                InlineKeyboardButton("✏️ Title", callback_data="pdfedit:title"),
-            ],
-            [
-                InlineKeyboardButton("💧 Watermark Text", callback_data="pdfedit:watermark_text"),
-                InlineKeyboardButton("✏️ Footer", callback_data="pdfedit:footer"),
-            ],
-            [
-                InlineKeyboardButton("🖼 Left Logo", callback_data="pdfedit:left_logo"),
-                InlineKeyboardButton("🖼 Right Logo", callback_data="pdfedit:right_logo"),
-                InlineKeyboardButton("🖼 WM Logo", callback_data="pdfedit:watermark_logo"),
-            ],
-            [
-                InlineKeyboardButton("🎨 Header Color", callback_data="pdfedit:color_header_color"),
-                InlineKeyboardButton("🎨 Title Color", callback_data="pdfedit:color_title_color"),
-            ],
-            [
-                InlineKeyboardButton("🎨 WM Color", callback_data="pdfedit:color_watermark_color"),
-                InlineKeyboardButton("🎨 Footer Color", callback_data="pdfedit:color_footer_color"),
-            ],
-            [
-                InlineKeyboardButton("🎨 Accent Color", callback_data="pdfedit:color_accent_color"),
-                InlineKeyboardButton("🎨 Answer Color", callback_data="pdfedit:color_answer_color"),
-            ],
-            [
-                InlineKeyboardButton("📄 Generate & Send PDF + HTML Now", callback_data="pdfact:generate"),
-            ],
-            [
-                InlineKeyboardButton("💾 Save as Default PDF Preset", callback_data="pdfact:save_preset"),
-            ],
-            [
-                InlineKeyboardButton("⬅️ Back to Quiz Dashboard", callback_data="pdfact:back"),
-            ],
-        ]
-    )
-    return text, keyboard
-
-
-@authorized_only
-async def pdf_studio_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Entry point from Dashboard: 🎨 Custom Explanation Notes PDF or 💾 Save Customize PDF Preset."""
-    query = update.callback_query
-    user = update.effective_user
-    if query is None or not query.data or user is None:
-        return ConversationHandler.END
-
-    parts = query.data.split(":", 2)
-    action = parts[1]
-    qid = parts[2]
-    quiz = await db.get_quiz(qid)
-    if not quiz:
-        await query.answer("Quiz not found.", show_alert=True)
-        return ConversationHandler.END
-
-    pdf_ctx = await _build_initial_pdf_draft(quiz, user.id)
-    context.user_data["pdf_ctx"] = pdf_ctx
-
-    if action == "save_preset":
-        await query.answer("Saving PDF preset...")
-        saved = await db.save_pdf_preset(
-            owner_id=user.id,
-            name=pdf_ctx.get("preset_name") or "Default Custom Theme",
-            left_logo=pdf_ctx.get("left_logo"),
-            right_logo=pdf_ctx.get("right_logo"),
-            header=pdf_ctx.get("header", ""),
-            title=pdf_ctx.get("title", ""),
-            watermark_logo=pdf_ctx.get("watermark_logo"),
-            watermark_text=pdf_ctx.get("watermark_text", ""),
-            footer=pdf_ctx.get("footer", ""),
-            colors=pdf_ctx.get("colors"),
-            is_default=True,
-        )
-        text, markup = _render_pdf_studio_panel(pdf_ctx)
-        await _safe_edit_or_reply(
-            update,
-            f"💾 <b>Saved Default PDF Preset:</b> <code>{_h(saved.get('preset_id'))}</code>\n"
-            "<i>You can further customize any branding field below and tap Save again:</i>\n\n" + text,
-            reply_markup=markup,
-        )
-        return STATE_PDF_MENU
-
-    await query.answer()
-    text, markup = _render_pdf_studio_panel(pdf_ctx)
-    await _safe_edit_or_reply(update, text, reply_markup=markup)
-    return STATE_PDF_MENU
-
-
-@authorized_only
-async def pdf_studio_select_field(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    if query is None or not query.data:
-        return STATE_PDF_MENU
-    await query.answer()
-
-    field_key = query.data.split(":", 1)[1]
-    if field_key not in PDF_EDITABLE_FIELDS:
-        return STATE_PDF_MENU
-
-    pdf_ctx = context.user_data.get("pdf_ctx")
-    if not pdf_ctx:
-        return ConversationHandler.END
-
-    pdf_ctx["editing_field"] = field_key
-    prompt_label, _ = PDF_EDITABLE_FIELDS[field_key]
-    await _safe_edit_or_reply(
-        update,
-        f"✏️ <b>Edit {_h(prompt_label)}</b>\n\nSend the new value now (or type <code>none</code> to clear):",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Cancel Edit", callback_data="pdfact:menu")]]),
-    )
-    return STATE_PDF_EDIT_VALUE
-
-
-@authorized_only
-async def pdf_studio_apply_value(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    pdf_ctx = context.user_data.get("pdf_ctx")
-    msg = update.effective_message
-    if not pdf_ctx or msg is None:
-        return ConversationHandler.END
-
-    field_key = pdf_ctx.get("editing_field")
-    if not field_key or field_key not in PDF_EDITABLE_FIELDS:
-        return STATE_PDF_MENU
-
-    _, kind = PDF_EDITABLE_FIELDS[field_key]
-
-    if kind == "media":
-        if msg.photo or msg.document:
-            LOGO_DIR.mkdir(parents=True, exist_ok=True)
-            file_id = msg.photo[-1].file_id if msg.photo else msg.document.file_id
-            ext = Path(msg.document.file_name).suffix.lower() if (msg.document and msg.document.file_name) else ".png"
-            dest = LOGO_DIR / f"{field_key}_{secrets.token_hex(4)}{ext or '.png'}"
-            tg_file = await context.bot.get_file(file_id)
-            await tg_file.download_to_drive(custom_path=str(dest))
-            pdf_ctx[field_key] = str(dest)
-        elif msg.text:
-            val = msg.text.strip()
-            pdf_ctx[field_key] = None if val.lower() in {"none", "clear", "remove", "-"} else val
-        else:
-            await msg.reply_text("⚠️ Send a photo, image URL, or type <code>none</code>.", parse_mode=ParseMode.HTML)
-            return STATE_PDF_EDIT_VALUE
-    elif kind == "color":
-        raw = (msg.text or "").strip()
-        if not HEX_RE.match(raw):
-            await msg.reply_text("⚠️ Invalid hex color. Example: <code>#1E3A8A</code>", parse_mode=ParseMode.HTML)
-            return STATE_PDF_EDIT_VALUE
-        hex_val = raw if raw.startswith("#") else f"#{raw}"
-        color_key = field_key.removeprefix("color_")
-        pdf_ctx.setdefault("colors", dict(DEFAULT_PDF_COLORS))[color_key] = hex_val.upper()
-    else:
-        raw = (msg.text or "").strip()
-        pdf_ctx[field_key] = "" if raw.lower() in {"none", "clear", "-"} else raw
-
-    pdf_ctx.pop("editing_field", None)
-    text, markup = _render_pdf_studio_panel(pdf_ctx)
-    await msg.reply_text(text=text, reply_markup=markup, parse_mode=ParseMode.HTML)
-    return STATE_PDF_MENU
-
-
-@authorized_only
-async def pdf_studio_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    user = update.effective_user
-    chat = update.effective_chat
-    if query is None or not query.data or user is None or chat is None:
-        return ConversationHandler.END
-
-    action = query.data.split(":", 1)[1]
-    pdf_ctx = context.user_data.get("pdf_ctx")
-    if not pdf_ctx:
-        await query.answer("Session expired.", show_alert=True)
-        return ConversationHandler.END
-
-    if action == "menu":
-        await query.answer()
-        pdf_ctx.pop("editing_field", None)
-        text, markup = _render_pdf_studio_panel(pdf_ctx)
-        await _safe_edit_or_reply(update, text, reply_markup=markup)
-        return STATE_PDF_MENU
-
-    if action == "back":
-        await query.answer()
-        quiz = await db.get_quiz(pdf_ctx["quiz_id"])
-        context.user_data.pop("pdf_ctx", None)
-        if quiz:
-            await send_post_creation_dashboard(update, context, quiz, edit_existing=True)
-        return ConversationHandler.END
-
-    if action == "save_preset":
-        await query.answer("Saved to MongoDB!")
-        saved = await db.save_pdf_preset(
-            owner_id=user.id,
-            name=pdf_ctx.get("preset_name") or "Default Custom Theme",
-            left_logo=pdf_ctx.get("left_logo"),
-            right_logo=pdf_ctx.get("right_logo"),
-            header=pdf_ctx.get("header", ""),
-            title=pdf_ctx.get("title", ""),
-            watermark_logo=pdf_ctx.get("watermark_logo"),
-            watermark_text=pdf_ctx.get("watermark_text", ""),
-            footer=pdf_ctx.get("footer", ""),
-            colors=pdf_ctx.get("colors"),
-            is_default=True,
-        )
-        text, markup = _render_pdf_studio_panel(pdf_ctx)
-        await _safe_edit_or_reply(
-            update,
-            f"💾 <b>Default PDF Preset Saved!</b> (<code>{_h(saved.get('preset_id'))}</code>)\n\n" + text,
-            reply_markup=markup,
-        )
-        return STATE_PDF_MENU
-
-    if action == "generate":
-        await query.answer("Generating Custom PDF + HTML Notes...")
-        quiz = await db.get_quiz(pdf_ctx["quiz_id"])
-        if not quiz:
-            await _safe_edit_or_reply(update, "❌ Quiz no longer exists.")
-            return ConversationHandler.END
-
-        status = await context.bot.send_message(
-            chat_id=chat.id,
-            text="📄 Rendering Hindi/English Explanation Notes (PDF + HTML) with WeasyPrint...",
-        )
-        pdf_path: Path | None = None
-        html_path: Path | None = None
-        try:
-            from utils.pdf_maker import generate_quiz_notes_bundle
-
-            pdf_path, html_path = await asyncio.to_thread(
-                generate_quiz_notes_bundle,
-                quiz=quiz,
-                preset=pdf_ctx,
-            )
-            protect = await db.get_protect_content()
-            safe_filename = re.sub(r"[^A-Za-z0-9_\-]+", "_", quiz["title"])[:46] or quiz["quiz_id"]
-
-            with pdf_path.open("rb") as pdf_file:
-                await context.bot.send_document(
-                    chat_id=chat.id,
-                    document=pdf_file,
-                    filename=f"{safe_filename}_{quiz['quiz_id']}_Notes.pdf",
-                    caption=(
-                        f"📄 <b>{_h(quiz['title'])} (PDF)</b>\n"
-                        f"🆔 Quiz ID: <code>{_h(quiz['quiz_id'])}</code> • {quiz.get('total_questions', 0)} Questions with Explanations"
-                    ),
-                    parse_mode=ParseMode.HTML,
-                    protect_content=protect,
-                )
-
-            with html_path.open("rb") as html_file:
-                await context.bot.send_document(
-                    chat_id=chat.id,
-                    document=html_file,
-                    filename=f"{safe_filename}_{quiz['quiz_id']}_Notes.html",
-                    caption=f"🌐 <b>{_h(quiz['title'])} (Offline HTML)</b>",
-                    parse_mode=ParseMode.HTML,
-                    protect_content=protect,
-                )
-
-            await status.delete()
-        except Exception as exc:
-            logger.exception("PDF/HTML generation failed for quiz %s", quiz["quiz_id"])
-            await status.edit_text(f"❌ Export failed: {_h(exc)}", parse_mode=ParseMode.HTML)
-        finally:
-            for temp_f in (pdf_path, html_path):
-                if temp_f is not None:
-                    try:
-                        temp_f.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-        return STATE_PDF_MENU
-
-    return STATE_PDF_MENU
-
-
-# =============================================================================
-# 8. HANDLER REGISTRATION FACTORY
+# 7. HANDLER REGISTRATION FACTORY
 # =============================================================================
 
 def get_quiz_creator_handlers() -> list[BaseHandler[Any, Any]]:
@@ -2116,34 +1776,6 @@ def get_quiz_creator_handlers() -> list[BaseHandler[Any, Any]]:
         name="quiz_scheduler_conv",
     )
 
-    pdf_studio_conv = ConversationHandler(
-        entry_points=[
-            CallbackQueryHandler(pdf_studio_open, pattern=r"^pdf:(?:open|save_preset):.+$"),
-        ],
-        states={
-            STATE_PDF_MENU: [
-                CallbackQueryHandler(pdf_studio_select_field, pattern=r"^pdfedit:.+$"),
-                CallbackQueryHandler(pdf_studio_action, pattern=r"^pdfact:(?:menu|back|save_preset|generate)$"),
-            ],
-            STATE_PDF_EDIT_VALUE: [
-                CallbackQueryHandler(pdf_studio_action, pattern=r"^pdfact:menu$"),
-                MessageHandler(
-                    (filters.TEXT & ~filters.COMMAND) | filters.PHOTO | filters.Document.IMAGE,
-                    pdf_studio_apply_value,
-                ),
-            ],
-        },
-        fallbacks=[
-            CommandHandler("cancel", cancel_conversation),
-            CallbackQueryHandler(cancel_conversation, pattern=r"^qc:cancel$"),
-        ],
-        per_message=False,
-        per_chat=True,
-        per_user=True,
-        allow_reentry=True,
-        name="pdf_studio_conv",
-    )
-
     return [
         # Owner-Only Administration
         CommandHandler("adduser", cmd_adduser),
@@ -2155,8 +1787,7 @@ def get_quiz_creator_handlers() -> list[BaseHandler[Any, Any]]:
         # Quiz Catalog & Dashboard
         CommandHandler("myquizzes", cmd_myquizzes),
         CallbackQueryHandler(cb_dashboard_misc, pattern=r"^dash:(?:open|webapp_missing):.+$"),
-        # Core Conversations
+        # Core Conversations (PDF Studio cleanly unified in utils/pdf_maker.py)
         quiz_conv,
         scheduler_conv,
-        pdf_studio_conv,
     ]
