@@ -1,30 +1,36 @@
 """
 handlers/live_quiz.py
-Production-ready Live Quiz Engine for Groups & Private Chats.
+Production-ready Live Quiz Engine for Groups & Private Chats using Native Telegram Quiz Polls.
 
 Features:
-  1. 4 Live Quiz Modes:
-     - Mode 1: Normal Traditional Quiz
-     - Mode 2: 1-Strike Sudden Death (1 wrong answer eliminates player)
-     - Mode 3: 3-Lifeline Survival (3 wrong answers allowed before elimination)
-     - Mode 4: Fastest Finger First (speed + accuracy weighted scoring)
-  2. Live Question Mechanics:
-     - Live Remaining Time countdown refreshed every 5 seconds (FloodWait-safe)
-     - Instant post-expiry Live Explanation + 🚩 Report Question button -> Owner DM
-     - Respects MongoDB `protect_content` setting
-  3. APScheduler Smart Scheduler:
-     - T-5 min: Group announcement
-     - T-1 min: Warning alert
-     - T-0: Animated countdown ("3... 2... 1... Let's Go! 🚀")
-  4. Smart Pause / Resume / Stop & 4-Question Inactivity Auto-Pause:
-     - Owner-only Inline Buttons + /pause, /resume, /stop (non-owners blocked)
-     - Auto-pause after 4 consecutive unanswered questions
-     - Special Resume Rule: when auto-paused, ANY group member can resume (still cannot Stop)
-  5. End-of-Quiz Deliverables:
-     - Clean TEXT Scorecard (Rank, Score w/ negative marking, Accuracy %, Avg Time, Top 3 Badges)
-     - Saves every user's wrong/skipped questions to MongoDB (`user_attempts`)
-     - Auto-sends BOTH Explanation Notes PDF and HTML file directly to the group
-     - Per-user "Personal Revision Notes PDF (Wrong/Skipped Only)" button
+  1. Native Telegram Quiz Polls (Poll.QUIZ):
+     - Native Red ❌ / Green ✅, live % bars, View Votes, and Telegram built-in open_period countdown
+     - Automatic safe length handling (<=300q & <=100opt inline; longer questions/options sent in
+       full formatted HTML message first + companion Native Quiz Poll with <=95-char options)
+  2. Live Status & Owner Control Bar:
+     - Compact status bar immediately below each poll:
+       "⏳ Remaining Time: {rem}s  |  👥 Answered: {count}" + Owner Pause/Stop buttons
+     - Safely updated every 5 seconds with silent RetryAfter (FloodWait) & BadRequest handling
+  3. Real-Time Vote Tracking via PollAnswerHandler:
+     - In-memory poll_id -> (LiveQuizSession, q_index) mapping with zero-leak teardown
+     - Tracks exact response times, negative marking, and all 4 Live Quiz Modes:
+       * Mode 1: Normal Traditional Quiz
+       * Mode 2: 1-Strike Sudden Death (1 wrong eliminates user; subsequent votes ignored in scoring)
+       * Mode 3: 3-Lifeline Survival (3 wrong answers eliminate user; subsequent votes ignored)
+       * Mode 4: Fastest Finger First (speed + accuracy weighted scoring)
+     - Cleanly stops active poll via bot.stop_poll() on Owner Pause/Stop mid-question
+  4. Post-Timer Result & Complete Explanation Summary:
+     - Edits Live Status Bar into Time Up! summary with Correct/Wrong counts & percentages,
+       full-length Detailed Explanation, and 🚩 Report Question button -> Owner DM
+  5. APScheduler Smart Scheduler & Inactivity Auto-Pause:
+     - T-5 min announcement, T-1 min warning, T-0 animated "3... 2... 1... Let's Go! 🚀"
+     - Owner-only Pause/Stop (Inline Buttons + /pause, /resume, /stop)
+     - 4-question Inactivity Auto-Pause where ANY group member can Resume (never Stop)
+  6. End-of-Quiz Deliverables:
+     - Formatted TEXT Scorecard with Top-3 Awards & full leaderboard
+     - Saves wrong/skipped questions per user to MongoDB (`user_attempts`)
+     - Auto-sends BOTH Explanation Notes PDF and HTML directly to the group
+     - Per-user Personal Revision Notes PDF button & CBT Mini App Retest link
 """
 
 from __future__ import annotations
@@ -45,7 +51,7 @@ from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Poll, Update, WebAppInfo
 from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
@@ -54,6 +60,7 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    PollAnswerHandler,
     filters,
 )
 
@@ -64,6 +71,10 @@ logger = logging.getLogger(__name__)
 
 IST = ZoneInfo("Asia/Kolkata")
 OPTION_LABELS: tuple[str, ...] = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J")
+
+POLL_QUESTION_MAX_LEN = 300
+POLL_OPTION_MAX_LEN = 100
+POLL_TRUNCATED_OPTION_MAX_LEN = 95
 
 MODE_META: dict[str, dict[str, str]] = {
     "normal": {
@@ -147,13 +158,17 @@ class LiveQuizSession:
     protect_content: bool
     auto_pause_limit: int
 
-    # Live lifecycle flags
+    # Live poll & status bar lifecycle flags
     current_q_index: int = -1
-    current_q_msg_id: int | None = None
+    current_poll_id: str | None = None
+    current_poll_msg_id: int | None = None
+    current_poll_closed: bool = True
+    current_status_msg_id: int | None = None
     current_q_started_at: float = 0.0
     current_q_remaining: float = 0.0
     current_q_accepting: bool = False
     current_q_answered_users: set[int] = field(default_factory=set)
+    poll_ids: list[str] = field(default_factory=list)
 
     paused: bool = False
     auto_paused: bool = False
@@ -175,6 +190,7 @@ class LiveQuizSession:
 
 # Global runtime registries
 ACTIVE_SESSIONS: dict[int, LiveQuizSession] = {}  # chat_id -> LiveQuizSession
+POLL_TO_SESSION: dict[str, tuple[LiveQuizSession, int]] = {}  # poll_id -> (session, q_index)
 REPORTABLE_QUESTIONS: dict[str, dict[str, Any]] = {}  # token -> metadata for Report Question button
 SCHEDULED_JOBS: dict[str, dict[str, Any]] = {}  # schedule_id -> metadata
 
@@ -324,6 +340,63 @@ async def _safe_send_message(
     return None
 
 
+async def _safe_send_poll(
+    bot: Any,
+    *,
+    chat_id: int,
+    question: str,
+    options: list[str],
+    correct_option_id: int,
+    open_period: int,
+    protect_content: bool,
+) -> Any | None:
+    """Rate-limit resilient Native Telegram Quiz Poll sender."""
+    safe_q = _truncate(question, POLL_QUESTION_MAX_LEN)
+    safe_opts = [_truncate(opt, POLL_OPTION_MAX_LEN) for opt in options[:10]]
+    safe_period = max(5, min(int(open_period), 600))
+    safe_correct = correct_option_id if 0 <= correct_option_id < len(safe_opts) else 0
+
+    for attempt in range(3):
+        try:
+            return await bot.send_poll(
+                chat_id=chat_id,
+                question=safe_q,
+                options=safe_opts,
+                is_anonymous=False,
+                type=Poll.QUIZ,
+                correct_option_id=safe_correct,
+                open_period=safe_period,
+                protect_content=protect_content,
+            )
+        except RetryAfter as exc:
+            await asyncio.sleep(float(exc.retry_after) + 0.5)
+        except TelegramError as exc:
+            if attempt == 2:
+                logger.warning("Failed sending native quiz poll to chat %s: %s", chat_id, exc)
+                return None
+            await asyncio.sleep(0.5)
+    return None
+
+
+async def _safe_stop_poll(bot: Any, session: LiveQuizSession) -> None:
+    """Cleanly stop the currently active Telegram Quiz Poll if still open."""
+    if session.current_poll_closed or session.current_poll_msg_id is None:
+        return
+    session.current_poll_closed = True
+    try:
+        await bot.stop_poll(
+            chat_id=session.chat_id,
+            message_id=session.current_poll_msg_id,
+        )
+    except BadRequest:
+        # Poll already auto-closed by open_period expiry or previously stopped
+        pass
+    except RetryAfter as exc:
+        session.flood_until = max(session.flood_until, time.monotonic() + float(exc.retry_after) + 1.0)
+    except TelegramError as exc:
+        logger.debug("stop_poll non-fatal error in chat %s: %s", session.chat_id, exc)
+
+
 async def _safe_edit_message(
     bot: Any,
     chat_id: int,
@@ -336,9 +409,9 @@ async def _safe_edit_message(
 ) -> bool:
     """
     Flood-safe message editor.
-    - Non-critical countdown ticks skip edits cleanly during active FloodWait (`session.flood_until`)
-      so the quiz timer never stalls.
-    - Critical edits (final expired explanation + Report button, pause banner) honor `RetryAfter` and retry.
+    - Non-critical 5-second live status bar ticks silently skip edits during active FloodWait
+      (`session.flood_until`) and catch RetryAfter / BadRequest cleanly so the timer never stalls.
+    - Critical edits (post-timer explanation summary + Report button, pause notice) honor RetryAfter.
     """
     now_m = time.monotonic()
     if session is not None and not critical and now_m < session.flood_until:
@@ -363,7 +436,7 @@ async def _safe_edit_message(
             return False
         except RetryAfter as exc:
             wait_sec = float(exc.retry_after) + 1.0
-            logger.warning("Telegram RetryAfter (%ss) in chat %s during message edit.", exc.retry_after, chat_id)
+            logger.warning("Telegram RetryAfter (%ss) in chat %s during status bar edit.", exc.retry_after, chat_id)
             if session is not None:
                 session.flood_until = max(session.flood_until, time.monotonic() + wait_sec)
             if critical and attempt + 1 < max_attempts:
@@ -380,27 +453,17 @@ async def _safe_edit_message(
 
 
 # =============================================================================
-# QUESTION MESSAGE & KEYBOARD RENDERERS
+# NATIVE QUIZ POLL PAYLOAD & LIVE STATUS BAR RENDERERS
 # =============================================================================
 
-def _format_live_question_text(
-    session: LiveQuizSession,
-    q: PreparedQuestion,
-    remaining_sec: int,
-    *,
-    paused_label: str | None = None,
-) -> str:
-    """Render live active question with exact remaining countdown and participant counter."""
+def _format_long_question_message(session: LiveQuizSession, q: PreparedQuestion) -> str:
+    """
+    Render the full formatted question & options message sent immediately BEFORE
+    the Native Quiz Poll whenever len(question) > 300 OR any option > 100 chars
+    (Statement-based, Assertion-Reason, Match-the-Following, Bilingual blocks).
+    """
     mode_info = MODE_META.get(session.mode, MODE_META["normal"])
     total_q = len(session.questions)
-    answered_cnt = len(session.current_q_answered_users)
-
-    if paused_label:
-        timer_bar = f"⏸ <b>{paused_label}</b> (Frozen at {remaining_sec}s)"
-    else:
-        clock_icon = "🔴" if remaining_sec <= 5 else ("🟠" if remaining_sec <= 10 else "⏳")
-        timer_bar = f"{clock_icon} <b>Time Left:</b> <code>{remaining_sec}s</code>  |  👥 <b>Answered:</b> <code>{answered_cnt}</code>"
-
     neg_str = f" | ➖ -{session.negative_marking:g}" if session.negative_marking > 0 else ""
 
     option_lines = []
@@ -408,59 +471,106 @@ def _format_live_question_text(
         lbl = OPTION_LABELS[idx] if idx < len(OPTION_LABELS) else str(idx + 1)
         option_lines.append(f"<b>({lbl})</b> {_h(opt)}")
 
-    header = (
-        f"{mode_info['emoji']} <b>Q{q.index + 1}/{total_q}</b> • {_h(mode_info['name'])}{neg_str}\n"
-        f"{timer_bar}\n"
+    text = (
+        f"{mode_info['emoji']} <b>Q.{q.index + 1}/{total_q}</b> • {_h(mode_info['name'])}{neg_str}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>{_h(q.question)}</b>\n\n"
+        + "\n".join(option_lines)
+        + "\n\n<i>👇 Tick your answer in the Quiz Poll below!</i>"
     )
-    body = f"<b>{_h(_truncate(q.question, 1800))}</b>\n\n" + "\n".join(option_lines)
-    return _truncate(header + body, 4050)
+    return _truncate(text, 4050)
 
 
-def _build_live_question_keyboard(
+def _prepare_native_poll_content(session: LiveQuizSession, q: PreparedQuestion) -> tuple[str | None, str, list[str]]:
+    """
+    Enforce Telegram Native Quiz Poll character limits cleanly:
+      - If len(question) <= 300 AND all options <= 100 chars:
+          Send everything directly inside send_poll() (full_msg_html = None).
+      - If len(question) > 300 OR any option > 100 chars:
+          Return full formatted HTML message + short poll header
+          ("Q.{n} — Choose the correct option below:") + options cleanly truncated <= 95 chars.
+    """
+    total_q = len(session.questions)
+    fits_inline = (
+        len(q.question) <= POLL_QUESTION_MAX_LEN
+        and all(len(opt) <= POLL_OPTION_MAX_LEN for opt in q.options)
+    )
+
+    if fits_inline:
+        prefix = f"Q.{q.index + 1}/{total_q} "
+        poll_question = f"{prefix}{q.question}" if (len(prefix) + len(q.question) <= POLL_QUESTION_MAX_LEN) else q.question
+        return None, poll_question, list(q.options)
+
+    full_msg_html = _format_long_question_message(session, q)
+    poll_question = f"Q.{q.index + 1}/{total_q} — Choose the correct option below:"
+    truncated_options: list[str] = []
+    for idx, opt in enumerate(q.options):
+        lbl = OPTION_LABELS[idx] if idx < len(OPTION_LABELS) else str(idx + 1)
+        label_prefix = f"({lbl}) "
+        max_body = POLL_TRUNCATED_OPTION_MAX_LEN - len(label_prefix)
+        truncated_options.append(f"{label_prefix}{_truncate(opt, max_body)}")
+
+    return full_msg_html, poll_question, truncated_options
+
+
+def _format_live_status_bar_text(
     session: LiveQuizSession,
     q: PreparedQuestion,
-) -> InlineKeyboardMarkup:
-    """Build option buttons (A/B/C/D...) + Owner live control row."""
-    opt_buttons: list[InlineKeyboardButton] = []
-    for idx in range(len(q.options)):
-        lbl = OPTION_LABELS[idx] if idx < len(OPTION_LABELS) else str(idx + 1)
-        opt_buttons.append(
-            InlineKeyboardButton(
-                text=f"({lbl})",
-                callback_data=f"lqans:{session.session_id}:{q.index}:{idx}",
-            )
-        )
+    remaining_sec: int,
+    *,
+    paused_label: str | None = None,
+) -> str:
+    """Compact Live Status & Owner Control Bar displayed immediately below the Native Quiz Poll."""
+    mode_info = MODE_META.get(session.mode, MODE_META["normal"])
+    total_q = len(session.questions)
+    answered_cnt = len(session.current_q_answered_users)
+    neg_str = f" | ➖ -{session.negative_marking:g}" if session.negative_marking > 0 else ""
 
-    rows: list[list[InlineKeyboardButton]] = []
-    for i in range(0, len(opt_buttons), 2):
-        rows.append(opt_buttons[i : i + 2])
+    if paused_label:
+        status_line = f"⏸ <b>{paused_label}</b>  |  👥 <b>Answered:</b> <code>{answered_cnt}</code>"
+    else:
+        status_line = f"⏳ <b>Remaining Time:</b> <code>{remaining_sec}s</code>  |  👥 <b>Answered:</b> <code>{answered_cnt}</code>"
 
+    return (
+        f"{mode_info['emoji']} <b>Q.{q.index + 1}/{total_q}</b> • {_h(mode_info['name'])}{neg_str}\n"
+        f"{status_line}"
+    )
+
+
+def _build_owner_control_keyboard(session: LiveQuizSession) -> InlineKeyboardMarkup:
+    """Compact Owner Pause/Resume & Stop inline control row."""
     ctrl_btn = (
         InlineKeyboardButton("▶️ Resume", callback_data=f"lqctrl:{session.session_id}:resume")
         if session.paused
         else InlineKeyboardButton("⏸ Pause", callback_data=f"lqctrl:{session.session_id}:pause")
     )
-    rows.append(
+    return InlineKeyboardMarkup(
         [
-            ctrl_btn,
-            InlineKeyboardButton("🛑 Stop Quiz", callback_data=f"lqctrl:{session.session_id}:stop"),
+            [
+                ctrl_btn,
+                InlineKeyboardButton("🛑 Stop Quiz", callback_data=f"lqctrl:{session.session_id}:stop"),
+            ]
         ]
     )
-    return InlineKeyboardMarkup(rows)
 
 
-def _format_expired_question_text(
+def _format_post_timer_summary_text(
     session: LiveQuizSession,
     q: PreparedQuestion,
 ) -> str:
-    """Render locked question summary with highlighted correct answer and Live Explanation."""
+    """
+    Build the Post-Timer Result & Complete Explanation Summary shown in the Live Status Bar
+    immediately after the timer expires (or poll is closed):
+      - ⏱ Time Up! | 👥 Answered before timeout: {total_answered}
+      - ✅ Correct: {correct_count} ({correct_pct:.1f}%) | ❌ Wrong: {wrong_count} ({wrong_pct:.1f}%)
+      - Correct Answer + Complete Detailed Explanation (full length)
+    """
     total_q = len(session.questions)
     correct_lbl = OPTION_LABELS[q.correct_index] if q.correct_index < len(OPTION_LABELS) else str(q.correct_index + 1)
     correct_opt = q.options[q.correct_index] if q.correct_index < len(q.options) else ""
 
-    q_correct = 0
-    q_wrong = 0
+    correct_count = 0
+    wrong_count = 0
     fastest_name: str | None = None
     fastest_time: float = 9999.0
 
@@ -469,18 +579,16 @@ def _format_expired_question_text(
         if not rec:
             continue
         if rec["is_correct"]:
-            q_correct += 1
+            correct_count += 1
             if rec["time_taken"] < fastest_time:
                 fastest_time = rec["time_taken"]
                 fastest_name = player.full_name
         else:
-            q_wrong += 1
+            wrong_count += 1
 
-    option_lines = []
-    for idx, opt in enumerate(q.options):
-        lbl = OPTION_LABELS[idx] if idx < len(OPTION_LABELS) else str(idx + 1)
-        marker = "✅" if idx == q.correct_index else "▫️"
-        option_lines.append(f"{marker} <b>({lbl})</b> {_h(opt)}")
+    total_answered = correct_count + wrong_count
+    correct_pct = (correct_count / total_answered * 100.0) if total_answered > 0 else 0.0
+    wrong_pct = (wrong_count / total_answered * 100.0) if total_answered > 0 else 0.0
 
     exp_parts: list[str] = []
     if q.explanation_en:
@@ -489,7 +597,7 @@ def _format_expired_question_text(
         exp_parts.append(_h(q.explanation_hi))
     if not exp_parts and q.explanation:
         exp_parts.append(_h(q.explanation))
-    exp_block = "\n".join(exp_parts) if exp_parts else "No additional explanation provided."
+    full_explanation = "\n\n".join(exp_parts) if exp_parts else "No additional explanation provided."
 
     fastest_line = (
         f"\n⚡ <b>Fastest Correct:</b> {_h(fastest_name)} (<code>{fastest_time:.2f}s</code>)"
@@ -498,19 +606,19 @@ def _format_expired_question_text(
     )
 
     text = (
-        f"⏱ <b>Time's Up! — Q{q.index + 1}/{total_q}</b>\n"
-        f"📊 ✅ <code>{q_correct}</code> | ❌ <code>{q_wrong}</code>{fastest_line}\n"
+        f"⏱ <b>Time Up!</b> (Q.{q.index + 1}/{total_q}) | 👥 <b>Answered before timeout:</b> <code>{total_answered}</code>\n"
+        f"✅ <b>Correct:</b> <code>{correct_count}</code> (<code>{correct_pct:.1f}%</code>)  |  "
+        f"❌ <b>Wrong:</b> <code>{wrong_count}</code> (<code>{wrong_pct:.1f}%</code>){fastest_line}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"<b>{_h(_truncate(q.question, 1400))}</b>\n\n"
-        + "\n".join(option_lines)
-        + f"\n\n🎯 <b>Correct Answer:</b> ({correct_lbl}) {_h(correct_opt)}\n"
-        f"💡 <b>Live Explanation:</b>\n{_truncate(exp_block, 1100)}"
+        f"🎯 <b>Correct Answer:</b> ({correct_lbl}) {_h(correct_opt)}\n\n"
+        f"💡 <b>Detailed Explanation:</b>\n{full_explanation}"
     )
+    # Only enforce Telegram's absolute 4096-char message ceiling while preserving full explanation length
     return _truncate(text, 4050)
 
 
 # =============================================================================
-# LIVE QUIZ EXECUTION LOOP (5-SEC COUNTDOWN + AUTO-PAUSE + END DELIVERABLES)
+# LIVE QUIZ EXECUTION LOOP (NATIVE POLLS + 5s STATUS BAR + AUTO-PAUSE)
 # =============================================================================
 
 async def _run_animated_countdown(bot: Any, chat_id: int, quiz_title: str, mode: str, protect: bool) -> None:
@@ -599,37 +707,71 @@ async def _trigger_inactivity_autopause(bot: Any, session: LiveQuizSession) -> N
 
 async def _run_single_question(bot: Any, session: LiveQuizSession, q: PreparedQuestion) -> None:
     """
-    Send one question, update Live Remaining Time strictly every 5 seconds with
-    RetryAfter (FloodWait) protection, and immediately reveal Live Explanation on expiry.
+    Send one Native Telegram Quiz Poll (+ optional full question message if >300q / >100opt),
+    maintain the 5-second FloodWait-safe Live Status Bar below it, stop poll on Pause/Stop,
+    and edit the status bar into the full Post-Timer Result & Explanation Summary.
     """
     session.current_q_index = q.index
+    session.current_poll_id = None
+    session.current_poll_msg_id = None
+    session.current_poll_closed = True
+    session.current_status_msg_id = None
     session.current_q_answered_users = set()
     session.current_q_remaining = float(session.timer_sec)
-    session.current_q_accepting = True
+    session.current_q_accepting = False
     session.questions_presented += 1
 
-    initial_text = _format_live_question_text(session, q, session.timer_sec)
-    initial_kb = _build_live_question_keyboard(session, q)
-    q_msg = await _safe_send_message(
+    # 1. Prepare poll content (split long questions/options safely if exceeding Telegram limits)
+    full_msg_html, poll_question, poll_options = _prepare_native_poll_content(session, q)
+    if full_msg_html:
+        await _safe_send_message(
+            bot,
+            session.chat_id,
+            full_msg_html,
+            protect_content=session.protect_content,
+        )
+
+    # 2. Send Native Telegram Quiz Poll (Red ❌ / Green ✅ / Live % / View Votes / Native Timer)
+    poll_msg = await _safe_send_poll(
         bot,
-        session.chat_id,
-        initial_text,
-        reply_markup=initial_kb,
+        chat_id=session.chat_id,
+        question=poll_question,
+        options=poll_options,
+        correct_option_id=q.correct_index,
+        open_period=session.timer_sec,
         protect_content=session.protect_content,
     )
-    if q_msg is None:
-        session.current_q_accepting = False
+    if poll_msg is None or poll_msg.poll is None:
         return
 
-    session.current_q_msg_id = q_msg.message_id
+    poll_id = poll_msg.poll.id
     now_m = time.monotonic()
-    session.current_q_started_at = now_m
-    deadline = now_m + float(session.timer_sec)
 
-    # Strict 5-second countdown refresh cadence (prevents group FloodWait)
+    session.current_poll_id = poll_id
+    session.current_poll_msg_id = poll_msg.message_id
+    session.current_poll_closed = False
+    session.current_q_started_at = now_m
+    session.current_q_accepting = True
+    session.poll_ids.append(poll_id)
+    POLL_TO_SESSION[poll_id] = (session, q.index)
+
+    # 3. Immediately send compact Live Status & Owner Control Bar below the poll
+    status_msg = await _safe_send_message(
+        bot,
+        session.chat_id,
+        _format_live_status_bar_text(session, q, session.timer_sec),
+        reply_markup=_build_owner_control_keyboard(session),
+        protect_content=session.protect_content,
+    )
+    if status_msg is not None:
+        session.current_status_msg_id = status_msg.message_id
+
+    deadline = now_m + float(session.timer_sec)
     EDIT_INTERVAL_SEC = 5.0
     next_edit_at = now_m + EDIT_INTERVAL_SEC
+    paused_mid_question = False
 
+    # 4. Countdown loop: update Live Status Bar strictly every 5 seconds (FloodWait-safe)
     while not session.stopped:
         now_m = time.monotonic()
         remaining = max(0.0, deadline - now_m)
@@ -638,68 +780,88 @@ async def _run_single_question(bot: Any, session: LiveQuizSession, q: PreparedQu
         if remaining <= 0.0:
             break
 
-        # Handle mid-question manual Owner pause without losing remaining time
+        # Handle Owner Pause mid-question: cleanly stop the active poll via bot.stop_poll()
         if session.paused:
+            paused_mid_question = True
             session.current_q_accepting = False
-            frozen_remaining = remaining
-            await _safe_edit_message(
-                bot,
-                session.chat_id,
-                q_msg.message_id,
-                _format_live_question_text(session, q, max(1, int(round(frozen_remaining))), paused_label="PAUSED BY OWNER"),
-                reply_markup=_build_live_question_keyboard(session, q),
-                session=session,
-                critical=True,
-            )
+            await _safe_stop_poll(bot, session)
+            if session.current_status_msg_id is not None:
+                await _safe_edit_message(
+                    bot,
+                    session.chat_id,
+                    session.current_status_msg_id,
+                    _format_live_status_bar_text(
+                        session,
+                        q,
+                        max(0, int(round(remaining))),
+                        paused_label="PAUSED BY OWNER (Poll Closed)",
+                    ),
+                    reply_markup=_build_owner_control_keyboard(session),
+                    session=session,
+                    critical=True,
+                )
             ok = await _wait_if_paused(bot, session)
             if not ok or session.stopped:
                 break
-            resumed_m = time.monotonic()
-            session.current_q_accepting = True
-            deadline = resumed_m + frozen_remaining
-            session.current_q_started_at = resumed_m - (session.timer_sec - frozen_remaining)
-            next_edit_at = resumed_m  # Refresh timer immediately upon resume
-            continue
+            # Stopped polls cannot be reopened in Telegram; finalize this question's summary and proceed to next Q
+            break
 
-        # Trigger live remaining time edit strictly every 5 seconds (when > 1s left)
-        if now_m >= next_edit_at and remaining > 1.0:
+        # Safe 5-second refresh of Remaining Time & live Answered count
+        if now_m >= next_edit_at and remaining > 1.0 and session.current_status_msg_id is not None:
             sec_int = max(1, int(round(remaining)))
             await _safe_edit_message(
                 bot,
                 session.chat_id,
-                q_msg.message_id,
-                _format_live_question_text(session, q, sec_int),
-                reply_markup=_build_live_question_keyboard(session, q),
+                session.current_status_msg_id,
+                _format_live_status_bar_text(session, q, sec_int),
+                reply_markup=_build_owner_control_keyboard(session),
                 session=session,
                 critical=False,
             )
             next_edit_at = time.monotonic() + EDIT_INTERVAL_SEC
 
-        # Sleep in short responsive slices (0.5s) so pause/stop reacts instantly
-        # while Telegram message edits stay strictly capped at once per 5 seconds
         await asyncio.sleep(min(0.5, remaining))
 
-    # Lock question immediately on expiry or stop
+    # 5. Lock scoring and stop poll cleanly if stopped early or still open
     session.current_q_accepting = False
     session.current_q_remaining = 0.0
+    if session.stopped or paused_mid_question or not session.current_poll_closed:
+        await _safe_stop_poll(bot, session)
 
-    # Critical edit: immediately show Live Explanation + 🚩 Report Question button
+    # 6. Edit Live Status Bar into Post-Timer Result + Full Detailed Explanation + 🚩 Report Question
     report_token = _register_report_token(session, q)
-    expired_text = _format_expired_question_text(session, q)
+    summary_text = _format_post_timer_summary_text(session, q)
     report_kb = InlineKeyboardMarkup(
         [[InlineKeyboardButton("🚩 Report Question", callback_data=f"lqrep:{report_token}")]]
     )
-    await _safe_edit_message(
-        bot,
-        session.chat_id,
-        q_msg.message_id,
-        expired_text,
-        reply_markup=report_kb,
-        session=session,
-        critical=True,
-    )
+    if session.current_status_msg_id is not None:
+        edited = await _safe_edit_message(
+            bot,
+            session.chat_id,
+            session.current_status_msg_id,
+            summary_text,
+            reply_markup=report_kb,
+            session=session,
+            critical=True,
+        )
+        if not edited:
+            await _safe_send_message(
+                bot,
+                session.chat_id,
+                summary_text,
+                reply_markup=report_kb,
+                protect_content=session.protect_content,
+            )
+    else:
+        await _safe_send_message(
+            bot,
+            session.chat_id,
+            summary_text,
+            reply_markup=report_kb,
+            protect_content=session.protect_content,
+        )
 
-    # Track consecutive unanswered questions for Auto-Pause
+    # 7. Track consecutive unanswered questions for 4-question Inactivity Auto-Pause
     if len(session.current_q_answered_users) == 0:
         session.consecutive_zero_answers += 1
     else:
@@ -733,7 +895,7 @@ async def _session_runner(bot: Any, bot_username: str, session: LiveQuizSession)
                 if not ok:
                     break
 
-            # Brief reading pause for the live explanation before next question
+            # Brief reading pause for the Detailed Explanation before next Native Poll
             if has_more and not session.stopped:
                 for _ in range(4):
                     if session.stopped:
@@ -744,13 +906,15 @@ async def _session_runner(bot: Any, bot_username: str, session: LiveQuizSession)
                             break
                     await asyncio.sleep(1.0)
 
-        # Finalize: Persist attempts, send TEXT scorecard, send PDF + HTML notes + Revision PDF button
+        # Finalize: Persist attempts, send TEXT scorecard, auto-send PDF + HTML notes + Revision PDF button
         await _finalize_session(bot, bot_username, session)
 
     except asyncio.CancelledError:
         logger.info("Live quiz session %s in chat %s was cancelled.", session.session_id, session.chat_id)
+        await _safe_stop_poll(bot, session)
     except Exception:
         logger.exception("Unhandled error in live quiz session %s (chat %s)", session.session_id, session.chat_id)
+        await _safe_stop_poll(bot, session)
         await _safe_send_message(
             bot,
             session.chat_id,
@@ -758,6 +922,9 @@ async def _session_runner(bot: Any, bot_username: str, session: LiveQuizSession)
             protect_content=session.protect_content,
         )
     finally:
+        # Clean up poll_id mappings so 24x7 memory stays completely leak-free
+        for pid in session.poll_ids:
+            POLL_TO_SESSION.pop(pid, None)
         if ACTIVE_SESSIONS.get(session.chat_id) is session:
             ACTIVE_SESSIONS.pop(session.chat_id, None)
 
@@ -1054,12 +1221,15 @@ async def _finalize_session(bot: Any, bot_username: str, session: LiveQuizSessio
     clean_bot = (bot_username or "").lstrip("@")
     if settings.WEBAPP_URL:
         if session.is_private:
-            sep = "&" if "?" in settings.WEBAPP_URL else "?"
+            base = settings.WEBAPP_URL.rstrip("/")
+            if not base.endswith("/app") and "?" not in base:
+                base = f"{base}/app"
+            sep = "&" if "?" in base else "?"
             buttons.append(
                 [
                     InlineKeyboardButton(
                         "🔁 Retest Wrong Qs in CBT Mini App",
-                        web_app=WebAppInfo(url=f"{settings.WEBAPP_URL}{sep}quiz_id={session.quiz_id}&mode=retest"),
+                        web_app=WebAppInfo(url=f"{base}{sep}quiz_id={session.quiz_id}&mode=retest"),
                     )
                 ]
             )
@@ -1387,7 +1557,7 @@ async def _send_mode_picker(
     )
     neg_label = f"-{quiz.get('negative_marking', 0):g}" if float(quiz.get("negative_marking", 0)) > 0 else "None"
     await msg.reply_text(
-        f"🚀 <b>Launch Live Quiz</b>\n\n"
+        f"🚀 <b>Launch Live Quiz (Native Quiz Polls)</b>\n\n"
         f"📝 <b>Title:</b> {_h(quiz['title'])}\n"
         f"🆔 <b>Quiz ID:</b> <code>{_h(qid)}</code>\n"
         f"❓ <b>Questions:</b> {quiz.get('total_questions', len(quiz.get('questions', [])))} | "
@@ -1573,51 +1743,47 @@ async def cmd_cancelschedule(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 # =============================================================================
-# ANSWER SUBMISSION CALLBACK (ALL 4 MODES ENFORCED)
+# REAL-TIME NATIVE POLL VOTE TRACKING (PollAnswerHandler — ALL 4 MODES)
 # =============================================================================
 
-async def cb_submit_live_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Process option clicks for all 4 Live Quiz modes with lock-protected precision timing."""
-    query = update.callback_query
-    user = update.effective_user
-    chat = update.effective_chat
-    if query is None or not query.data or user is None or chat is None:
+async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Process real-time Native Quiz Poll votes via Telegram PollAnswer updates:
+      - Maps poll_id -> active LiveQuizSession & question index
+      - Records exact response time (for Fastest Finger First & Avg Time)
+      - Applies negative marking, 1-Strike Sudden Death, and 3-Lifeline Survival rules
+      - Strictly ignores votes from already-eliminated users in scoring
+      - Tracks wrong/skipped questions automatically for Personal Revision PDF
+    """
+    poll_answer = update.poll_answer
+    if poll_answer is None:
         return
 
-    parts = query.data.split(":")
-    if len(parts) != 4:
-        await query.answer()
+    user = poll_answer.user
+    option_ids = poll_answer.option_ids
+    if user is None or not option_ids:
         return
 
-    _, sid, q_idx_str, opt_idx_str = parts
-    session = ACTIVE_SESSIONS.get(chat.id)
-    if session is None or session.session_id != sid:
-        await query.answer("⏱ This live quiz session has ended.", show_alert=False)
+    mapped = POLL_TO_SESSION.get(poll_answer.poll_id)
+    if mapped is None:
         return
 
-    if not q_idx_str.isdigit() or not opt_idx_str.isdigit():
-        await query.answer()
-        return
-
-    q_idx = int(q_idx_str)
-    opt_idx = int(opt_idx_str)
+    session, q_idx = mapped
+    opt_idx = int(option_ids[0])
 
     async with session.answer_lock:
-        if session.stopped:
-            await query.answer("🛑 This quiz has been stopped.", show_alert=False)
-            return
-        if session.paused:
-            await query.answer("⏸ Quiz is currently paused. Wait for Resume.", show_alert=False)
+        if session.stopped or session.paused:
             return
         if not session.current_q_accepting or q_idx != session.current_q_index:
-            await query.answer("⏱ Time's up for this question!", show_alert=False)
+            return
+        if not (0 <= q_idx < len(session.questions)):
             return
 
         q = session.questions[q_idx]
         if not (0 <= opt_idx < len(q.options)):
-            await query.answer()
             return
 
+        # Fetch or register participant
         player = session.players.get(user.id)
         if player is None:
             initial_lives = 1 if session.mode == "sudden_death" else 3
@@ -1629,19 +1795,12 @@ async def cb_submit_live_answer(update: Update, context: ContextTypes.DEFAULT_TY
             )
             session.players[user.id] = player
 
+        # Ignore votes of eliminated users in scoring (Mode 2 Sudden Death / Mode 3 Survival)
         if player.eliminated:
-            await query.answer(
-                f"💀 You were eliminated on Q{(player.eliminated_at_q or 0) + 1} in {MODE_META[session.mode]['name']}!",
-                show_alert=True,
-            )
             return
 
+        # Prevent double-counting if duplicate update arrives
         if q_idx in player.answers:
-            prev_lbl = OPTION_LABELS[player.answers[q_idx]["selected_index"]]
-            await query.answer(
-                f"🔒 Already locked option ({prev_lbl}). Wait for countdown ({int(session.current_q_remaining)}s left)!",
-                show_alert=False,
-            )
             return
 
         elapsed = max(0.05, min(float(session.timer_sec), time.monotonic() - session.current_q_started_at))
@@ -1649,20 +1808,15 @@ async def cb_submit_live_answer(update: Update, context: ContextTypes.DEFAULT_TY
         is_correct = opt_idx == q.correct_index
 
         points_delta = 0.0
-        toast_msg = ""
-        show_alert = False
-
         if is_correct:
             player.correct_count += 1
             if session.mode == "fastest_finger":
                 speed_bonus = round(remaining_ratio * 1.0, 2)
                 points_delta = round(1.0 + speed_bonus, 2)
                 player.score = round(player.score + points_delta, 2)
-                toast_msg = f"⚡ Locked ({OPTION_LABELS[opt_idx]}) in {elapsed:.2f}s! (+{points_delta:.2f} pts)"
             else:
                 points_delta = 1.0
                 player.score = round(player.score + 1.0, 3)
-                toast_msg = f"✅ Locked ({OPTION_LABELS[opt_idx]}) in {elapsed:.2f}s! Watch the live timer."
         else:
             player.wrong_count += 1
             if session.negative_marking > 0:
@@ -1673,21 +1827,11 @@ async def cb_submit_live_answer(update: Update, context: ContextTypes.DEFAULT_TY
                 player.lives_left = 0
                 player.eliminated = True
                 player.eliminated_at_q = q_idx
-                toast_msg = "💀 Wrong answer! 1-Strike Sudden Death — You are ELIMINATED from this quiz!"
-                show_alert = True
             elif session.mode == "survival_3":
                 player.lives_left = max(0, player.lives_left - 1)
                 if player.lives_left <= 0:
                     player.eliminated = True
                     player.eliminated_at_q = q_idx
-                    toast_msg = "💔 0 lifelines left! You are ELIMINATED from 3-Lifeline Survival!"
-                    show_alert = True
-                else:
-                    hearts = "❤️" * player.lives_left + "🖤" * (3 - player.lives_left)
-                    toast_msg = f"❌ Wrong! Lifelines remaining: {hearts}"
-                    show_alert = True
-            else:
-                toast_msg = f"📝 Locked ({OPTION_LABELS[opt_idx]}) in {elapsed:.2f}s! Reveal on timer end."
 
         player.total_time_sec = round(player.total_time_sec + elapsed, 3)
         player.answers[q_idx] = {
@@ -1699,11 +1843,6 @@ async def cb_submit_live_answer(update: Update, context: ContextTypes.DEFAULT_TY
         }
         session.current_q_answered_users.add(user.id)
 
-    try:
-        await query.answer(toast_msg[:195], show_alert=show_alert)
-    except TelegramError:
-        pass
-
 
 # =============================================================================
 # PAUSE / RESUME / STOP CONTROLS (INLINE BUTTONS + /pause, /resume, /stop)
@@ -1714,7 +1853,12 @@ async def _execute_pause(session: LiveQuizSession, actor_name: str, bot: Any) ->
         return "ℹ️ Quiz is already paused."
     session.paused = True
     session.auto_paused = False
+    session.current_q_accepting = False
     session.resume_event.clear()
+
+    # Stop the active Telegram Quiz Poll cleanly so voting halts immediately
+    await _safe_stop_poll(bot, session)
+
     await _safe_send_message(
         bot,
         session.chat_id,
@@ -1759,6 +1903,10 @@ async def _execute_stop(session: LiveQuizSession, actor_id: int, actor_name: str
     session.paused = False
     session.auto_paused = False
     session.resume_event.set()
+
+    # Stop the active Telegram Quiz Poll cleanly before generating final scorecard
+    await _safe_stop_poll(bot, session)
+
     await _safe_send_message(
         bot,
         session.chat_id,
@@ -2052,8 +2200,10 @@ async def cb_personal_revision_pdf(update: Update, context: ContextTypes.DEFAULT
 # =============================================================================
 
 def get_live_quiz_handlers() -> list[BaseHandler[Any, Any]]:
-    """Return all live quiz handlers for main.py registration."""
+    """Return all live quiz handlers (including Native PollAnswerHandler) for main.py registration."""
     return [
+        # Real-time Native Quiz Poll Vote Tracker
+        PollAnswerHandler(handle_poll_answer),
         # Launch & Deep-link commands
         CommandHandler(["startquiz", "livequiz"], cmd_startquiz),
         CommandHandler("start", cmd_start_deeplink_group, filters=filters.ChatType.GROUPS),
@@ -2063,9 +2213,8 @@ def get_live_quiz_handlers() -> list[BaseHandler[Any, Any]]:
         CommandHandler("pause", cmd_pause_quiz),
         CommandHandler("resume", cmd_resume_quiz),
         CommandHandler("stop", cmd_stop_quiz),
-        # Callbacks
+        # Callbacks (Mode Picker, Owner Controls, Report Question, Personal Revision PDF)
         CallbackQueryHandler(cb_select_live_mode, pattern=r"^lqmode:.+:(?:normal|sudden_death|survival_3|fastest_finger)$"),
-        CallbackQueryHandler(cb_submit_live_answer, pattern=r"^lqans:[a-f0-9]+:\d+:\d+$"),
         CallbackQueryHandler(cb_live_control, pattern=r"^lqctrl:[a-f0-9]+:(?:pause|resume|stop)$"),
         CallbackQueryHandler(cb_report_question, pattern=r"^lqrep:[a-f0-9]+$"),
         CallbackQueryHandler(cb_personal_revision_pdf, pattern=r"^revpdf:.+$"),
