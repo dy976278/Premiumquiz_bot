@@ -12,7 +12,7 @@ PDF Engine (WeasyPrint static print HTML — 4 Pro PDF Layout Types):
 
 Offline Interactive HTML Engine (`build_interactive_cbt_html`):
   - 100% self-contained offline HTML5 + CSS3 + Vanilla JS (zero external CDNs/fonts/scripts)
-  - Android Telegram `content://` safe (safe JSON embedding + try/catch localStorage with in-memory fallback)
+  - Android Telegram `content://` safe (raw string template, safe JSON embedding, try/catch localStorage)
   - Owner custom branding header/footer/logos/hex colors
   - Exam Mode (timer, negative marking, palette, mark for review, hidden answers until submit)
   - Practice Mode (instant Green ✅ / Red ❌ feedback + immediate Detailed Explanation)
@@ -1352,9 +1352,10 @@ def _build_pro_document_html(
 
 # =============================================================================
 # 4. 100% SELF-CONTAINED OFFLINE INTERACTIVE CBT HTML BUILDER (EXPORTED .HTML)
+#    Raw string (r"""...""") prevents Python from mangling JS regexes & \n literals.
 # =============================================================================
 
-_INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
+_INTERACTIVE_CBT_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="hi">
 <head>
   <meta charset="UTF-8" />
@@ -2297,11 +2298,7 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
         <button class="btn btn-soft btn-sm" onclick="closePalette()">✕ Close</button>
       </div>
-      <div class="legend-row" id="palette-legend">
-        <span><i class="legend-dot" style="background:var(--ok);"></i>Answered</span>
-        <span><i class="legend-dot" style="background:#f8fafc; border:1.5px solid #cbd5e1;"></i>Unanswered</span>
-        <span><i class="legend-dot" style="background:var(--review);"></i>Marked for Review</span>
-      </div>
+      <div class="legend-row" id="palette-legend"></div>
       <div class="palette-grid" id="palette-grid"></div>
       <button class="btn btn-danger btn-block" id="btn-palette-finish" onclick="closePalette(); onFinishClick();">
         🏁 Submit Exam
@@ -2367,6 +2364,7 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
       const state = {
         mode: "exam",            // "exam" | "practice"
         isWrongRetest: false,
+        finished: false,
         activeQuestions: [],
         currentIndex: 0,
         answers: {},             // index -> selected option int
@@ -2374,7 +2372,7 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
         timerHandle: null,
         remainingSec: 0,
         startedAtMs: 0,
-        lastWrongIds: [],        // array of question .id strings from latest finished attempt
+        lastWrongIds: [],        // array of guaranteed-unique question .id strings
         lastResult: null,
         reviewFilter: "all",
         studyReturnView: "home",
@@ -2385,6 +2383,11 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
       // =======================================================================
       // HELPERS
       // =======================================================================
+
+      function safeNum(val, fallback) {
+        const n = Number(val);
+        return Number.isFinite(n) ? n : fallback;
+      }
 
       function escapeHtml(str) {
         return String(str == null ? "" : str)
@@ -2405,7 +2408,7 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
       }
 
       function formatClock(totalSeconds) {
-        const s = Math.max(0, Math.floor(totalSeconds));
+        const s = Math.max(0, Math.floor(safeNum(totalSeconds, 0)));
         const hrs = Math.floor(s / 3600);
         const mins = Math.floor((s % 3600) / 60);
         const secs = s % 60;
@@ -2502,9 +2505,9 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
         }
 
         const totalQ = QUIZ_DATA.questions.length;
-        const perQ = Math.max(5, Number(QUIZ_DATA.timer || 30));
+        const perQ = Math.max(5, safeNum(QUIZ_DATA.timer, 30));
         const totalClock = formatClock(perQ * totalQ);
-        const neg = Number(QUIZ_DATA.negative_marking || 0);
+        const neg = Math.max(0, safeNum(QUIZ_DATA.negative_marking, 0));
 
         const pills = [
           '<span class="pill accent">🆔 ' + escapeHtml(QUIZ_DATA.quiz_id) + "</span>",
@@ -2559,7 +2562,7 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
         if (wrongOnly) {
           const wrongMap = {};
           state.lastWrongIds.forEach(function (id) { wrongMap[id] = true; });
-          pool = QUIZ_DATA.questions.filter(function (q) { return wrongMap[q.id]; });
+          pool = QUIZ_DATA.questions.filter(function (q) { return Boolean(wrongMap[q.id]); });
           if (!pool.length) {
             showToast("🎉 0 wrong/skipped questions left to retest!", 2800);
             return;
@@ -2572,13 +2575,14 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
 
         state.mode = mode === "practice" ? "practice" : "exam";
         state.isWrongRetest = Boolean(wrongOnly);
+        state.finished = false;
         state.activeQuestions = pool;
         state.currentIndex = 0;
         state.answers = {};
         state.markedReview = {};
         state.startedAtMs = Date.now();
 
-        const perQ = Math.max(5, Number(QUIZ_DATA.timer || 30));
+        const perQ = Math.max(5, safeNum(QUIZ_DATA.timer, 30));
         state.remainingSec = perQ * pool.length;
 
         const timerEl = document.getElementById("cbt-timer");
@@ -2604,7 +2608,7 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
           modeBadge.textContent = state.isWrongRetest ? "🎯 Practice Retest (Wrong Only)" : "📖 Practice Mode";
         }
 
-        const neg = Number(QUIZ_DATA.negative_marking || 0);
+        const neg = Math.max(0, safeNum(QUIZ_DATA.negative_marking, 0));
         document.getElementById("cbt-marks-info").textContent = neg > 0 ? ("+1 / -" + neg) : "+1 / 0";
         document.getElementById("cbt-q-subtopic").textContent = QUIZ_DATA.subject + " • " + QUIZ_DATA.topic;
 
@@ -2615,7 +2619,7 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
       function startExamTimer() {
         stopTimer();
         state.timerHandle = setInterval(function () {
-          if (state.mode !== "exam") return;
+          if (state.mode !== "exam" || state.finished) return;
           state.remainingSec = Math.max(0, state.remainingSec - 1);
           const timerEl = document.getElementById("cbt-timer");
           timerEl.textContent = "⏱ " + formatClock(state.remainingSec);
@@ -2702,10 +2706,8 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
           );
         }).join("");
 
-        // Clear Response button (Exam Mode only, when selected)
         document.getElementById("clear-resp-wrap").classList.toggle("hidden", state.mode !== "exam" || !hasSelected);
 
-        // Practice Mode Instant Explanation Box
         const expBox = document.getElementById("practice-exp-box");
         if (isPracticeRevealed) {
           const isOk = selectedIdx === q.correct_index;
@@ -2725,7 +2727,6 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
 
         updatePracticeLiveBar();
 
-        // Prev / Next Nav
         document.getElementById("btn-prev").disabled = idx === 0;
         const nextBtn = document.getElementById("btn-next");
         if (idx === total - 1) {
@@ -2738,6 +2739,7 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
       }
 
       window.selectOption = function (optIdx) {
+        if (state.finished) return;
         const idx = state.currentIndex;
         if (state.mode === "practice" && typeof state.answers[idx] === "number") {
           return;
@@ -2747,7 +2749,7 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
       };
 
       window.clearCurrentResponse = function () {
-        if (state.mode !== "exam") return;
+        if (state.mode !== "exam" || state.finished) return;
         delete state.answers[state.currentIndex];
         renderCurrentQuestion();
       };
@@ -2794,6 +2796,20 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
         let answered = 0;
         let reviewCount = 0;
 
+        const legendEl = document.getElementById("palette-legend");
+        if (state.mode === "practice") {
+          legendEl.innerHTML =
+            '<span><i class="legend-dot" style="background:var(--ok);"></i>Correct</span>' +
+            '<span><i class="legend-dot" style="background:var(--err);"></i>Wrong</span>' +
+            '<span><i class="legend-dot" style="background:#f8fafc; border:1.5px solid #cbd5e1;"></i>Unanswered</span>' +
+            '<span><i class="legend-dot" style="background:var(--review);"></i>Marked for Review</span>';
+        } else {
+          legendEl.innerHTML =
+            '<span><i class="legend-dot" style="background:var(--ok);"></i>Answered</span>' +
+            '<span><i class="legend-dot" style="background:#f8fafc; border:1.5px solid #cbd5e1;"></i>Unanswered</span>' +
+            '<span><i class="legend-dot" style="background:var(--review);"></i>Marked for Review</span>';
+        }
+
         const gridHtml = state.activeQuestions.map(function (q, idx) {
           const hasAns = typeof state.answers[idx] === "number";
           const isRev = Boolean(state.markedReview[idx]);
@@ -2831,6 +2847,7 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
       // =======================================================================
 
       window.onFinishClick = function () {
+        if (state.finished) return;
         const total = state.activeQuestions.length;
         const answered = Object.keys(state.answers).length;
         const unanswered = total - answered;
@@ -2848,12 +2865,14 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
       };
 
       window.finalizeAttempt = function (autoTimedOut) {
+        if (state.finished) return;
+        state.finished = true;
         closeSubmitModal();
         stopTimer();
 
         const elapsedSec = Math.max(1, Math.round((Date.now() - state.startedAtMs) / 1000));
         const total = state.activeQuestions.length;
-        const negRate = Math.max(0, Number(QUIZ_DATA.negative_marking || 0));
+        const negRate = Math.max(0, safeNum(QUIZ_DATA.negative_marking, 0));
 
         let correct = 0;
         let wrong = 0;
@@ -3038,7 +3057,7 @@ _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
         }
         state.pendingRetestWrongOnly = Boolean(wrongOnly);
         const count = wrongOnly ? state.lastWrongIds.length : QUIZ_DATA.questions.length;
-        const perQ = Math.max(5, Number(QUIZ_DATA.timer || 30));
+        const perQ = Math.max(5, safeNum(QUIZ_DATA.timer, 30));
 
         document.getElementById("retest-modal-title").textContent = wrongOnly
           ? ("🎯 Retest Wrong & Skipped (" + count + " Qs)")
@@ -3156,6 +3175,7 @@ def build_interactive_cbt_html(
 
     raw_questions = list(quiz.get("questions") or [])
     cbt_questions: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
 
     for idx, q in enumerate(raw_questions, start=1):
         if not isinstance(q, dict):
@@ -3181,10 +3201,15 @@ def build_interactive_cbt_html(
         else:
             combined_exp = exp_en or exp_hi or exp_base or "Review the core concept behind the correct option."
 
+        seq_num = len(cbt_questions) + 1
+        base_id = str(q.get("q_id") or f"Q{seq_num:03d}").strip() or f"Q{seq_num:03d}"
+        unique_id = base_id if base_id not in seen_ids else f"{base_id}_{seq_num}"
+        seen_ids.add(unique_id)
+
         cbt_questions.append(
             {
-                "id": str(q.get("q_id") or f"Q{idx:03d}"),
-                "num": len(cbt_questions) + 1,
+                "id": unique_id,
+                "num": seq_num,
                 "question": q_text,
                 "options": opts[:10],
                 "correct_index": c_idx,
@@ -3215,6 +3240,7 @@ def build_interactive_cbt_html(
     safe_json = (
         json.dumps(payload, ensure_ascii=False)
         .replace("</", "<\\/")
+        .replace("<!--", "<\\!--")
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
