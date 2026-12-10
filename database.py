@@ -4,10 +4,11 @@ Production-ready PyMongo Native Async (AsyncMongoClient) database layer.
 
 Collections:
   1. authorized_users  - Strict Owner + Owner-approved user allowlist
-  2. quizzes           - Quiz metadata, settings, and normalized MCQ arrays
-  3. pdf_presets       - Owner's custom WeasyPrint branding presets, layout type & hex colors
-  4. user_attempts     - Per-user quiz scores, timing, accuracy & wrong/skipped list
-  5. bot_settings      - Singleton runtime AI model overrides & protect_content toggle
+  2. operators         - Limited Operator Access allowlist with fast in-memory cache
+  3. quizzes           - Quiz metadata, settings, and normalized MCQ arrays
+  4. pdf_presets       - Owner's custom WeasyPrint branding presets, layout type & hex colors
+  5. user_attempts     - Per-user quiz scores, timing, accuracy & wrong/skipped list
+  6. bot_settings      - Singleton runtime AI model overrides & protect_content toggle
 """
 
 from __future__ import annotations
@@ -169,6 +170,8 @@ class Database:
     def __init__(self) -> None:
         self._client: AsyncMongoClient[dict[str, Any]] | None = None
         self._db: AsyncDatabase[dict[str, Any]] | None = None
+        self._operator_cache: set[int] = set()
+        self._operator_cache_loaded: bool = False
 
     @property
     def is_connected(self) -> bool:
@@ -182,6 +185,10 @@ class Database:
     @property
     def authorized_users(self) -> AsyncCollection[dict[str, Any]]:
         return self._require_db()["authorized_users"]
+
+    @property
+    def operators(self) -> AsyncCollection[dict[str, Any]]:
+        return self._require_db()["operators"]
 
     @property
     def quizzes(self) -> AsyncCollection[dict[str, Any]]:
@@ -204,7 +211,7 @@ class Database:
     # =========================================================================
 
     async def connect(self) -> None:
-        """Establish AsyncMongoClient pool, verify ping, create indexes, and seed defaults."""
+        """Establish AsyncMongoClient pool, verify ping, create indexes, seed defaults, and warm operator cache."""
         if self._client is not None:
             return
 
@@ -230,9 +237,12 @@ class Database:
 
         await self.ensure_indexes()
         await self._seed_defaults()
+        await self._load_operator_cache()
 
     async def close(self) -> None:
-        """Cleanly close the AsyncMongoClient connection pool."""
+        """Cleanly close the AsyncMongoClient connection pool and reset in-memory caches."""
+        self._operator_cache.clear()
+        self._operator_cache_loaded = False
         if self._client is not None:
             await self._client.close()
             self._client = None
@@ -256,13 +266,17 @@ class Database:
         await self.authorized_users.create_index([("user_id", ASCENDING)], unique=True, name="uid_unique")
         await self.authorized_users.create_index([("is_active", ASCENDING)], name="active_users_idx")
 
-        # 2. quizzes
+        # 2. operators (Limited Operator Access System)
+        await self.operators.create_index([("user_id", ASCENDING)], unique=True, name="operator_uid_unique")
+        await self.operators.create_index([("added_at", ASCENDING)], name="operator_added_at_idx")
+
+        # 3. quizzes
         await self.quizzes.create_index([("quiz_id", ASCENDING)], unique=True, name="quiz_id_unique")
         await self.quizzes.create_index([("creator_id", ASCENDING), ("created_at", DESCENDING)], name="creator_recent_idx")
         await self.quizzes.create_index([("subject", ASCENDING), ("topic", ASCENDING)], name="subject_topic_idx")
         await self.quizzes.create_index([("created_at", DESCENDING)], name="quiz_created_idx")
 
-        # 3. pdf_presets
+        # 4. pdf_presets
         await self.pdf_presets.create_index([("preset_id", ASCENDING)], unique=True, name="preset_id_unique")
         await self.pdf_presets.create_index(
             [("owner_id", ASCENDING), ("name", ASCENDING)],
@@ -271,7 +285,7 @@ class Database:
         )
         await self.pdf_presets.create_index([("owner_id", ASCENDING), ("is_default", DESCENDING)], name="owner_default_idx")
 
-        # 4. user_attempts
+        # 5. user_attempts
         await self.user_attempts.create_index([("attempt_id", ASCENDING)], unique=True, name="attempt_id_unique")
         await self.user_attempts.create_index(
             [("user_id", ASCENDING), ("quiz_id", ASCENDING), ("created_at", DESCENDING)],
@@ -341,12 +355,133 @@ class Database:
             )
 
     # =========================================================================
-    # 1. AUTHORIZED USERS (STRICT PRIVACY MIDDLEWARE)
+    # 1. AUTHORIZED USERS & LIMITED OPERATOR ACCESS SYSTEM
     # =========================================================================
 
     def is_owner(self, user_id: int) -> bool:
-        """Check if user_id matches the immutable environment OWNER_ID."""
-        return int(user_id) == settings.OWNER_ID
+        """Safely check if user_id matches the immutable environment OWNER_ID."""
+        try:
+            return int(user_id) == int(settings.OWNER_ID)
+        except (TypeError, ValueError):
+            return False
+
+    async def _load_operator_cache(self) -> None:
+        """Load all operator user IDs from MongoDB into the fast in-memory `_operator_cache`."""
+        cursor = self.operators.find({}, projection={"_id": 0, "user_id": 1})
+        docs = await cursor.to_list(length=5000)
+        loaded_ids: set[int] = set()
+        for doc in docs:
+            raw_uid = doc.get("user_id")
+            if raw_uid is not None:
+                try:
+                    loaded_ids.add(int(raw_uid))
+                except (TypeError, ValueError):
+                    continue
+        self._operator_cache.clear()
+        self._operator_cache.update(loaded_ids)
+        self._operator_cache_loaded = True
+        logger.debug("Loaded %d operator(s) into in-memory _operator_cache.", len(self._operator_cache))
+
+    async def is_authorized_operator(self, user_id: int) -> bool:
+        """
+        Return True if `user_id` is the Owner OR exists in the `operators` collection.
+        Uses fast in-memory `_operator_cache` (warmed on startup or loaded lazily once).
+        """
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return False
+
+        if self.is_owner(uid):
+            return True
+
+        if not self._operator_cache_loaded:
+            await self._load_operator_cache()
+
+        return uid in self._operator_cache
+
+    async def add_operator(self, user_id: int, added_by: int, name: str = "") -> bool:
+        """
+        Upsert an operator into MongoDB `operators` collection and sync `_operator_cache`.
+        Schema: { "user_id": int, "name": str, "added_by": int, "added_at": datetime }
+        """
+        try:
+            uid = int(user_id)
+            by_uid = int(added_by)
+        except (TypeError, ValueError):
+            return False
+
+        if uid <= 0:
+            return False
+
+        # Ensure cache is initialized before mutating so no other operators are skipped
+        if not self._operator_cache_loaded:
+            await self._load_operator_cache()
+
+        clean_name = str(name or "").strip()[:120]
+        now = _utc_now()
+
+        res = await self.operators.update_one(
+            {"user_id": uid},
+            {
+                "$set": {
+                    "name": clean_name,
+                    "added_by": by_uid,
+                    "added_at": now,
+                },
+                "$setOnInsert": {
+                    "user_id": uid,
+                },
+            },
+            upsert=True,
+        )
+        if res.acknowledged:
+            self._operator_cache.add(uid)
+            return True
+        return False
+
+    async def remove_operator(self, user_id: int) -> bool:
+        """
+        Delete an operator from MongoDB `operators` collection and `_operator_cache`.
+        STRICTLY refuses to remove `OWNER_ID`.
+        """
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return False
+
+        if self.is_owner(uid):
+            logger.warning("Refused attempt to remove OWNER_ID (%s) from operators.", uid)
+            return False
+
+        if not self._operator_cache_loaded:
+            await self._load_operator_cache()
+
+        res = await self.operators.delete_one({"user_id": uid})
+        self._operator_cache.discard(uid)
+        return res.deleted_count > 0
+
+    async def get_all_operators(self) -> list[dict[str, Any]]:
+        """Return all active operator records sorted by added_at and refresh `_operator_cache`."""
+        cursor = self.operators.find({}).sort("added_at", ASCENDING)
+        docs = await cursor.to_list(length=5000)
+        cleaned: list[dict[str, Any]] = []
+        refreshed_ids: set[int] = set()
+        for doc in docs:
+            item = _clean_doc(doc)
+            if item is None:
+                continue
+            cleaned.append(item)
+            raw_uid = item.get("user_id")
+            if raw_uid is not None:
+                try:
+                    refreshed_ids.add(int(raw_uid))
+                except (TypeError, ValueError):
+                    continue
+        self._operator_cache.clear()
+        self._operator_cache.update(refreshed_ids)
+        self._operator_cache_loaded = True
+        return cleaned
 
     async def is_user_authorized(self, user_id: int) -> bool:
         """
@@ -1051,3 +1186,35 @@ class Database:
 
 # Module-level singleton shared across Telegram handlers, FastAPI routes, and schedulers
 db: Database = Database()
+
+# Shared reference to the in-memory operator cache (synced automatically with db.operators)
+_operator_cache: set[int] = db._operator_cache
+
+
+# =============================================================================
+# MODULE-LEVEL LIMITED OPERATOR ACCESS HELPERS
+# =============================================================================
+
+def is_owner(user_id: int) -> bool:
+    """Safely return True if `user_id` matches `settings.OWNER_ID`."""
+    return db.is_owner(user_id)
+
+
+async def is_authorized_operator(user_id: int) -> bool:
+    """Return True if `user_id` is the Owner OR an active operator in `operators`."""
+    return await db.is_authorized_operator(user_id)
+
+
+async def add_operator(user_id: int, added_by: int, name: str = "") -> bool:
+    """Upsert an operator into MongoDB `operators` and update `_operator_cache`."""
+    return await db.add_operator(user_id=user_id, added_by=added_by, name=name)
+
+
+async def remove_operator(user_id: int) -> bool:
+    """Delete an operator from MongoDB `operators` and `_operator_cache` (refuses `OWNER_ID`)."""
+    return await db.remove_operator(user_id=user_id)
+
+
+async def get_all_operators() -> list[dict[str, Any]]:
+    """Return all active operator records from MongoDB `operators`."""
+    return await db.get_all_operators()
