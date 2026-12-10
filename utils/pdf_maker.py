@@ -514,7 +514,6 @@ def _render_layout_test_series(items: list[dict[str, Any]]) -> str:
       Part 1: Clean printable Exam Paper with ONLY Questions & Options (NO answers/explanations inline)
       Part 2 (page-break-before: always): Answer Key Table + Numbered Detailed Explanations
     """
-    # Part 1: Exam Paper
     paper_cards: list[str] = []
     for item in items:
         paper_cards.append(
@@ -524,7 +523,6 @@ def _render_layout_test_series(items: list[dict[str, Any]]) -> str:
             + "</article>"
         )
 
-    # Part 2A: Compact Multi-Column Answer Key Table (5 pairs per row)
     key_cols = 5
     key_rows: list[str] = []
     for start in range(0, len(items), key_cols):
@@ -546,7 +544,6 @@ def _render_layout_test_series(items: list[dict[str, Any]]) -> str:
         + "</tbody></table>"
     )
 
-    # Part 2B: Numbered Detailed Explanations
     exp_cards: list[str] = []
     for item in items:
         exp_cards.append(
@@ -715,7 +712,6 @@ def _build_pro_document_html(
         else '<div class="logo-spacer"></div>'
     )
 
-    # Repeating Center Page Watermark (Watermark Logo + Diagonal Tilted Watermark Text right below)
     watermark_parts: list[str] = []
     if wm_logo_uri:
         watermark_parts.append(f'<div class="wm-logo-wrap"><img class="wm-logo" src="{wm_logo_uri}" alt="" /></div>')
@@ -1609,8 +1605,12 @@ def _render_customizer_dashboard(draft: dict[str, Any], notice: str = "") -> tup
         rows.append(
             [InlineKeyboardButton("🎨 Custom Explanation Notes PDF", callback_data="pdfm:act:export_now")]
         )
+        rows.append(
+            [InlineKeyboardButton("⬅️ Back to Quiz Dashboard", callback_data="pdfm:act:back_dash")]
+        )
+    else:
+        rows.append([InlineKeyboardButton("❌ Close Customizer", callback_data="pdfm:act:close")])
 
-    rows.append([InlineKeyboardButton("❌ Close Customizer", callback_data="pdfm:act:close")])
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -1663,8 +1663,8 @@ async def cmd_pdf_customizer(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def cb_pdfm_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """
     Callback entrypoint supporting BOTH:
-      - `pdfm:open:<quiz_id>` (from /start or direct customizer link)
-      - `pdf:open:<quiz_id>` / `pdf:save_preset:<quiz_id>` (from Quiz Creator Post-Creation Dashboard)
+      - `pdfm:open:<quiz_id>` (from Post-Creation Dashboard, /start, or direct customizer link)
+      - `pdfm:save_preset:<quiz_id>` (from Post-Creation Dashboard Save Customize PDF Preset button)
     """
     query = update.callback_query
     user = update.effective_user
@@ -1888,7 +1888,7 @@ async def handle_pdfm_apply_input(update: Update, context: ContextTypes.DEFAULT_
 
 
 async def cb_pdfm_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Handle Save Customize PDF (MongoDB default preset) and Custom Explanation Notes PDF export."""
+    """Handle Save Customize PDF, Custom Explanation Notes PDF export, and Back to Dashboard."""
     query = update.callback_query
     user = update.effective_user
     chat = update.effective_chat
@@ -1914,6 +1914,20 @@ async def cb_pdfm_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         text, markup = _render_customizer_dashboard(draft)
         await _edit_or_reply(update, text, reply_markup=markup)
         return STATE_PDFM_DASHBOARD
+
+    if action == "back_dash":
+        await query.answer()
+        qid = draft.get("quiz_id")
+        context.user_data.pop("pdfm_draft", None)
+        if qid:
+            quiz = await db.get_quiz(qid)
+            if quiz:
+                from handlers.quiz_creator import send_post_creation_dashboard
+
+                await send_post_creation_dashboard(update, context, quiz, edit_existing=True)
+                return ConversationHandler.END
+        await _edit_or_reply(update, "✅ Returned from PDF Customizer.")
+        return ConversationHandler.END
 
     # Action 1: Save Customize PDF -> saves layout type + branding as default preset in MongoDB
     if action == "save_default":
@@ -2029,15 +2043,18 @@ def get_pdf_customizer_handlers() -> list[BaseHandler[Any, Any]]:
     conv = ConversationHandler(
         entry_points=[
             CommandHandler(["pdfstudio", "pdfpreset", "custompdf"], cmd_pdf_customizer),
-            CallbackQueryHandler(cb_pdfm_open, pattern=r"^pdfm:open:.+$"),
+            CallbackQueryHandler(cb_pdfm_open, pattern=r"^pdfm:(?:open|save_preset):.+$"),
         ],
         states={
             STATE_PDFM_DASHBOARD: [
                 CallbackQueryHandler(cb_pdfm_select_field, pattern=r"^pdfm:field:.+$"),
-                CallbackQueryHandler(cb_pdfm_action, pattern=r"^pdfm:act:(?:back|save_default|export_now|close)$"),
+                CallbackQueryHandler(
+                    cb_pdfm_action,
+                    pattern=r"^pdfm:act:(?:back|back_dash|save_default|export_now|close)$",
+                ),
             ],
             STATE_PDFM_EDIT: [
-                CallbackQueryHandler(cb_pdfm_action, pattern=r"^pdfm:act:(?:back|close)$"),
+                CallbackQueryHandler(cb_pdfm_action, pattern=r"^pdfm:act:(?:back|back_dash|close)$"),
                 CallbackQueryHandler(handle_pdfm_apply_input, pattern=r"^pdfm:(?:preset|val):.+$"),
                 MessageHandler(
                     (filters.TEXT & ~filters.COMMAND) | filters.PHOTO | filters.Document.IMAGE,
