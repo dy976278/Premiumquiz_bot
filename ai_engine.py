@@ -4,7 +4,8 @@ Async Auto-Fallback AI Client (Gemini 4/3.x -> Groq Llama) with:
   - Dynamic model chain resolution (MongoDB bot_settings override -> config.py)
   - Live model discovery via google-genai SDK for /models admin command
   - Boundary-aware chunked extraction for 100-150+ Indian exam MCQs
-  - Support for Statement-based, Multi-statement, Assertion-Reason, and Match-the-Following
+  - Multimodal Vision 2-page batch MCQ extractor (clean UTF-8 Unicode Devanagari + 2-column reading order + cross-page overlap)
+  - Support for Statement-based, Multi-statement, Assertion-Reason, Match-the-Following, and Bilingual MCQs
   - Topic-based exam MCQ generation & missing explanation enrichment
   - Gemini Vision OCR helper for scanned PDFs and screenshots
 """
@@ -49,9 +50,31 @@ STRICT RULES:
    - Match the Following (सही मिलान करें / List-I & List-II): Format cleanly with clear pairings using newlines, e.g.:
      "सूची-I को सूची-II से सुमेलित करें:\\nA. ... — 1. ...\\nB. ... — 2. ...\\nC. ... — 3. ...\\nD. ... — 4. ..."
      and keep the code options (e.g., "A-2, B-1, C-4, D-3") intact in "options".
-3. LANGUAGE FIDELITY: Preserve exact Hindi (Devanagari), English, or Bilingual text without translating away the original language. Remove original question numbers ("Q.12", "12.", "प्रश्न 12") from the start of "q".
+3. LANGUAGE FIDELITY: Preserve exact UTF-8 Unicode Hindi (Devanagari), English, or Bilingual (`English / Hindi`) text without translating away the original language. Remove original question numbers ("Q.12", "12.", "प्रश्न 12") from the start of "q".
 4. COMPLETENESS: Do NOT summarize, merge, or drop any question. Extract every single question in the chunk.
 5. STRICT JSON ONLY: No markdown fences, no commentary, no intro/outro text. Return [] if the chunk contains zero questions."""
+
+VISION_MCQ_SYSTEM_PROMPT = """You are an elite Indian Competitive Exam Book Vision Extraction Engine (Ghatna Chakra Purvalokan, Youth Competition Times, UPSC, BPSC, Bihar TRE/STET, SSC, State PCS, NEET).
+You will receive 1 or 2 consecutive rendered PDF exam pages (plus an optional bottom-strip overlap image from the previous page).
+
+STRICT RULES:
+1. READING ORDER: On EVERY page, read the ENTIRE LEFT COLUMN from top to bottom first, then read the ENTIRE RIGHT COLUMN from top to bottom (for single-column pages, read top to bottom). Process pages in exact ascending order.
+2. CLEAN UTF-8 UNICODE DEVANAGARI ONLY: Transcribe ALL Hindi text strictly in clean, accurate UTF-8 Unicode Devanagari (e.g., "निम्नलिखित में से कौन सा कथन सही है?"). NEVER output garbled legacy ASCII/Kruti Dev/Chanakya characters (such as "efvecve", "ceW", "keâ").
+3. CROSS-COLUMN & CROSS-PAGE CONTINUITY:
+   - If a question starts at the bottom of the left column and finishes at the top of the right column, merge it into ONE complete question.
+   - If a question starts at the bottom of Page N and finishes at the top of Page N+1, merge it into ONE complete question.
+   - If an Overlap Context Strip from the previous page is provided, use it ONLY to complete a question that spills onto the first main page; do NOT re-extract questions that already finished completely inside the overlap strip.
+4. PRESERVE ALL COMPLEX INDIAN EXAM FORMATS INSIDE "q" USING NEWLINES (\\n):
+   - Statement-based / Multi-statement (1, 2, 3 / I, II, III): Keep intro, all statements on separate lines, and the final question line.
+   - Assertion-Reason (कथन और कारण): Format as "कथन (A): ...\\nकारण (R): ..." or "Assertion (A): ...\\nReason (R): ...".
+   - Match the Following (सही मिलान करें / List-I & List-II): Format pairings clearly with newlines and preserve code options cleanly in "options".
+   - Bilingual Questions/Options: Keep both English and Hindi cleanly (e.g., "English / हिंदी" for bilingual options or stacked lines for bilingual stems).
+5. OUTPUT STRICT JSON ARRAY ONLY (no markdown, no commentary):
+   [{"q": "Complete question text", "options": ["Option 1", "Option 2", "Option 3", "Option 4"], "ans": 0, "exp": "Explanation from book or crisp factual explanation"}]
+   - Remove leading question numbers ("12.", "Q.12", "प्रश्न 12") from "q" and leading option labels ("(a)", "A.", "(क)") from "options".
+   - "ans": exact 0-based integer index (0=A, 1=B, 2=C, 3=D, 4=E) taken from the printed answer key (e.g., "उत्तर-(b)" -> 1, "Ans. (c)" -> 2). If no printed key is visible, solve accurately using subject expertise.
+   - "exp": Preserve the book's printed explanation cleanly in UTF-8 Unicode (summarized concisely under 350 chars if very long). If missing, write a crisp 1-2 line explanation in the same language.
+6. COMPLETENESS: Extract EVERY SINGLE MCQ visible on the main pages without skipping any question. Return [] ONLY if no MCQs exist."""
 
 GENERATION_SYSTEM_PROMPT = """You are an expert Indian Competitive Exam paper setter (UPSC, BPSC, Bihar TRE/STET, SSC, NEET, Railways).
 Generate high-accuracy, exam-pattern multiple-choice questions strictly matching the user's topic, exam level, and language.
@@ -71,11 +94,12 @@ For each item, write a crisp, accurate 1-2 sentence explanation (max 260 charact
 Match the language of each question (Hindi for Hindi questions, English for English, Bilingual Hindi+English if requested).
 Return ONLY a valid JSON array: [{"id": 0, "exp": "..."}]. No markdown or extra text."""
 
-VISION_OCR_PROMPT = """Transcribe ALL readable text from this exam page/image accurately in exact human reading order (top-to-bottom; if two columns exist, finish the entire left column first, then the right column).
+VISION_OCR_PROMPT = """Transcribe ALL readable text from this exam page/image accurately in exact human reading order (top-to-bottom; if two columns exist, finish the ENTIRE LEFT COLUMN from top to bottom first, then the ENTIRE RIGHT COLUMN from top to bottom).
 RULES:
-1. Preserve all Hindi (Devanagari), English, numbers, mathematical symbols, Assertion-Reason labels, numbered statements (1, 2, 3), Match-the-Following lists, options (A/B/C/D), answer keys, and explanations verbatim.
-2. Do NOT add commentary or omit any question.
-3. Output plain UTF-8 text only."""
+1. Transcribe ALL Hindi strictly in clean UTF-8 Unicode Devanagari (NEVER garbled ASCII or legacy Kruti Dev/Chanakya characters).
+2. Preserve all English, numbers, mathematical symbols, Assertion-Reason labels, numbered statements (1, 2, 3), Match-the-Following lists, options (A/B/C/D), bilingual English/Hindi text, answer keys, and explanations verbatim.
+3. Do NOT add commentary or omit any question.
+4. Output plain UTF-8 text only."""
 
 
 # Regex patterns to detect clean question boundaries for smart text chunking
@@ -130,6 +154,11 @@ def _dedupe_models(models: Sequence[str]) -> list[str]:
     return seen
 
 
+def _question_signature(q_text: str) -> str:
+    """Unicode-safe deduplication signature preserving Devanagari letters & matras."""
+    return re.sub(r"[^\w\u0900-\u097f]+", "", str(q_text or "").lower())[:160]
+
+
 def _clean_option_text(text: str) -> str:
     cleaned = re.sub(r"\s+", " ", str(text or "").strip())
     cleaned = OPTION_PREFIX_RE.sub("", cleaned).strip()
@@ -147,7 +176,6 @@ def _parse_answer_index(raw_ans: Any, options: list[str]) -> int:
         idx = int(raw_ans)
         if 0 <= idx <= max_idx:
             return idx
-        # Handle occasional 1-based index (e.g., 4 when len==4)
         if 1 <= idx <= len(options):
             return idx - 1
         return 0
@@ -156,7 +184,6 @@ def _parse_answer_index(raw_ans: Any, options: list[str]) -> int:
     if not s:
         return 0
 
-    # Strip brackets/prefixes like "(B)", "Option C", "Ans: D"
     s_clean = re.sub(r"^(?:ans(?:wer)?|correct|उत्तर)\s*[\:\-\.]*\s*", "", s, flags=re.IGNORECASE).strip()
     s_clean = re.sub(r"^(?:option|विकल्प)\s*", "", s_clean, flags=re.IGNORECASE).strip()
     s_token = s_clean.strip("()[]{}.,:; ").lower()
@@ -172,14 +199,12 @@ def _parse_answer_index(raw_ans: Any, options: list[str]) -> int:
         if 1 <= num <= len(options):
             return num - 1
 
-    # Single leading letter followed by punctuation e.g. "B. Newton"
     m = re.match(r"^\(?([a-eक-ङ])\)?[\.\)\:\-\s]", s_clean, flags=re.IGNORECASE)
     if m:
         idx = ANSWER_LETTER_MAP.get(m.group(1).lower(), 0)
         if 0 <= idx <= max_idx:
             return idx
 
-    # Match against actual option text verbatim
     s_lower = s_clean.lower()
     for i, opt in enumerate(options):
         if opt.lower() == s_lower:
@@ -219,13 +244,11 @@ def _salvage_json_objects(raw_text: str) -> list[dict[str, Any]]:
                 return [parsed]
         return []
 
-    # Attempt 1: direct parse
     try:
         return _unwrap(json.loads(cleaned))
     except json.JSONDecodeError:
         pass
 
-    # Attempt 2: slice outermost [...] block
     arr_start = cleaned.find("[")
     arr_end = cleaned.rfind("]")
     if arr_start != -1 and arr_end > arr_start:
@@ -234,7 +257,6 @@ def _salvage_json_objects(raw_text: str) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             pass
 
-    # Attempt 3: fix common trailing comma errors before ] or }
     repaired = re.sub(r",\s*([\]}])", r"\1", cleaned)
     if arr_start != -1:
         slice_str = repaired[arr_start : arr_end + 1] if arr_end > arr_start else repaired[arr_start:]
@@ -243,7 +265,6 @@ def _salvage_json_objects(raw_text: str) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             pass
 
-    # Attempt 4: incremental object salvage for truncated JSON streams
     decoder = json.JSONDecoder()
     salvaged: list[dict[str, Any]] = []
     idx = 0
@@ -276,7 +297,6 @@ def normalize_extracted_questions(raw_items: Sequence[dict[str, Any]]) -> list[d
 
         raw_q = item.get("q") or item.get("question") or item.get("stem") or ""
         q_text = LEADING_QNUM_RE.sub("", str(raw_q).strip()).strip()
-        # Collapse excessive blank lines while preserving intentional multiline structure
         q_text = re.sub(r"\n{3,}", "\n\n", q_text)
         if not q_text:
             continue
@@ -296,7 +316,6 @@ def normalize_extracted_questions(raw_items: Sequence[dict[str, Any]]) -> list[d
         if len(options) < 2:
             continue
 
-        # Keep up to 10 options (Telegram Quiz Poll limit)
         options = options[:10]
 
         raw_ans = item.get("ans")
@@ -360,10 +379,8 @@ def split_text_into_smart_chunks(
     if len(normalized) <= max_chars:
         return [normalized]
 
-    # Split at detected question boundaries first
     segments = [seg.strip() for seg in QUESTION_BOUNDARY_RE.split(normalized) if seg.strip()]
 
-    # If no clear numbered question boundaries exist, fall back to paragraph splitting
     if len(segments) <= 1:
         segments = [seg.strip() for seg in re.split(r"\n{2,}", normalized) if seg.strip()]
 
@@ -372,13 +389,11 @@ def split_text_into_smart_chunks(
     current_len = 0
 
     for seg in segments:
-        # Handle unusually huge single segment safely
         if len(seg) > max_chars:
             if current_parts:
                 chunks.append("\n\n".join(current_parts))
                 current_parts = []
                 current_len = 0
-            # Slice on newline boundaries inside oversized segment
             lines = seg.split("\n")
             buf: list[str] = []
             buf_len = 0
@@ -494,7 +509,6 @@ class AIEngine:
         groq_live: list[str] = []
         errors: list[str] = []
 
-        # 1. Google Gemini live models via google-genai SDK
         gemini_client = self._get_gemini_client()
         if gemini_client is not None:
             try:
@@ -514,7 +528,6 @@ class AIEngine:
                         actions_lower = {str(a).lower() for a in supported}
                         if "generatecontent" not in actions_lower and "generate_content" not in actions_lower:
                             continue
-                    # Filter to text/multimodal Gemini models relevant for quizzes
                     if "gemini" in model_id.lower() and "embedding" not in model_id.lower():
                         gemini_live.append(model_id)
                 gemini_live = sorted(set(gemini_live), reverse=True)
@@ -524,7 +537,6 @@ class AIEngine:
         else:
             errors.append("GEMINI_API_KEY is not configured.")
 
-        # 2. Groq live models (optional companion list)
         if include_groq:
             groq_client = self._get_groq_client()
             if groq_client is not None:
@@ -555,6 +567,19 @@ class AIEngine:
     # =========================================================================
     # CORE AUTO-FALLBACK COMPLETION ENGINE
     # =========================================================================
+
+    def _extract_gemini_response_text(self, response: Any) -> str:
+        text = getattr(response, "text", None)
+        if not text:
+            candidates = getattr(response, "candidates", None) or []
+            parts_text: list[str] = []
+            for cand in candidates:
+                content = getattr(cand, "content", None)
+                for part in getattr(content, "parts", None) or []:
+                    if getattr(part, "text", None):
+                        parts_text.append(part.text)
+            text = "\n".join(parts_text).strip()
+        return str(text or "").strip()
 
     async def _call_gemini_text(
         self,
@@ -589,21 +614,10 @@ class AIEngine:
             timeout=settings.AI_TIMEOUT_SEC,
         )
 
-        text = getattr(response, "text", None)
+        text = self._extract_gemini_response_text(response)
         if not text:
-            # Extract text from candidates fallback
-            candidates = getattr(response, "candidates", None) or []
-            parts_text: list[str] = []
-            for cand in candidates:
-                content = getattr(cand, "content", None)
-                for part in getattr(content, "parts", None) or []:
-                    if getattr(part, "text", None):
-                        parts_text.append(part.text)
-            text = "\n".join(parts_text).strip()
-
-        if not text or not text.strip():
             raise RuntimeError(f"Gemini model '{model}' returned an empty response.")
-        return text.strip()
+        return text
 
     async def _call_groq_text(
         self,
@@ -619,9 +633,6 @@ class AIEngine:
         if client is None:
             raise RuntimeError("GROQ_API_KEY is not set.")
 
-        # Groq's json_object mode requires returning an object rather than a top-level array,
-        # so when expect_json=True we prompt cleanly for JSON array without forcing json_object
-        # mismatch, while still keeping strict instructions.
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -631,10 +642,8 @@ class AIEngine:
             "model": model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": min(max_output_tokens, 8192),
+            "max_tokens": min(max_output_tokens, 8192) if expect_json else min(max_output_tokens, 4096),
         }
-        if not expect_json:
-            kwargs["max_tokens"] = min(max_output_tokens, 4096)
 
         response = await asyncio.wait_for(
             client.chat.completions.create(**kwargs),
@@ -653,20 +662,26 @@ class AIEngine:
         expect_json: bool = True,
         temperature: float = 0.2,
         max_output_tokens: int = 8192,
+        prefer_provider: str | None = None,
     ) -> AIResponse:
         """
         Execute completion through the full dynamic fallback chain:
         Gemini Primary -> Gemini Secondary/Lite -> Groq Primary -> Groq Fallback.
+        Optional `prefer_provider="groq"` lets OCR fallback routes try Groq first
+        when Gemini Vision has already failed/hit quota, while preserving fallback safety.
         """
         active_provider, gemini_chain, groq_chain = await self._resolve_chains()
 
         attempt_plan: list[tuple[str, str]] = []
-        if active_provider == "gemini":
+        if prefer_provider == "groq":
+            attempt_plan.extend(("groq", m) for m in groq_chain)
+            if active_provider != "groq":
+                attempt_plan.extend(("gemini", m) for m in gemini_chain)
+        elif active_provider == "gemini":
             attempt_plan.extend(("gemini", m) for m in gemini_chain)
         elif active_provider == "groq":
             attempt_plan.extend(("groq", m) for m in groq_chain)
         else:
-            # Default "auto": Gemini priority chain -> full failover to Groq chain
             attempt_plan.extend(("gemini", m) for m in gemini_chain)
             attempt_plan.extend(("groq", m) for m in groq_chain)
 
@@ -704,7 +719,6 @@ class AIEngine:
                 err_msg = f"{provider}/{model}: {type(exc).__name__}: {exc}"
                 logger.warning("AI fallback triggered -> %s", err_msg)
                 errors.append(err_msg)
-                # Brief backoff on rate limits before trying next model
                 if "429" in str(exc) or "rate" in str(exc).lower() or "quota" in str(exc).lower():
                     await asyncio.sleep(0.6)
                 continue
@@ -714,7 +728,7 @@ class AIEngine:
         )
 
     # =========================================================================
-    # GEMINI VISION OCR (FOR SCANNED PDFs & SCREENSHOTS)
+    # GEMINI MULTIMODAL VISION (SINGLE IMAGE OCR + 2-PAGE BATCH MCQ EXTRACTOR)
     # =========================================================================
 
     async def extract_text_from_image_bytes(
@@ -751,7 +765,7 @@ class AIEngine:
                     ),
                     timeout=settings.AI_TIMEOUT_SEC,
                 )
-                text = (getattr(response, "text", None) or "").strip()
+                text = self._extract_gemini_response_text(response)
                 if text:
                     self._last_provider_used = f"gemini-vision:{model}"
                     return text, model
@@ -759,9 +773,107 @@ class AIEngine:
             except Exception as exc:
                 logger.warning("Gemini Vision fallback on %s: %s", model, exc)
                 errors.append(f"{model}: {exc}")
+                if "429" in str(exc) or "rate" in str(exc).lower() or "quota" in str(exc).lower():
+                    await asyncio.sleep(0.6)
                 continue
 
         raise AIProviderError("Gemini Vision failed across all models: " + "; ".join(errors))
+
+    async def extract_questions_from_page_images(
+        self,
+        pages: Sequence[tuple[int, bytes]],
+        *,
+        overlap_strip_bytes: bytes | None = None,
+        overlap_page_num: int | None = None,
+        mime_type: str = "image/png",
+        language_hint: str = "preserve_original",
+    ) -> tuple[list[dict[str, Any]], str]:
+        """
+        Multimodal Vision MCQ extractor for 1-2 consecutive rendered PDF pages
+        (180-200 DPI) with an optional bottom-strip overlap image from the previous page
+        so questions split across column or page boundaries are never lost.
+        Returns (normalized_questions, model_used).
+        Raises AIProviderError when all Gemini Vision models fail/hit quota so caller
+        can automatically fall back to OCR_API_KEY -> Groq.
+        """
+        client = self._get_gemini_client()
+        if client is None:
+            raise AIProviderError("GEMINI_API_KEY is not configured for Multimodal Vision.")
+        if not pages:
+            return [], "none"
+
+        active_provider, gemini_chain, _ = await self._resolve_chains()
+        if active_provider == "groq":
+            raise AIProviderError("Active AI provider is locked to Groq; bypassing Gemini Vision.")
+
+        contents: list[Any] = []
+        page_nums = [int(pnum) for pnum, _ in pages]
+
+        if overlap_strip_bytes:
+            prev_label = f"Page {overlap_page_num}" if overlap_page_num is not None else "the previous page"
+            contents.append(
+                f"OVERLAP CONTEXT STRIP (bottom section of {prev_label} ONLY — use this solely to "
+                f"complete any question that starts here and continues onto Page {page_nums[0]}; "
+                "do NOT re-extract questions that already finished completely inside this strip):"
+            )
+            contents.append(genai_types.Part.from_bytes(data=overlap_strip_bytes, mime_type=mime_type))
+
+        for page_num, img_bytes in pages:
+            contents.append(
+                f"MAIN EXAM PAGE {page_num} — Read Left Column top-to-bottom first, then Right Column top-to-bottom:"
+            )
+            contents.append(genai_types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
+
+        contents.append(
+            f"Language preference: {language_hint}.\n"
+            f"Pages in this batch: {', '.join(str(p) for p in page_nums)}.\n"
+            "Extract EVERY multiple-choice question from the MAIN EXAM PAGE image(s) into the strict JSON array schema.\n"
+            "Transcribe ALL Hindi strictly in clean UTF-8 Unicode Devanagari (never garbled ASCII).\n"
+            "Preserve Statement-based, Multi-statement (1, 2, 3), Assertion-Reason, Match-the-Following, "
+            "and Bilingual (English / Hindi) options cleanly. Return ONLY the JSON array."
+        )
+
+        vision_timeout = max(settings.AI_TIMEOUT_SEC, 90.0)
+        errors: list[str] = []
+
+        for model in gemini_chain:
+            try:
+                response = await asyncio.wait_for(
+                    client.aio.models.generate_content(
+                        model=model,
+                        contents=contents,
+                        config=genai_types.GenerateContentConfig(
+                            system_instruction=VISION_MCQ_SYSTEM_PROMPT,
+                            temperature=0.05,
+                            max_output_tokens=8192,
+                            response_mime_type="application/json",
+                        ),
+                    ),
+                    timeout=vision_timeout,
+                )
+                raw_text = self._extract_gemini_response_text(response)
+                if not raw_text:
+                    raise RuntimeError(f"Empty Multimodal Vision response from '{model}'")
+
+                parsed_raw = _salvage_json_objects(raw_text)
+                normalized = normalize_extracted_questions(parsed_raw)
+                self._last_provider_used = f"gemini-vision:{model}"
+                logger.info(
+                    "Gemini Vision (%s) extracted %d MCQs from page(s) %s",
+                    model,
+                    len(normalized),
+                    page_nums,
+                )
+                return normalized, model
+            except Exception as exc:
+                err_msg = f"gemini-vision/{model}: {type(exc).__name__}: {exc}"
+                logger.warning("Gemini Vision MCQ batch fallback -> %s", err_msg)
+                errors.append(err_msg)
+                if "429" in str(exc) or "rate" in str(exc).lower() or "quota" in str(exc).lower():
+                    await asyncio.sleep(0.8)
+                continue
+
+        raise AIProviderError("Gemini Multimodal Vision failed across all models: " + "; ".join(errors))
 
     # =========================================================================
     # UNIVERSAL QUESTION EXTRACTION (100 - 150+ QUESTIONS IN CHUNKS)
@@ -777,6 +889,7 @@ class AIEngine:
         max_questions_per_chunk: int = 18,
         concurrency: int = 2,
         progress_cb: ProgressCallback | None = None,
+        prefer_provider: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Extract 100 to 150+ complex Indian exam MCQs reliably in ordered chunks.
@@ -813,6 +926,7 @@ class AIEngine:
                         expect_json=True,
                         temperature=0.1,
                         max_output_tokens=8192,
+                        prefer_provider=prefer_provider,
                     )
                     parsed_raw = _salvage_json_objects(ai_resp.text)
                     normalized = normalize_extracted_questions(parsed_raw)
@@ -838,12 +952,11 @@ class AIEngine:
 
         await asyncio.gather(*(_process_chunk(i, c) for i, c in enumerate(chunks)))
 
-        # Merge in strict original order with deduplication
         merged: list[dict[str, Any]] = []
         seen_signatures: set[str] = set()
         for batch in chunk_results:
             for item in batch:
-                sig = re.sub(r"\W+", "", item["q"].lower())[:140]
+                sig = _question_signature(item["q"])
                 if sig and sig in seen_signatures:
                     continue
                 if sig:
@@ -851,7 +964,11 @@ class AIEngine:
                 merged.append(item)
 
         if generate_missing_exp and merged:
-            merged = await self.enrich_missing_explanations(merged, language_hint=language_hint)
+            merged = await self.enrich_missing_explanations(
+                merged,
+                language_hint=language_hint,
+                prefer_provider=prefer_provider,
+            )
 
         return merged
 
@@ -928,7 +1045,7 @@ class AIEngine:
             batch = normalize_extracted_questions(_salvage_json_objects(ai_resp.text))
             added_in_round = 0
             for item in batch:
-                sig = re.sub(r"\W+", "", item["q"].lower())[:140]
+                sig = _question_signature(item["q"])
                 if sig and sig in seen_sigs:
                     continue
                 if sig:
@@ -959,6 +1076,7 @@ class AIEngine:
         *,
         language_hint: str = "same_as_question",
         batch_size: int = 20,
+        prefer_provider: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Fill crisp explanations ONLY for questions whose `exp` field is blank or < 8 chars.
@@ -996,6 +1114,7 @@ class AIEngine:
                     expect_json=True,
                     temperature=0.15,
                     max_output_tokens=4096,
+                    prefer_provider=prefer_provider,
                 )
                 objs = _salvage_json_objects(ai_resp.text)
                 for obj in objs:
