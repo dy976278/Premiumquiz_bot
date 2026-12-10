@@ -5,7 +5,7 @@ Production-ready PyMongo Native Async (AsyncMongoClient) database layer.
 Collections:
   1. authorized_users  - Strict Owner + Owner-approved user allowlist
   2. quizzes           - Quiz metadata, settings, and normalized MCQ arrays
-  3. pdf_presets       - Owner's custom WeasyPrint branding presets & hex colors
+  3. pdf_presets       - Owner's custom WeasyPrint branding presets, layout type & hex colors
   4. user_attempts     - Per-user quiz scores, timing, accuracy & wrong/skipped list
   5. bot_settings      - Singleton runtime AI model overrides & protect_content toggle
 """
@@ -43,6 +43,14 @@ DEFAULT_PDF_COLORS: dict[str, str] = {
     "accent_color": "#2563EB",
     "page_bg_color": "#FFFFFF",
 }
+
+DEFAULT_PDF_LAYOUT_TYPE = "inline_full"
+VALID_PDF_LAYOUT_TYPES: tuple[str, ...] = (
+    "test_series",
+    "highlight_only",
+    "inline_full",
+    "two_column_split",
+)
 
 GLOBAL_SETTINGS_DOC_ID = "global_settings"
 
@@ -86,6 +94,24 @@ def _sanitize_colors(colors: dict[str, Any] | None) -> dict[str, str]:
         if key in colors:
             merged[key] = _validate_hex_color(colors.get(key), default_val)
     return merged
+
+
+def _sanitize_pdf_layout_type(value: str | None) -> str:
+    """Validate pdf_layout_type with 100% backward-compatible default ('inline_full')."""
+    if not value or not isinstance(value, str):
+        return DEFAULT_PDF_LAYOUT_TYPE
+    candidate = value.strip().lower()
+    return candidate if candidate in VALID_PDF_LAYOUT_TYPES else DEFAULT_PDF_LAYOUT_TYPE
+
+
+def _normalize_preset_doc(doc: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Ensure legacy MongoDB pdf_presets documents always expose pdf_layout_type safely."""
+    cleaned = _clean_doc(doc)
+    if cleaned is None:
+        return None
+    cleaned["pdf_layout_type"] = _sanitize_pdf_layout_type(cleaned.get("pdf_layout_type", DEFAULT_PDF_LAYOUT_TYPE))
+    cleaned["colors"] = _sanitize_colors(cleaned.get("colors"))
+    return cleaned
 
 
 def _normalize_questions(questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -193,14 +219,12 @@ class Database:
             "tz_aware": True,
         }
 
-        # Apply certifi CA bundle automatically for Atlas SRV or TLS connections
         if mongo_url.startswith("mongodb+srv://") or "tls=true" in mongo_url.lower() or "ssl=true" in mongo_url.lower():
             client_kwargs["tlsCAFile"] = certifi.where()
 
         self._client = AsyncMongoClient(mongo_url, **client_kwargs)
         self._db = self._client[settings.MONGO_DB_NAME]
 
-        # Verify connectivity immediately on startup
         await self._client.admin.command("ping")
         logger.info("Connected to MongoDB database '%s' via PyMongo Native Async.", settings.MONGO_DB_NAME)
 
@@ -262,7 +286,6 @@ class Database:
         """Ensure OWNER_ID, global bot_settings, and a default PDF preset always exist."""
         now = _utc_now()
 
-        # Seed Owner into authorized_users
         await self.authorized_users.update_one(
             {"user_id": settings.OWNER_ID},
             {
@@ -283,15 +306,14 @@ class Database:
             upsert=True,
         )
 
-        # Seed global bot_settings singleton
         await self.bot_settings.update_one(
             {"_id": GLOBAL_SETTINGS_DOC_ID},
             {
                 "$setOnInsert": {
                     "_id": GLOBAL_SETTINGS_DOC_ID,
-                    "gemini_models": [],  # Empty => inherit config.settings.GEMINI_MODEL_CHAIN
-                    "groq_models": [],    # Empty => inherit config.settings.GROQ_MODEL_CHAIN
-                    "active_ai_provider": "auto",  # "auto" (Gemini->Groq) | "gemini" | "groq"
+                    "gemini_models": [],
+                    "groq_models": [],
+                    "active_ai_provider": "auto",
                     "protect_content": settings.PROTECT_CONTENT_DEFAULT,
                     "auto_pause_missed_limit": settings.AUTO_PAUSE_MISSED_LIMIT,
                     "updated_by": settings.OWNER_ID,
@@ -301,7 +323,6 @@ class Database:
             upsert=True,
         )
 
-        # Seed a default PDF preset for the owner if none exists
         existing_preset = await self.pdf_presets.find_one({"owner_id": settings.OWNER_ID})
         if existing_preset is None:
             await self.save_pdf_preset(
@@ -315,6 +336,7 @@ class Database:
                 watermark_text="CONFIDENTIAL • STUDY MATERIAL",
                 footer="Generated via Telegram CBT Quiz Bot",
                 colors=DEFAULT_PDF_COLORS,
+                pdf_layout_type=DEFAULT_PDF_LAYOUT_TYPE,
                 is_default=True,
             )
 
@@ -614,7 +636,7 @@ class Database:
         return sorted(str(s) for s in subjects if s)
 
     # =========================================================================
-    # 3. PDF PRESETS CRUD (OWNER CUSTOM BRANDING)
+    # 3. PDF PRESETS CRUD (OWNER CUSTOM BRANDING + 4 LAYOUT TYPES)
     # =========================================================================
 
     async def save_pdf_preset(
@@ -630,10 +652,16 @@ class Database:
         watermark_text: str = "",
         footer: str = "",
         colors: dict[str, Any] | None = None,
+        pdf_layout_type: str | None = None,
         is_default: bool = False,
         preset_id: str | None = None,
     ) -> dict[str, Any]:
-        """Create or update a custom PDF styling preset with validated hex colors."""
+        """
+        Create or update a custom PDF styling preset with validated hex colors
+        and `pdf_layout_type` (test_series | highlight_only | inline_full | two_column_split).
+        Backward-compatible: if `pdf_layout_type` is omitted on update, preserves existing
+        stored layout or defaults cleanly to 'inline_full'.
+        """
         oid = int(owner_id)
         clean_name = name.strip()[:80]
         if not clean_name:
@@ -642,17 +670,26 @@ class Database:
         now = _utc_now()
         sanitized_colors = _sanitize_colors(colors)
 
-        if is_default:
-            await self.pdf_presets.update_many(
-                {"owner_id": oid, "is_default": True},
-                {"$set": {"is_default": False, "updated_at": now}},
-            )
-
         lookup: dict[str, Any] = (
             {"preset_id": preset_id.strip().upper(), "owner_id": oid}
             if preset_id
             else {"owner_id": oid, "name": clean_name}
         )
+
+        # Preserve existing layout when legacy callers don't pass pdf_layout_type explicitly
+        if pdf_layout_type is None:
+            existing_doc = await self.pdf_presets.find_one(lookup, projection={"pdf_layout_type": 1})
+            resolved_layout = _sanitize_pdf_layout_type(
+                (existing_doc or {}).get("pdf_layout_type", DEFAULT_PDF_LAYOUT_TYPE)
+            )
+        else:
+            resolved_layout = _sanitize_pdf_layout_type(pdf_layout_type)
+
+        if is_default:
+            await self.pdf_presets.update_many(
+                {"owner_id": oid, "is_default": True},
+                {"$set": {"is_default": False, "updated_at": now}},
+            )
 
         generated_id = (preset_id or _generate_short_id("PDF")).strip().upper()
 
@@ -673,6 +710,7 @@ class Database:
                     "watermark_text": watermark_text.strip()[:120],
                     "footer": footer.strip()[:250],
                     "colors": sanitized_colors,
+                    "pdf_layout_type": resolved_layout,
                     "is_default": bool(is_default),
                     "updated_at": now,
                 },
@@ -685,18 +723,18 @@ class Database:
             upsert=True,
             return_document=ReturnDocument.AFTER,
         )
-        return _clean_doc(doc) or {}
+        return _normalize_preset_doc(doc) or {}
 
     async def get_pdf_preset(self, preset_id: str) -> dict[str, Any] | None:
         doc = await self.pdf_presets.find_one({"preset_id": preset_id.strip().upper()})
-        return _clean_doc(doc)
+        return _normalize_preset_doc(doc)
 
     async def get_default_pdf_preset(self, owner_id: int | None = None) -> dict[str, Any] | None:
         oid = int(owner_id) if owner_id is not None else settings.OWNER_ID
         doc = await self.pdf_presets.find_one({"owner_id": oid, "is_default": True})
         if doc is None:
             doc = await self.pdf_presets.find_one({"owner_id": oid}, sort=[("updated_at", DESCENDING)])
-        return _clean_doc(doc)
+        return _normalize_preset_doc(doc)
 
     async def list_pdf_presets(self, owner_id: int | None = None) -> list[dict[str, Any]]:
         oid = int(owner_id) if owner_id is not None else settings.OWNER_ID
@@ -704,7 +742,7 @@ class Database:
             [("is_default", DESCENDING), ("updated_at", DESCENDING)]
         )
         docs = await cursor.to_list(length=50)
-        return [_clean_doc(d) for d in docs if d is not None]
+        return [norm for d in docs if (norm := _normalize_preset_doc(d)) is not None]
 
     async def set_default_pdf_preset(self, owner_id: int, preset_id: str) -> dict[str, Any] | None:
         oid = int(owner_id)
@@ -723,7 +761,7 @@ class Database:
             {"$set": {"is_default": True, "updated_at": now}},
             return_document=ReturnDocument.AFTER,
         )
-        return _clean_doc(doc)
+        return _normalize_preset_doc(doc)
 
     async def delete_pdf_preset(self, owner_id: int, preset_id: str) -> bool:
         oid = int(owner_id)
@@ -853,7 +891,6 @@ class Database:
             latest = await self.get_latest_user_attempt(uid, quiz_id)
             return list(latest.get("wrong_or_skipped_questions", [])) if latest else []
 
-        # Aggregate unique missed/wrong questions across user's most recent attempts
         cursor = (
             self.user_attempts.find({"user_id": uid}, projection={"wrong_or_skipped_questions": 1})
             .sort("created_at", DESCENDING)
