@@ -3,6 +3,14 @@ utils/pdf_maker.py
 Production-ready WeasyPrint PDF + Self-Contained HTML Notes Engine &
 Interactive Customization Studio for the Telegram Quiz Bot.
 
+Supports 4 Pro PDF Layout Types (with WeasyPrint-safe block/table page-break CSS
+and full Hindi Devanagari + English Noto font support):
+  1. test_series      - Part 1: Clean Exam Paper (Q + Options only);
+                        Part 2 (page break): Answer Key Table + Numbered Detailed Explanations
+  2. highlight_only   - Quick-revision: Q + Options with ONLY correct option highlighted (green + bold + ✓)
+  3. inline_full      - Q -> Options -> Correct Answer -> Detailed Explanation directly below
+  4. two_column_split - 2-Column side-by-side table per question (Left ~52% Q+Opts | Right ~48% Ans+Exp)
+
 Exports:
   - generate_quiz_notes_html(quiz, preset=None, output_path=None) -> Path
   - generate_quiz_notes_pdf(quiz, preset=None, output_path=None) -> Path
@@ -42,7 +50,7 @@ from telegram.ext import (
 from weasyprint import HTML as WeasyHTML
 
 from config import settings
-from database import DEFAULT_PDF_COLORS, db
+from database import DEFAULT_PDF_COLORS, DEFAULT_PDF_LAYOUT_TYPE, VALID_PDF_LAYOUT_TYPES, db
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +60,29 @@ OPTION_LABELS: tuple[str, ...] = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "
 
 HEX_COLOR_RE = re.compile(r"^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 MAX_LOGO_FETCH_BYTES = 5 * 1024 * 1024  # 5 MB safety limit for remote logo URLs
+
+PDF_LAYOUT_META: dict[str, dict[str, str]] = {
+    "test_series": {
+        "short": "1. Test Series Mode",
+        "title": "Type 1 — Test Series Mode (Exam Paper + Answer Key & Explanations at End)",
+        "desc": "Part 1: Printable Q & Options only. Part 2 (new page): Answer Key Table + Detailed Explanations.",
+    },
+    "highlight_only": {
+        "short": "2. Highlighted Option Only",
+        "title": "Type 2 — Only Highlighted Option (Quick Revision)",
+        "desc": "Q + Options with ONLY the correct option highlighted in soft green + ✓ badge (no explanation).",
+    },
+    "inline_full": {
+        "short": "3. Answer & Exp Below Q",
+        "title": "Type 3 — Answer & Explanation Below Question (Standard)",
+        "desc": "Strict order: Question -> Options -> Correct Answer -> Detailed Explanation directly below.",
+    },
+    "two_column_split": {
+        "short": "4. 2-Col Q | Ans & Exp",
+        "title": "Type 4 — 2-Column Side-by-Side (Question | Answer & Explanation)",
+        "desc": "Left column (~52%): Question + Options. Right column (~48%): Correct Answer + Detailed Explanation.",
+    },
+}
 
 # Curated quick-pick hex palettes for the interactive Hex Color Picker UI
 COLOR_PALETTE_CHOICES: dict[str, list[tuple[str, str]]] = {
@@ -129,6 +160,7 @@ TEXT_QUICK_PRESETS: dict[str, list[str]] = {
 }
 
 PDFM_FIELDS_META: dict[str, tuple[str, str]] = {
+    "pdf_layout_type": ("PDF Layout Type (Type 1–4)", "layout"),
     "left_logo": ("Left Logo (Upload Photo/Image, paste Image URL, or clear)", "media"),
     "right_logo": ("Right Logo (Upload Photo/Image, paste Image URL, or clear)", "media"),
     "watermark_logo": ("Watermark Logo (Upload Photo/Image, paste Image URL, or clear)", "media"),
@@ -152,11 +184,20 @@ PDFM_FIELDS_META: dict[str, tuple[str, str]] = {
 
 
 # =============================================================================
-# 1. ASSET & COLOR SANITIZATION HELPERS
+# 1. ASSET, LAYOUT & COLOR SANITIZATION HELPERS
 # =============================================================================
 
 def _h(value: Any) -> str:
     return html.escape(str(value or ""))
+
+
+def _typed_text(update: Update) -> str | None:
+    """Return user-typed text ONLY for genuine Message updates (never CallbackQuery prompts)."""
+    if update.callback_query is not None:
+        return None
+    if update.effective_message and update.effective_message.text:
+        return update.effective_message.text.strip()
+    return None
 
 
 def _normalize_hex(value: str | None, fallback: str) -> str:
@@ -168,13 +209,80 @@ def _normalize_hex(value: str | None, fallback: str) -> str:
     return (raw if raw.startswith("#") else f"#{raw}").upper()
 
 
+def parse_layout_type_input(raw: str | None) -> str | None:
+    """
+    Parse button value or user-typed text into one of the 4 valid layout keys:
+      'test_series' | 'highlight_only' | 'inline_full' | 'two_column_split'
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = re.sub(r"[\s\-]+", "_", raw.strip().lower())
+    if cleaned in VALID_PDF_LAYOUT_TYPES:
+        return cleaned
+
+    aliases: dict[str, str] = {
+        "1": "test_series",
+        "type_1": "test_series",
+        "type1": "test_series",
+        "test": "test_series",
+        "test_series_mode": "test_series",
+        "exam": "test_series",
+        "exam_paper": "test_series",
+        "paper": "test_series",
+        "2": "highlight_only",
+        "type_2": "highlight_only",
+        "type2": "highlight_only",
+        "highlight": "highlight_only",
+        "highlighted": "highlight_only",
+        "only_highlighted": "highlight_only",
+        "only_highlighted_option": "highlight_only",
+        "quick": "highlight_only",
+        "quick_revision": "highlight_only",
+        "3": "inline_full",
+        "type_3": "inline_full",
+        "type3": "inline_full",
+        "inline": "inline_full",
+        "below": "inline_full",
+        "standard": "inline_full",
+        "default": "inline_full",
+        "full": "inline_full",
+        "4": "two_column_split",
+        "type_4": "two_column_split",
+        "type4": "two_column_split",
+        "two_column": "two_column_split",
+        "2_column": "two_column_split",
+        "2column": "two_column_split",
+        "2_col": "two_column_split",
+        "2col": "two_column_split",
+        "split": "two_column_split",
+        "side_by_side": "two_column_split",
+    }
+    if cleaned in aliases:
+        return aliases[cleaned]
+
+    if "test" in cleaned or "paper" in cleaned:
+        return "test_series"
+    if "highlight" in cleaned or "quick" in cleaned:
+        return "highlight_only"
+    if "column" in cleaned or "split" in cleaned or "2col" in cleaned or "side" in cleaned:
+        return "two_column_split"
+    if "inline" in cleaned or "below" in cleaned or "full" in cleaned:
+        return "inline_full"
+
+    return None
+
+
+def _normalize_layout_type(value: str | None) -> str:
+    parsed = parse_layout_type_input(value)
+    return parsed if parsed in VALID_PDF_LAYOUT_TYPES else DEFAULT_PDF_LAYOUT_TYPE
+
+
 def _merge_preset(quiz: dict[str, Any] | None, preset: dict[str, Any] | None) -> dict[str, Any]:
-    """Resolve effective branding fields and validated hex palette."""
+    """Resolve effective branding fields, layout type, and validated hex palette safely."""
     p = preset or {}
     raw_colors = p.get("colors") if isinstance(p.get("colors"), dict) else {}
     colors: dict[str, str] = {}
     for key, default_hex in DEFAULT_PDF_COLORS.items():
-        # Also allow top-level override like preset["header_color"] if passed flat
         val = raw_colors.get(key) or p.get(key)
         colors[key] = _normalize_hex(val, default_hex)
 
@@ -185,6 +293,8 @@ def _merge_preset(quiz: dict[str, Any] | None, preset: dict[str, Any] | None) ->
     else:
         resolved_title = custom_title
 
+    layout_type = _normalize_layout_type(p.get("pdf_layout_type", DEFAULT_PDF_LAYOUT_TYPE))
+
     return {
         "name": str(p.get("name") or "Custom Brand Preset").strip(),
         "left_logo": str(p.get("left_logo") or "").strip() or None,
@@ -194,6 +304,7 @@ def _merge_preset(quiz: dict[str, Any] | None, preset: dict[str, Any] | None) ->
         "watermark_logo": str(p.get("watermark_logo") or "").strip() or None,
         "watermark_text": str(p.get("watermark_text") or "").strip(),
         "footer": str(p.get("footer") or "Generated via Telegram CBT Quiz Bot").strip(),
+        "pdf_layout_type": layout_type,
         "colors": colors,
     }
 
@@ -212,7 +323,6 @@ def _resolve_image_to_data_uri(source: str | None) -> str | None:
     if src.startswith("data:image/"):
         return src
 
-    # 1. Local filesystem path
     local_path = Path(src)
     if local_path.is_file():
         try:
@@ -227,7 +337,6 @@ def _resolve_image_to_data_uri(source: str | None) -> str | None:
             logger.warning("Could not read local logo '%s': %s", src, exc)
             return None
 
-    # 2. Remote HTTP(S) URL
     if src.startswith(("http://", "https://")):
         try:
             with httpx.Client(follow_redirects=True, timeout=15.0) as client:
@@ -267,8 +376,296 @@ def _format_multiline_html(text: str) -> str:
     return escaped.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
 
 
+def _normalize_render_questions(questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize raw question dictionaries uniformly before rendering any of the 4 layouts."""
+    items: list[dict[str, Any]] = []
+    for raw in questions:
+        if not isinstance(raw, dict):
+            continue
+        q_text_raw = str(raw.get("question") or raw.get("q") or "").strip()
+        options = [str(o).strip() for o in (raw.get("options") or []) if str(o).strip()]
+        if not q_text_raw or not options:
+            continue
+
+        try:
+            correct_idx = int(raw.get("correct_index", raw.get("ans", 0)))
+        except (TypeError, ValueError):
+            correct_idx = 0
+        if not (0 <= correct_idx < len(options)):
+            correct_idx = 0
+
+        selected_idx = raw.get("selected_index")
+        if selected_idx is not None:
+            try:
+                selected_idx = int(selected_idx)
+            except (TypeError, ValueError):
+                selected_idx = None
+
+        exp_en = str(raw.get("explanation_en") or "").strip()
+        exp_hi = str(raw.get("explanation_hi") or "").strip()
+        exp_base = str(raw.get("explanation") or raw.get("exp") or "").strip()
+
+        exp_sections: list[str] = []
+        if exp_en:
+            exp_sections.append(_format_multiline_html(exp_en))
+        if exp_hi and exp_hi != exp_en:
+            exp_sections.append(_format_multiline_html(exp_hi))
+        if not exp_sections and exp_base:
+            exp_sections.append(_format_multiline_html(exp_base))
+
+        explanation_html = (
+            "<div class='exp-divider'></div>".join(exp_sections)
+            if exp_sections
+            else "Review the core concept behind the correct option above."
+        )
+
+        correct_lbl = OPTION_LABELS[correct_idx] if correct_idx < len(OPTION_LABELS) else str(correct_idx + 1)
+        items.append(
+            {
+                "num": len(items) + 1,
+                "q_html": _format_multiline_html(q_text_raw),
+                "options": options,
+                "correct_idx": correct_idx,
+                "correct_lbl": correct_lbl,
+                "correct_opt_html": _format_multiline_html(options[correct_idx]),
+                "selected_idx": selected_idx,
+                "status": str(raw.get("status") or "").lower().strip(),
+                "explanation_html": explanation_html,
+            }
+        )
+    return items
+
+
 # =============================================================================
-# 2. PRO TEST-SERIES HTML BUILDER (SHARED BY .HTML AND WEASYPRINT .PDF)
+# 2. LAYOUT BLOCK BUILDERS (WEASYPRINT-SAFE TABLE/BLOCK ARCHITECTURE)
+# =============================================================================
+
+def _render_revision_status_pill(item: dict[str, Any], is_revision: bool) -> str:
+    if not is_revision:
+        return ""
+    sel = item["selected_idx"]
+    if item["status"] == "wrong" or (sel is not None and sel != item["correct_idx"]):
+        sel_lbl = OPTION_LABELS[sel] if (sel is not None and 0 <= sel < len(OPTION_LABELS)) else "?"
+        return f'<div class="q-status-row"><span class="status-pill status-wrong">Your Answer: ({sel_lbl}) • Wrong</span></div>'
+    return '<div class="q-status-row"><span class="status-pill status-skip">Status: Skipped / Unattempted</span></div>'
+
+
+def _render_question_head_table(num: int, q_html: str) -> str:
+    """WeasyPrint-safe 2-cell header table so options can NEVER jump above the Q number."""
+    return (
+        '<table class="q-head-table"><tbody><tr>'
+        f'<td class="q-num-cell"><span class="q-num">Q.{num}</span></td>'
+        f'<td class="q-stem-cell"><div class="q-stem">{q_html}</div></td>'
+        "</tr></tbody></table>"
+    )
+
+
+def _render_options_block(
+    item: dict[str, Any],
+    *,
+    highlight_correct: bool,
+    show_revision_choice: bool,
+    single_column: bool = False,
+) -> str:
+    """
+    Render options using clean WeasyPrint-safe table/block rows (no brittle flex-wrap).
+    - Uses 2-column table when options are short and `single_column=False`, or clean stacked
+      full-width blocks when options are long or inside narrow left columns.
+    """
+    options: list[str] = item["options"]
+    correct_idx: int = item["correct_idx"]
+    selected_idx: int | None = item["selected_idx"]
+
+    use_stacked = single_column or any(len(opt) > 48 or "\n" in opt for opt in options) or len(options) % 2 != 0
+
+    rendered_cells: list[str] = []
+    for oi, opt_val in enumerate(options):
+        lbl = OPTION_LABELS[oi] if oi < len(OPTION_LABELS) else str(oi + 1)
+        cls = "opt-item"
+        tag = ""
+        if highlight_correct and oi == correct_idx:
+            cls += " opt-correct"
+            tag = ' <span class="opt-tag tag-ok">&#10003;</span>'
+        elif show_revision_choice and selected_idx is not None and oi == selected_idx and oi != correct_idx:
+            cls += " opt-wrong"
+            tag = ' <span class="opt-tag tag-err">&#10007; Your Choice</span>'
+
+        rendered_cells.append(
+            f'<div class="{cls}"><span class="opt-badge">({lbl})</span> '
+            f'<span class="opt-text">{_format_multiline_html(opt_val)}</span>{tag}</div>'
+        )
+
+    if use_stacked:
+        return '<div class="options-stack">' + "".join(rendered_cells) + "</div>"
+
+    rows_html: list[str] = []
+    for i in range(0, len(rendered_cells), 2):
+        left_cell = rendered_cells[i]
+        right_cell = rendered_cells[i + 1] if i + 1 < len(rendered_cells) else ""
+        rows_html.append(
+            f'<tr><td class="opt-col">{left_cell}</td><td class="opt-col">{right_cell}</td></tr>'
+        )
+    return '<table class="options-table"><tbody>' + "".join(rows_html) + "</tbody></table>"
+
+
+def _render_layout_test_series(items: list[dict[str, Any]]) -> str:
+    """
+    Type 1 (`test_series` — Test Series Mode):
+      Part 1: Clean printable Exam Paper with ONLY Questions & Options (NO answers/explanations inline)
+      Part 2 (page-break-before: always): Answer Key Table + Numbered Detailed Explanations
+    """
+    # Part 1: Exam Paper
+    paper_cards: list[str] = []
+    for item in items:
+        paper_cards.append(
+            '<article class="q-card">'
+            + _render_question_head_table(item["num"], item["q_html"])
+            + _render_options_block(item, highlight_correct=False, show_revision_choice=False)
+            + "</article>"
+        )
+
+    # Part 2A: Compact Multi-Column Answer Key Table (5 pairs per row)
+    key_cols = 5
+    key_rows: list[str] = []
+    for start in range(0, len(items), key_cols):
+        chunk = items[start : start + key_cols]
+        cells: list[str] = []
+        for it in chunk:
+            cells.append(
+                f'<td class="ak-cell"><span class="ak-q">Q.{it["num"]}</span>'
+                f'<span class="ak-a">({it["correct_lbl"]})</span></td>'
+            )
+        while len(cells) < key_cols:
+            cells.append('<td class="ak-cell ak-empty"></td>')
+        key_rows.append("<tr>" + "".join(cells) + "</tr>")
+
+    answer_key_html = (
+        '<div class="section-heading">Answer Key</div>'
+        '<table class="ans-key-table"><tbody>'
+        + "".join(key_rows)
+        + "</tbody></table>"
+    )
+
+    # Part 2B: Numbered Detailed Explanations
+    exp_cards: list[str] = []
+    for item in items:
+        exp_cards.append(
+            '<article class="exp-card">'
+            f'<div class="exp-card-head">'
+            f'<span class="q-num">Q.{item["num"]}</span> '
+            f'<span class="answer-label">Correct Answer:</span> '
+            f'<span class="answer-value">({item["correct_lbl"]}) {item["correct_opt_html"]}</span>'
+            f"</div>"
+            f'<div class="explanation-box">'
+            f'<div class="exp-title">Detailed Explanation</div>'
+            f'<div class="exp-body">{item["explanation_html"]}</div>'
+            f"</div>"
+            "</article>"
+        )
+
+    return (
+        '<section class="questions-section">'
+        + "".join(paper_cards)
+        + "</section>"
+        + '<section class="solutions-section page-break-section">'
+        + answer_key_html
+        + '<div class="section-heading" style="margin-top: 14px;">Detailed Explanations</div>'
+        + "".join(exp_cards)
+        + "</section>"
+    )
+
+
+def _render_layout_highlight_only(items: list[dict[str, Any]]) -> str:
+    """
+    Type 2 (`highlight_only` — Only Highlighted Option):
+      Quick-revision mode: Question + Options where ONLY the correct option is highlighted
+      (soft green background + bold + ✓ badge). NO separate Correct Answer line and NO explanation box.
+    """
+    cards: list[str] = []
+    for item in items:
+        cards.append(
+            '<article class="q-card q-card-compact">'
+            + _render_question_head_table(item["num"], item["q_html"])
+            + _render_options_block(item, highlight_correct=True, show_revision_choice=False)
+            + "</article>"
+        )
+    return '<section class="questions-section">' + "".join(cards) + "</section>"
+
+
+def _render_layout_inline_full(items: list[dict[str, Any]], *, is_revision: bool) -> str:
+    """
+    Type 3 (`inline_full` — Answer & Explanation Below Question):
+      Strict order: Question -> Options -> Correct Answer: (X) -> Detailed Explanation box.
+    """
+    cards: list[str] = []
+    for item in items:
+        cards.append(
+            '<article class="q-card">'
+            + _render_question_head_table(item["num"], item["q_html"])
+            + _render_revision_status_pill(item, is_revision)
+            + _render_options_block(item, highlight_correct=True, show_revision_choice=is_revision)
+            + f'<div class="answer-bar">'
+            f'<span class="answer-label">Correct Answer:</span> '
+            f'<span class="answer-value">({item["correct_lbl"]}) {item["correct_opt_html"]}</span>'
+            f"</div>"
+            + f'<div class="explanation-box">'
+            f'<div class="exp-title">Detailed Explanation</div>'
+            f'<div class="exp-body">{item["explanation_html"]}</div>'
+            f"</div>"
+            + "</article>"
+        )
+    return '<section class="questions-section">' + "".join(cards) + "</section>"
+
+
+def _render_layout_two_column_split(items: list[dict[str, Any]], *, is_revision: bool) -> str:
+    """
+    Type 4 (`two_column_split` — 2-Column Question | Answer & Explanation):
+      Side-by-side 2-column table layout per question:
+        - Left Column (~52%): Question + Options (A, B, C, D)
+        - Right Column (~48%): Highlighted Correct Answer + full Detailed Explanation
+    """
+    rows: list[str] = []
+    for item in items:
+        left_content = (
+            _render_question_head_table(item["num"], item["q_html"])
+            + _render_revision_status_pill(item, is_revision)
+            + _render_options_block(
+                item,
+                highlight_correct=True,
+                show_revision_choice=is_revision,
+                single_column=True,
+            )
+        )
+        right_content = (
+            f'<div class="answer-bar">'
+            f'<span class="answer-label">Correct Answer:</span> '
+            f'<span class="answer-value">({item["correct_lbl"]}) {item["correct_opt_html"]}</span>'
+            f"</div>"
+            f'<div class="explanation-box">'
+            f'<div class="exp-title">Detailed Explanation</div>'
+            f'<div class="exp-body">{item["explanation_html"]}</div>'
+            f"</div>"
+        )
+        rows.append(
+            '<article class="split-card">'
+            '<table class="split-q-table"><tbody><tr>'
+            f'<td class="split-left">{left_content}</td>'
+            f'<td class="split-right">{right_content}</td>'
+            "</tr></tbody></table>"
+            "</article>"
+        )
+
+    col_header = (
+        '<table class="split-header-table"><tbody><tr>'
+        '<td class="split-hdr-left">Question &amp; Options</td>'
+        '<td class="split-hdr-right">Correct Answer &amp; Detailed Explanation</td>'
+        "</tr></tbody></table>"
+    )
+    return '<section class="questions-section">' + col_header + "".join(rows) + "</section>"
+
+
+# =============================================================================
+# 3. PRO TEST-SERIES HTML BUILDER (SHARED BY .HTML AND WEASYPRINT .PDF)
 # =============================================================================
 
 def _build_pro_document_html(
@@ -281,15 +678,20 @@ def _build_pro_document_html(
     student_banner: dict[str, Any] | None = None,
 ) -> str:
     """
-    Build the complete Pro Test-Series HTML5 + Paged CSS document.
-    Layout structure:
-      - Top Header Bar: Colorful Left Logo | Centered Header Text + Title directly below | Colorful Right Logo
-      - Center Page Watermark (repeats on EVERY page): Watermark Logo centered + Diagonal Watermark Text right below
-      - Bottom Footer (repeats on EVERY page): Custom Footer text + automatic Page X of Y numbering
-      - Strict Content Format per Question: Question -> Options -> Correct Answer -> Detailed Explanation
+    Build the complete Pro Test-Series HTML5 + Paged CSS document across all 4 Layout Types.
+    Layout features:
+      - Top Header Bar (table-aligned): Colorful Left Logo | Centered Header + Title | Colorful Right Logo
+      - Center Page Watermark (repeating on every page): Watermark Logo + Diagonal Tilted Watermark Text
+      - Bottom Footer (repeating on every page): Custom Footer text + Page X of Y numbering
+      - WeasyPrint-safe block/table question cards with `break-inside: avoid; page-break-inside: avoid;`
     """
     cfg = _merge_preset({"title": title}, preset)
     colors = cfg["colors"]
+    layout_type = cfg["pdf_layout_type"]
+
+    # Personal Revision PDF MUST always display answers & explanations clearly
+    if is_revision and layout_type in {"test_series", "highlight_only"}:
+        layout_type = "inline_full"
 
     left_logo_uri = _resolve_image_to_data_uri(cfg["left_logo"])
     right_logo_uri = _resolve_image_to_data_uri(cfg["right_logo"])
@@ -302,7 +704,6 @@ def _build_pro_document_html(
     footer_css_escaped = _css_string_escape(footer_text)
     generated_ist = datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
 
-    # Left & Right logo slots (preserve balanced symmetry even if only one logo is set)
     left_logo_html = (
         f'<img class="brand-logo" src="{left_logo_uri}" alt="Left Logo" />'
         if left_logo_uri
@@ -314,19 +715,18 @@ def _build_pro_document_html(
         else '<div class="logo-spacer"></div>'
     )
 
-    # Repeating Center Page Watermark (Watermark Logo + Diagonal Tilted Watermark Text right below it)
+    # Repeating Center Page Watermark (Watermark Logo + Diagonal Tilted Watermark Text right below)
     watermark_parts: list[str] = []
     if wm_logo_uri:
-        watermark_parts.append(f'<img class="wm-logo" src="{wm_logo_uri}" alt="" />')
+        watermark_parts.append(f'<div class="wm-logo-wrap"><img class="wm-logo" src="{wm_logo_uri}" alt="" /></div>')
     if wm_text:
         watermark_parts.append(f'<div class="wm-text">{wm_text}</div>')
     watermark_layer_html = (
-        f'<div class="watermark-layer">{"".join(watermark_parts)}</div>'
+        f'<div class="watermark-layer"><div class="watermark-inner">{"".join(watermark_parts)}</div></div>'
         if watermark_parts
         else ""
     )
 
-    # Optional Personal Revision Summary Banner
     revision_banner_html = ""
     if is_revision and student_banner:
         stu_name = _h(student_banner.get("user_name", "Student"))
@@ -334,114 +734,25 @@ def _build_pro_document_html(
         score_str = _h(student_banner.get("score_line", ""))
         revision_banner_html = f"""
         <div class="revision-banner">
-          <div class="rev-badge">PERSONAL REVISION SHEET • WRONG &amp; SKIPPED QUESTIONS ONLY</div>
-          <div class="rev-grid">
-            <div><strong>Student:</strong> {stu_name}</div>
-            <div><strong>Questions to Revise:</strong> {total_rev}</div>
-            {f'<div><strong>Performance:</strong> {score_str}</div>' if score_str else ''}
-            <div><strong>Generated:</strong> {_h(generated_ist)}</div>
-          </div>
+          <div class="rev-badge">PERSONAL REVISION SHEET &bull; WRONG &amp; SKIPPED QUESTIONS ONLY</div>
+          <table class="rev-table"><tbody><tr>
+            <td><strong>Student:</strong> {stu_name}</td>
+            <td><strong>Questions to Revise:</strong> {total_rev}</td>
+            {f'<td><strong>Performance:</strong> {score_str}</td>' if score_str else ''}
+            <td><strong>Generated:</strong> {_h(generated_ist)}</td>
+          </tr></tbody></table>
         </div>
         """
 
-    # Build strict Question -> Options -> Correct Answer -> Detailed Explanation blocks
-    cards_html: list[str] = []
-    for idx, q in enumerate(questions, start=1):
-        q_text = _format_multiline_html(str(q.get("question") or q.get("q") or ""))
-        options = [str(o).strip() for o in (q.get("options") or []) if str(o).strip()]
-        if not q_text or not options:
-            continue
-
-        try:
-            correct_idx = int(q.get("correct_index", q.get("ans", 0)))
-        except (TypeError, ValueError):
-            correct_idx = 0
-        if not (0 <= correct_idx < len(options)):
-            correct_idx = 0
-
-        selected_idx = q.get("selected_index")
-        if selected_idx is not None:
-            try:
-                selected_idx = int(selected_idx)
-            except (TypeError, ValueError):
-                selected_idx = None
-
-        status_raw = str(q.get("status") or "").lower().strip()
-        status_pill_html = ""
-        if is_revision:
-            if status_raw == "wrong" or (selected_idx is not None and selected_idx != correct_idx):
-                sel_lbl = (
-                    OPTION_LABELS[selected_idx]
-                    if (selected_idx is not None and 0 <= selected_idx < len(OPTION_LABELS))
-                    else "?"
-                )
-                status_pill_html = f'<span class="status-pill status-wrong">Your Answer: ({sel_lbl}) • Wrong</span>'
-            else:
-                status_pill_html = '<span class="status-pill status-skip">Status: Skipped / Unattempted</span>'
-
-        # 1. Options List
-        opt_rows: list[str] = []
-        for oi, opt_val in enumerate(options):
-            lbl = OPTION_LABELS[oi] if oi < len(OPTION_LABELS) else str(oi + 1)
-            cls = "opt-item"
-            tag = ""
-            if oi == correct_idx:
-                cls += " opt-correct"
-                tag = ' <span class="opt-tag tag-ok">✓ Correct</span>'
-            elif is_revision and selected_idx is not None and oi == selected_idx:
-                cls += " opt-wrong"
-                tag = ' <span class="opt-tag tag-err">✗ Your Choice</span>'
-
-            opt_rows.append(
-                f'<div class="{cls}"><span class="opt-badge">({lbl})</span> '
-                f'<span class="opt-text">{_format_multiline_html(opt_val)}</span>{tag}</div>'
-            )
-
-        # 2. Correct Answer Callout
-        correct_lbl = OPTION_LABELS[correct_idx] if correct_idx < len(OPTION_LABELS) else str(correct_idx + 1)
-        correct_val = _format_multiline_html(options[correct_idx])
-
-        # 3. Detailed Explanation (supports Bilingual English + Hindi cleanly)
-        exp_en = str(q.get("explanation_en") or "").strip()
-        exp_hi = str(q.get("explanation_hi") or "").strip()
-        exp_base = str(q.get("explanation") or q.get("exp") or "").strip()
-
-        exp_sections: list[str] = []
-        if exp_en:
-            exp_sections.append(_format_multiline_html(exp_en))
-        if exp_hi and exp_hi != exp_en:
-            exp_sections.append(_format_multiline_html(exp_hi))
-        if not exp_sections and exp_base:
-            exp_sections.append(_format_multiline_html(exp_base))
-        explanation_body = (
-            "<div class='exp-divider'></div>".join(exp_sections)
-            if exp_sections
-            else "Review the core concept behind the correct option above."
-        )
-
-        # Strict Order: Question -> Options -> Correct Answer -> Detailed Explanation
-        cards_html.append(
-            f"""
-            <article class="q-card">
-              <div class="q-head">
-                <div class="q-num">Q.{idx}</div>
-                <div class="q-stem">{q_text}</div>
-              </div>
-              {f'<div class="q-status-row">{status_pill_html}</div>' if status_pill_html else ''}
-              <div class="options-grid">
-                {"".join(opt_rows)}
-              </div>
-              <div class="answer-bar">
-                <span class="answer-label">Correct Answer:</span>
-                <span class="answer-value">({correct_lbl}) {correct_val}</span>
-              </div>
-              <div class="explanation-box">
-                <div class="exp-title">Detailed Explanation</div>
-                <div class="exp-body">{explanation_body}</div>
-              </div>
-            </article>
-            """
-        )
+    normalized_items = _normalize_render_questions(questions)
+    if layout_type == "test_series":
+        content_html = _render_layout_test_series(normalized_items)
+    elif layout_type == "highlight_only":
+        content_html = _render_layout_highlight_only(normalized_items)
+    elif layout_type == "two_column_split":
+        content_html = _render_layout_two_column_split(normalized_items, is_revision=is_revision)
+    else:
+        content_html = _render_layout_inline_full(normalized_items, is_revision=is_revision)
 
     meta_strip = " &nbsp;&bull;&nbsp; ".join(_h(m) for m in subtitle_meta if m)
 
@@ -454,16 +765,16 @@ def _build_pro_document_html(
 <style>
   @page {{
     size: A4 portrait;
-    margin: 14mm 12mm 17mm 12mm;
+    margin: 13mm 11mm 16mm 11mm;
     @bottom-left {{
       content: "{footer_css_escaped}";
-      font-family: "Noto Sans Devanagari", "Lohit Devanagari", "Noto Sans", "Noto Sans UI", sans-serif;
+      font-family: "Noto Sans Devanagari", "Lohit Devanagari", "Noto Sans", sans-serif;
       font-size: 8.5pt;
       font-weight: 600;
       color: {colors["footer_color"]};
       border-top: 1px solid #CBD5E1;
       padding-top: 4pt;
-      width: 75%;
+      width: 76%;
     }}
     @bottom-right {{
       content: "Page " counter(page) " of " counter(pages);
@@ -485,39 +796,44 @@ def _build_pro_document_html(
     padding: 0;
     background: {colors["page_bg_color"]};
     color: {colors["question_color"]};
-    font-family: "Noto Sans Devanagari", "Lohit Devanagari", "Noto Sans", "Noto Sans UI", system-ui, -apple-system, sans-serif;
-    font-size: 10.2pt;
-    line-height: 1.52;
+    font-family: "Noto Sans Devanagari", "Lohit Devanagari", "Noto Sans", system-ui, -apple-system, sans-serif;
+    font-size: 10pt;
+    line-height: 1.5;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }}
 
-  /* Repeating Center Page Watermark (Watermark Logo + Diagonal Tilted Watermark Text right below) */
+  /* Repeating Center Page Watermark (Logo + Diagonal Tilted Text right below) */
   .watermark-layer {{
     position: fixed;
     top: 0;
     left: 0;
-    right: 0;
-    bottom: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
+    width: 100%;
+    height: 100%;
+    display: table;
     pointer-events: none;
     z-index: 0;
-    overflow: hidden;
   }}
 
-  .wm-logo {{
-    max-width: 195px;
-    max-height: 195px;
-    object-fit: contain;
-    opacity: 0.11;
+  .watermark-inner {{
+    display: table-cell;
+    vertical-align: middle;
+    text-align: center;
+  }}
+
+  .wm-logo-wrap {{
     margin-bottom: 14px;
   }}
 
+  .wm-logo {{
+    max-width: 190px;
+    max-height: 190px;
+    opacity: 0.11;
+  }}
+
   .wm-text {{
-    font-size: 32pt;
+    display: inline-block;
+    font-size: 31pt;
     font-weight: 800;
     letter-spacing: 0.08em;
     text-transform: uppercase;
@@ -525,67 +841,65 @@ def _build_pro_document_html(
     opacity: 0.16;
     transform: rotate(-28deg);
     transform-origin: center center;
-    text-align: center;
     max-width: 88%;
     line-height: 1.2;
-    margin-top: 12px;
+    margin-top: 8px;
   }}
 
-  /* Main foreground content container */
+  /* Foreground content container */
   .page-container {{
     position: relative;
     z-index: 2;
-    max-width: 820px;
+    max-width: 840px;
     margin: 0 auto;
-    padding: 6px 2px 16px 2px;
+    padding: 4px 2px 14px 2px;
   }}
 
-  /* Pro Test-Series Top Header Bar: Left Logo | Centered Header + Title | Right Logo */
+  /* Pro Test-Series Top Header Bar (WeasyPrint-safe 3-cell table) */
   .pro-header {{
     border: 2px solid {colors["accent_color"]};
     border-top: 6px solid {colors["header_color"]};
     border-radius: 10px;
-    background: linear-gradient(180deg, #F8FAFC 0%, #FFFFFF 100%);
-    padding: 12px 14px;
-    margin-bottom: 14px;
+    background: #F8FAFC;
+    padding: 11px 13px;
+    margin-bottom: 13px;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }}
 
-  .header-row {{
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
+  .header-table {{
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
   }}
 
-  .logo-box {{
-    flex: 0 0 74px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+  .logo-cell {{
+    width: 78px;
+    text-align: center;
+    vertical-align: middle;
   }}
 
   .brand-logo {{
-    max-width: 72px;
-    max-height: 72px;
+    max-width: 70px;
+    max-height: 70px;
     width: auto;
     height: auto;
-    object-fit: contain;
     border-radius: 6px;
   }}
 
   .logo-spacer {{
-    width: 72px;
+    width: 70px;
     height: 1px;
   }}
 
-  .header-center {{
-    flex: 1 1 auto;
+  .header-center-cell {{
     text-align: center;
-    padding: 0 6px;
+    vertical-align: middle;
+    padding: 0 8px;
   }}
 
   .header-banner {{
-    font-size: 11.5pt;
+    font-size: 11.2pt;
     font-weight: 800;
     letter-spacing: 0.06em;
     text-transform: uppercase;
@@ -594,7 +908,7 @@ def _build_pro_document_html(
   }}
 
   .doc-title {{
-    font-size: 16.5pt;
+    font-size: 16pt;
     font-weight: 800;
     color: {colors["title_color"]};
     margin: 0;
@@ -606,25 +920,27 @@ def _build_pro_document_html(
     padding-top: 7px;
     border-top: 1px dashed #CBD5E1;
     text-align: center;
-    font-size: 8.8pt;
+    font-size: 8.6pt;
     font-weight: 600;
     color: #475569;
   }}
 
-  /* Revision Banner */
+  /* Personal Revision Summary Banner */
   .revision-banner {{
     border: 1.5px solid #F59E0B;
     background: #FFFBEB;
     border-radius: 8px;
-    padding: 10px 14px;
-    margin-bottom: 14px;
+    padding: 9px 12px;
+    margin-bottom: 12px;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }}
 
   .rev-badge {{
     display: inline-block;
     background: #D97706;
     color: #FFFFFF;
-    font-size: 8pt;
+    font-size: 7.8pt;
     font-weight: 800;
     letter-spacing: 0.05em;
     padding: 2px 8px;
@@ -632,59 +948,78 @@ def _build_pro_document_html(
     margin-bottom: 6px;
   }}
 
-  .rev-grid {{
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px 18px;
-    font-size: 9.2pt;
+  .rev-table {{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 9pt;
     color: #78350F;
   }}
 
-  /* Question Cards (Question -> Options -> Correct Answer -> Detailed Explanation) */
-  .q-card {{
+  .rev-table td {{
+    padding: 2px 8px 2px 0;
+    vertical-align: top;
+  }}
+
+  /* Question Cards & WeasyPrint Strict Page-Break Protection */
+  .q-card, .exp-card, .split-card {{
+    display: block;
     border: 1px solid #CBD5E1;
     border-left: 4px solid {colors["accent_color"]};
     border-radius: 8px;
-    background: rgba(255, 255, 255, 0.92);
-    padding: 11px 13px;
-    margin-bottom: 12px;
+    background: rgba(255, 255, 255, 0.94);
+    padding: 10px 12px;
+    margin-bottom: 11px;
     break-inside: avoid;
     page-break-inside: avoid;
   }}
 
-  .q-head {{
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    margin-bottom: 8px;
+  .q-card-compact {{
+    padding: 9px 11px;
+    margin-bottom: 9px;
+  }}
+
+  .q-head-table {{
+    width: 100%;
+    border-collapse: collapse;
+    margin-bottom: 7px;
+  }}
+
+  .q-num-cell {{
+    width: 44px;
+    vertical-align: top;
+    padding-right: 7px;
+    padding-top: 1px;
+  }}
+
+  .q-stem-cell {{
+    vertical-align: top;
   }}
 
   .q-num {{
-    flex: 0 0 auto;
+    display: inline-block;
     background: {colors["header_color"]};
     color: #FFFFFF;
     font-weight: 800;
-    font-size: 9pt;
-    padding: 2px 8px;
+    font-size: 8.8pt;
+    padding: 2px 7px;
     border-radius: 5px;
-    margin-top: 1px;
+    white-space: nowrap;
   }}
 
   .q-stem {{
-    flex: 1 1 auto;
-    font-size: 10.6pt;
+    font-size: 10.4pt;
     font-weight: 700;
     color: {colors["question_color"]};
     line-height: 1.48;
   }}
 
   .q-status-row {{
-    margin: 0 0 8px 0;
+    margin: 0 0 7px 0;
   }}
 
   .status-pill {{
     display: inline-block;
-    font-size: 8.2pt;
+    font-size: 8pt;
     font-weight: 700;
     padding: 2px 8px;
     border-radius: 999px;
@@ -702,23 +1037,43 @@ def _build_pro_document_html(
     border: 1px solid #FCD34D;
   }}
 
-  .options-grid {{
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-bottom: 9px;
+  /* Options: Table 2-column & Stacked Block Variants (Zero WeasyPrint Flex Glitches) */
+  .options-table {{
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 6px 5px;
+    margin: 0 -6px 7px -6px;
+    table-layout: fixed;
+  }}
+
+  .opt-col {{
+    width: 50%;
+    vertical-align: top;
+    padding: 0;
+  }}
+
+  .options-stack {{
+    display: block;
+    margin-bottom: 7px;
+  }}
+
+  .options-stack .opt-item {{
+    margin-bottom: 5px;
+  }}
+
+  .options-stack .opt-item:last-child {{
+    margin-bottom: 0;
   }}
 
   .opt-item {{
-    flex: 1 1 46%;
-    min-width: 220px;
+    display: block;
     border: 1px solid #E2E8F0;
     background: #F8FAFC;
     color: {colors["option_color"]};
     border-radius: 6px;
-    padding: 6px 9px;
-    font-size: 9.6pt;
-    line-height: 1.4;
+    padding: 5px 8px;
+    font-size: 9.4pt;
+    line-height: 1.42;
   }}
 
   .opt-badge {{
@@ -728,7 +1083,7 @@ def _build_pro_document_html(
 
   .opt-correct {{
     background: #DCFCE7;
-    border-color: {colors["answer_color"]};
+    border: 1.5px solid {colors["answer_color"]};
     color: {colors["answer_color"]};
     font-weight: 700;
   }}
@@ -739,13 +1094,13 @@ def _build_pro_document_html(
 
   .opt-wrong {{
     background: #FEE2E2;
-    border-color: #DC2626;
+    border: 1.5px solid #DC2626;
     color: #991B1B;
   }}
 
   .opt-tag {{
     display: inline-block;
-    font-size: 7.6pt;
+    font-size: 7.5pt;
     font-weight: 800;
     padding: 1px 5px;
     border-radius: 4px;
@@ -763,19 +1118,20 @@ def _build_pro_document_html(
     color: #FFFFFF;
   }}
 
+  /* Answer Bar & Detailed Explanation Box */
   .answer-bar {{
+    display: block;
     background: #ECFDF5;
     border: 1px solid {colors["answer_color"]};
     border-radius: 6px;
-    padding: 6px 10px;
-    margin-bottom: 8px;
-    font-size: 9.6pt;
+    padding: 5px 9px;
+    margin-bottom: 7px;
+    font-size: 9.4pt;
   }}
 
   .answer-label {{
     font-weight: 800;
     color: {colors["answer_color"]};
-    margin-right: 4px;
   }}
 
   .answer-value {{
@@ -784,14 +1140,15 @@ def _build_pro_document_html(
   }}
 
   .explanation-box {{
+    display: block;
     background: #F1F5F9;
     border-left: 3.5px solid {colors["accent_color"]};
     border-radius: 0 6px 6px 0;
-    padding: 7px 10px;
+    padding: 6px 9px;
   }}
 
   .exp-title {{
-    font-size: 8.6pt;
+    font-size: 8.3pt;
     font-weight: 800;
     text-transform: uppercase;
     letter-spacing: 0.04em;
@@ -800,9 +1157,9 @@ def _build_pro_document_html(
   }}
 
   .exp-body {{
-    font-size: 9.4pt;
+    font-size: 9.2pt;
     color: #1E293B;
-    line-height: 1.5;
+    line-height: 1.48;
   }}
 
   .exp-divider {{
@@ -811,17 +1168,135 @@ def _build_pro_document_html(
     margin: 5px 0;
   }}
 
-  /* Screen-only footer mirror (WeasyPrint uses @page @bottom-left / @bottom-right on every PDF page) */
+  /* Type 1: Test Series Mode Part 2 (Answer Key Table + Explanations) */
+  .page-break-section {{
+    page-break-before: always;
+    break-before: page;
+  }}
+
+  .section-heading {{
+    font-size: 12pt;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: {colors["header_color"]};
+    border-bottom: 2px solid {colors["accent_color"]};
+    padding-bottom: 4px;
+    margin-bottom: 10px;
+    break-after: avoid;
+    page-break-after: avoid;
+  }}
+
+  .ans-key-table {{
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    margin-bottom: 14px;
+    background: rgba(255, 255, 255, 0.94);
+  }}
+
+  .ak-cell {{
+    border: 1px solid #CBD5E1;
+    padding: 5px 6px;
+    text-align: center;
+    font-size: 9.2pt;
+  }}
+
+  .ak-q {{
+    font-weight: 700;
+    color: {colors["title_color"]};
+    margin-right: 4px;
+  }}
+
+  .ak-a {{
+    font-weight: 800;
+    color: {colors["answer_color"]};
+  }}
+
+  .ak-empty {{
+    background: #F8FAFC;
+  }}
+
+  .exp-card-head {{
+    margin-bottom: 6px;
+    font-size: 9.6pt;
+    line-height: 1.45;
+  }}
+
+  /* Type 4: 2-Column Side-by-Side Layout (Left ~52% Q+Opts | Right ~48% Ans+Exp) */
+  .split-header-table {{
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    margin-bottom: 8px;
+    border-radius: 6px;
+    overflow: hidden;
+  }}
+
+  .split-hdr-left, .split-hdr-right {{
+    background: {colors["header_color"]};
+    color: #FFFFFF;
+    font-size: 8.8pt;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 6px 10px;
+  }}
+
+  .split-hdr-left {{
+    width: 52%;
+    border-right: 1px solid rgba(255, 255, 255, 0.3);
+  }}
+
+  .split-hdr-right {{
+    width: 48%;
+  }}
+
+  .split-card {{
+    padding: 0;
+    overflow: hidden;
+  }}
+
+  .split-q-table {{
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }}
+
+  .split-q-table tr {{
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }}
+
+  .split-left {{
+    width: 52%;
+    vertical-align: top;
+    padding: 9px 10px;
+    border-right: 1.5px solid #CBD5E1;
+  }}
+
+  .split-right {{
+    width: 48%;
+    vertical-align: top;
+    padding: 9px 10px;
+    background: #FAFBFD;
+  }}
+
+  /* Screen-only footer mirror (WeasyPrint renders @page bottom margin boxes on every PDF page) */
   .screen-footer {{
     margin-top: 20px;
     padding-top: 10px;
     border-top: 1.5px solid #CBD5E1;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
     font-size: 9pt;
     font-weight: 600;
     color: {colors["footer_color"]};
+  }}
+
+  .screen-footer table {{
+    width: 100%;
+    border-collapse: collapse;
   }}
 
   @media print {{
@@ -839,26 +1314,30 @@ def _build_pro_document_html(
   {watermark_layer_html}
   <main class="page-container">
     <header class="pro-header">
-      <div class="header-row">
-        <div class="logo-box">{left_logo_html}</div>
-        <div class="header-center">
-          <div class="header-banner">{header_text}</div>
-          <h1 class="doc-title">{doc_title}</h1>
-        </div>
-        <div class="logo-box">{right_logo_html}</div>
-      </div>
+      <table class="header-table">
+        <tbody>
+          <tr>
+            <td class="logo-cell">{left_logo_html}</td>
+            <td class="header-center-cell">
+              <div class="header-banner">{header_text}</div>
+              <h1 class="doc-title">{doc_title}</h1>
+            </td>
+            <td class="logo-cell">{right_logo_html}</td>
+          </tr>
+        </tbody>
+      </table>
       {f'<div class="meta-bar">{meta_strip}</div>' if meta_strip else ''}
     </header>
 
     {revision_banner_html}
 
-    <section class="questions-section">
-      {"".join(cards_html)}
-    </section>
+    {content_html}
 
     <footer class="screen-footer">
-      <span>{_h(footer_text)}</span>
-      <span>Generated: {_h(generated_ist)}</span>
+      <table><tbody><tr>
+        <td>{_h(footer_text)}</td>
+        <td style="text-align:right;">Generated: {_h(generated_ist)}</td>
+      </tr></tbody></table>
     </footer>
   </main>
 </body>
@@ -866,7 +1345,7 @@ def _build_pro_document_html(
 
 
 # =============================================================================
-# 3. CORE FILE GENERATORS (HTML, PDF, BUNDLE & PERSONAL REVISION PDF)
+# 4. CORE FILE GENERATORS (HTML, PDF, BUNDLE & PERSONAL REVISION PDF)
 # =============================================================================
 
 def _make_safe_output_path(prefix: str, ext: str, output_path: Path | str | None = None) -> Path:
@@ -990,7 +1469,6 @@ def generate_personal_revision_pdf(
         skip_c = attempt.get("skipped_count", 0)
         score_line = f"Score: {f_score}/{m_score} | Accuracy: {acc:.1f}% | Wrong: {wrong_c}, Skipped: {skip_c}"
 
-    # Keep Owner's logos/colors/watermark/footer, while tailoring the title to Personal Revision
     rev_preset = dict(preset or {})
     rev_preset["title"] = f"Personal Revision Notes — {quiz_title}"
 
@@ -1038,7 +1516,7 @@ def generate_revision_notes_pdf(
 
 
 # =============================================================================
-# 4. FULL CUSTOMIZATION UI (BUTTONS + TYPED TEXT + HEX COLOR PICKER)
+# 5. FULL CUSTOMIZATION UI (BUTTONS + TYPED TEXT + HEX COLOR + 4 LAYOUT TYPES)
 #    Typed text / Hex color codes ALWAYS take priority over quick-pick buttons.
 # =============================================================================
 
@@ -1063,8 +1541,13 @@ async def _load_customizer_draft(user_id: int, quiz_id: str | None) -> dict[str,
 def _render_customizer_dashboard(draft: dict[str, Any], notice: str = "") -> tuple[str, InlineKeyboardMarkup]:
     colors = draft["colors"]
     qid = draft.get("quiz_id")
-    quiz_line = f"🆔 <b>Active Quiz:</b> <code>{_h(qid)}</code> — {_h(draft.get('quiz_title_orig', ''))}\n" if qid else (
-        "🆔 <b>Mode:</b> Global Default PDF Branding Preset\n"
+    layout_key = _normalize_layout_type(draft.get("pdf_layout_type", DEFAULT_PDF_LAYOUT_TYPE))
+    layout_label = PDF_LAYOUT_META[layout_key]["short"]
+
+    quiz_line = (
+        f"🆔 <b>Active Quiz:</b> <code>{_h(qid)}</code> — {_h(draft.get('quiz_title_orig', ''))}\n"
+        if qid
+        else "🆔 <b>Mode:</b> Global Default PDF Branding Preset\n"
     )
     notice_block = f"✅ <i>{_h(notice)}</i>\n\n" if notice else ""
 
@@ -1073,6 +1556,7 @@ def _render_customizer_dashboard(draft: dict[str, Any], notice: str = "") -> tup
         "🎨 <b>Pro Test-Series PDF &amp; HTML Customizer</b>\n"
         f"{quiz_line}"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📐 <b>PDF Layout Type:</b> <code>{_h(layout_label)}</code>\n"
         f"🖼 <b>Left Logo:</b> {'✅ Set' if draft.get('left_logo') else '❌ None'} | "
         f"<b>Right Logo:</b> {'✅ Set' if draft.get('right_logo') else '❌ None'}\n"
         f"💧 <b>Watermark Logo:</b> {'✅ Set' if draft.get('watermark_logo') else '❌ None'}\n"
@@ -1088,6 +1572,9 @@ def _render_customizer_dashboard(draft: dict[str, Any], notice: str = "") -> tup
     )
 
     rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(f"📐 PDF Layout Type ({layout_label})", callback_data="pdfm:field:pdf_layout_type"),
+        ],
         [
             InlineKeyboardButton("🖼 Left Logo", callback_data="pdfm:field:left_logo"),
             InlineKeyboardButton("🖼 Right Logo", callback_data="pdfm:field:right_logo"),
@@ -1174,7 +1661,11 @@ async def cmd_pdf_customizer(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def cb_pdfm_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Callback entrypoint: pdfm:open:<quiz_id>."""
+    """
+    Callback entrypoint supporting BOTH:
+      - `pdfm:open:<quiz_id>` (from /start or direct customizer link)
+      - `pdf:open:<quiz_id>` / `pdf:save_preset:<quiz_id>` (from Quiz Creator Post-Creation Dashboard)
+    """
     query = update.callback_query
     user = update.effective_user
     if query is None or not query.data or user is None:
@@ -1184,18 +1675,30 @@ async def cb_pdfm_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
         await query.answer("🔒 Restricted to authorized users.", show_alert=True)
         return ConversationHandler.END
 
-    await query.answer()
     parts = query.data.split(":", 2)
-    qid = parts[2].strip().upper() if len(parts) == 3 and parts[2] != "none" else None
+    action = parts[1] if len(parts) > 1 else "open"
+    raw_qid = parts[2].strip() if len(parts) == 3 else ""
+    qid = raw_qid.upper() if raw_qid and raw_qid.lower() != "none" else None
+
     draft = await _load_customizer_draft(user.id, qid)
     context.user_data["pdfm_draft"] = draft
-    text, markup = _render_customizer_dashboard(draft)
+
+    if action == "save_preset":
+        await query.answer("Loaded preset editor (includes PDF Layout Type)!")
+        text, markup = _render_customizer_dashboard(
+            draft,
+            notice="Adjust Layout Type, Logos, Text, or Hex Colors below, then tap 💾 Save Customize PDF!",
+        )
+    else:
+        await query.answer()
+        text, markup = _render_customizer_dashboard(draft)
+
     await _edit_or_reply(update, text, reply_markup=markup)
     return STATE_PDFM_DASHBOARD
 
 
 async def cb_pdfm_select_field(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Show Quick-Pick Buttons (Hex Color Palette / Text Presets / Media Clear) + Typed Text Priority prompt."""
+    """Show Quick-Pick Buttons (4 PDF Layout Types / Hex Color Palette / Text Presets / Media Clear) + Typed Text Priority prompt."""
     query = update.callback_query
     if query is None or not query.data:
         return STATE_PDFM_DASHBOARD
@@ -1214,7 +1717,26 @@ async def cb_pdfm_select_field(update: Update, context: ContextTypes.DEFAULT_TYP
     label, kind = PDFM_FIELDS_META[field_key]
     rows: list[list[InlineKeyboardButton]] = []
 
-    if kind == "color":
+    if kind == "layout":
+        current_layout = _normalize_layout_type(draft.get("pdf_layout_type", DEFAULT_PDF_LAYOUT_TYPE))
+        for lkey in VALID_PDF_LAYOUT_TYPES:
+            meta = PDF_LAYOUT_META[lkey]
+            mark = "✅ " if lkey == current_layout else ""
+            rows.append([InlineKeyboardButton(f"{mark}{meta['short']}", callback_data=f"pdfm:val:{lkey}")])
+        prompt = (
+            "📐 <b>Select PDF Layout Type</b>\n\n"
+            f"1️⃣ <b>Test Series Mode</b> (<code>test_series</code>)\n"
+            f"   <i>{PDF_LAYOUT_META['test_series']['desc']}</i>\n\n"
+            f"2️⃣ <b>Only Highlighted Option</b> (<code>highlight_only</code>)\n"
+            f"   <i>{PDF_LAYOUT_META['highlight_only']['desc']}</i>\n\n"
+            f"3️⃣ <b>Answer &amp; Explanation Below Question</b> (<code>inline_full</code>)\n"
+            f"   <i>{PDF_LAYOUT_META['inline_full']['desc']}</i>\n\n"
+            f"4️⃣ <b>2-Column Question | Answer &amp; Explanation</b> (<code>two_column_split</code>)\n"
+            f"   <i>{PDF_LAYOUT_META['two_column_split']['desc']}</i>\n\n"
+            "Tap a button below <b>OR type 1, 2, 3, 4 / layout name</b>:\n"
+            "<i>⚡ Typed text always takes priority over buttons!</i>"
+        )
+    elif kind == "color":
         color_key = field_key.removeprefix("color_")
         palette = COLOR_PALETTE_CHOICES.get(color_key, COLOR_PALETTE_CHOICES["accent_color"])
         for i in range(0, len(palette), 2):
@@ -1255,8 +1777,8 @@ async def cb_pdfm_select_field(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def handle_pdfm_apply_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """
-    Apply either a button selection OR typed custom text / Hex color / uploaded logo image.
-    Typed text / Hex color ALWAYS takes priority.
+    Apply either a button selection OR typed custom text / layout name / Hex color / uploaded logo image.
+    Typed text ALWAYS takes priority.
     """
     draft = context.user_data.get("pdfm_draft")
     if not draft:
@@ -1270,10 +1792,24 @@ async def handle_pdfm_apply_input(update: Update, context: ContextTypes.DEFAULT_
     label, kind = PDFM_FIELDS_META[field_key]
     notice = f"Updated {label}"
 
-    # PRIORITY 1: Direct user message (Typed Text / Hex Code / Uploaded Image)
-    if update.effective_message and not update.callback_query:
+    # PRIORITY 1: Genuine user message (Typed Text / Layout Choice / Hex Code / Uploaded Image)
+    if update.callback_query is None and update.effective_message is not None:
         msg = update.effective_message
-        if kind == "media":
+        typed_raw = _typed_text(update)
+
+        if kind == "layout":
+            parsed_layout = parse_layout_type_input(typed_raw)
+            if parsed_layout is None:
+                await msg.reply_text(
+                    "⚠️ Invalid layout type. Type <code>1</code> (test_series), <code>2</code> (highlight_only), "
+                    "<code>3</code> (inline_full), or <code>4</code> (two_column_split), or tap a button.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return STATE_PDFM_EDIT
+            draft["pdf_layout_type"] = parsed_layout
+            notice = f"Layout set to {PDF_LAYOUT_META[parsed_layout]['short']}"
+
+        elif kind == "media":
             if msg.photo or msg.document:
                 LOGO_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
                 file_id = msg.photo[-1].file_id if msg.photo else msg.document.file_id
@@ -1283,12 +1819,11 @@ async def handle_pdfm_apply_input(update: Update, context: ContextTypes.DEFAULT_
                 tg_file = await context.bot.get_file(file_id)
                 await tg_file.download_to_drive(custom_path=str(saved_path))
                 draft[field_key] = str(saved_path)
-            elif msg.text:
-                val = msg.text.strip()
-                if val.lower() in {"none", "clear", "remove", "-"}:
+            elif typed_raw is not None:
+                if typed_raw.lower() in {"none", "clear", "remove", "-"}:
                     draft[field_key] = None
-                elif val.startswith(("http://", "https://")):
-                    draft[field_key] = val
+                elif typed_raw.startswith(("http://", "https://")):
+                    draft[field_key] = typed_raw
                 else:
                     await msg.reply_text(
                         "⚠️ Send an image file/photo, a valid <code>https://...</code> image URL, or <code>none</code>.",
@@ -1300,7 +1835,7 @@ async def handle_pdfm_apply_input(update: Update, context: ContextTypes.DEFAULT_
                 return STATE_PDFM_EDIT
 
         elif kind == "color":
-            raw = (msg.text or "").strip()
+            raw = typed_raw or ""
             if not HEX_COLOR_RE.match(raw):
                 await msg.reply_text(
                     "⚠️ Invalid Hex Color Code. Example: <code>#1E3A8A</code> or <code>#065F46</code>.",
@@ -1313,7 +1848,7 @@ async def handle_pdfm_apply_input(update: Update, context: ContextTypes.DEFAULT_
             notice = f"Set {color_key} to {hex_val}"
 
         else:
-            raw = (msg.text or "").strip()
+            raw = typed_raw or ""
             draft[field_key] = "" if raw.lower() in {"none", "clear", "-"} else raw
 
     # PRIORITY 2: Quick-pick button callback
@@ -1333,7 +1868,11 @@ async def handle_pdfm_apply_input(update: Update, context: ContextTypes.DEFAULT_
                     draft[field_key] = chosen
         elif data.startswith("pdfm:val:"):
             val = data.split(":", 2)[2]
-            if kind == "color":
+            if kind == "layout":
+                parsed_layout = _normalize_layout_type(val)
+                draft["pdf_layout_type"] = parsed_layout
+                notice = f"Layout set to {PDF_LAYOUT_META[parsed_layout]['short']}"
+            elif kind == "color":
                 color_key = field_key.removeprefix("color_")
                 draft["colors"][color_key] = _normalize_hex(val, DEFAULT_PDF_COLORS[color_key])
                 notice = f"Set {color_key} to {draft['colors'][color_key]}"
@@ -1376,10 +1915,11 @@ async def cb_pdfm_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await _edit_or_reply(update, text, reply_markup=markup)
         return STATE_PDFM_DASHBOARD
 
-    # Action 1: Save Customize PDF -> saves as Owner's default preset in MongoDB
+    # Action 1: Save Customize PDF -> saves layout type + branding as default preset in MongoDB
     if action == "save_default":
         await query.answer("Saving default PDF preset to MongoDB...")
         target_owner = settings.OWNER_ID if db.is_owner(user.id) else user.id
+        layout_key = _normalize_layout_type(draft.get("pdf_layout_type", DEFAULT_PDF_LAYOUT_TYPE))
         saved = await db.save_pdf_preset(
             owner_id=target_owner,
             name=draft.get("name") or "Owner Pro Test-Series Theme",
@@ -1391,16 +1931,17 @@ async def cb_pdfm_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             watermark_text=draft.get("watermark_text", ""),
             footer=draft.get("footer", ""),
             colors=draft.get("colors"),
+            pdf_layout_type=layout_key,
             is_default=True,
         )
         text, markup = _render_customizer_dashboard(
             draft,
-            notice=f"Saved as Default PDF Preset ({saved.get('preset_id')}) in MongoDB!",
+            notice=f"Saved Default Preset ({saved.get('preset_id')} • {PDF_LAYOUT_META[layout_key]['short']}) in MongoDB!",
         )
         await _edit_or_reply(update, text, reply_markup=markup)
         return STATE_PDFM_DASHBOARD
 
-    # Action 2: Custom Explanation Notes PDF -> applies custom overrides immediately to current quiz (.pdf + .html)
+    # Action 2: Custom Explanation Notes PDF -> applies layout + custom overrides immediately to current quiz (.pdf + .html)
     if action == "export_now":
         qid = draft.get("quiz_id")
         if not qid:
@@ -1412,10 +1953,13 @@ async def cb_pdfm_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await query.answer("Quiz not found.", show_alert=True)
             return ConversationHandler.END
 
-        await query.answer("Generating Pro PDF + HTML Notes...")
+        layout_key = _normalize_layout_type(draft.get("pdf_layout_type", DEFAULT_PDF_LAYOUT_TYPE))
+        layout_short = PDF_LAYOUT_META[layout_key]["short"]
+
+        await query.answer(f"Generating {layout_short} PDF + HTML...")
         status = await context.bot.send_message(
             chat_id=chat.id,
-            text="🎨 Rendering Custom Pro Test-Series <b>PDF + HTML</b> notes with WeasyPrint...",
+            text=f"🎨 Rendering Custom Pro <b>PDF + HTML</b> notes ({_h(layout_short)}) with WeasyPrint...",
             parse_mode=ParseMode.HTML,
         )
 
@@ -1434,10 +1978,11 @@ async def cb_pdfm_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await context.bot.send_document(
                     chat_id=chat.id,
                     document=f_pdf,
-                    filename=f"{safe_stem}_{qid}_Custom_Notes.pdf",
+                    filename=f"{safe_stem}_{qid}_{layout_key}.pdf",
                     caption=(
                         f"📄 <b>Custom Explanation Notes (PDF)</b>\n"
                         f"📝 {_h(draft.get('title') or quiz['title'])}\n"
+                        f"📐 <b>Layout:</b> {_h(layout_short)}\n"
                         f"🆔 Quiz ID: <code>{_h(qid)}</code> • {quiz.get('total_questions', 0)} Questions"
                     ),
                     parse_mode=ParseMode.HTML,
@@ -1448,10 +1993,10 @@ async def cb_pdfm_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await context.bot.send_document(
                     chat_id=chat.id,
                     document=f_html,
-                    filename=f"{safe_stem}_{qid}_Custom_Notes.html",
+                    filename=f"{safe_stem}_{qid}_{layout_key}.html",
                     caption=(
                         f"🌐 <b>Custom Explanation Notes (HTML)</b>\n"
-                        f"📝 {_h(draft.get('title') or quiz['title'])} — Open offline in any browser!"
+                        f"📝 {_h(draft.get('title') or quiz['title'])} — {_h(layout_short)} (Offline Browser Ready)"
                     ),
                     parse_mode=ParseMode.HTML,
                     protect_content=protect,
