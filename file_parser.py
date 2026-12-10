@@ -8,7 +8,8 @@ Universal, memory-safe MCQ document & media parser for:
      APS, Shree-Dev, Surekh, Yogesh, K010, Agrawal), Scanned PDFs & Broken 2-Column Bilingual PDFs:
      - Detected automatically via `needs_vision_ocr(page, extracted_text)`
      - Rendered at 180 DPI via `fitz.Matrix(2.5, 2.5)`
-     - Processed in 2-consecutive-page Multimodal Vision batches with cross-page overlap strips
+     - Processed in 2-consecutive-page Multimodal Vision batches with continuous cross-page
+       and cross-batch overlap strips (so questions spanning page breaks are never missed)
      - Automatic fallback: Gemini Vision -> OCR_API_KEY (OCREngine=2, Hindi+English) -> Groq text parsing
      - Safety Retry Rule: auto-retries via Vision/OCR if raw text yields 0 or abnormally few MCQs
   5. Direct Telegram files (<= 20 MB) & Google Drive links (> 20 MB) with batched processing
@@ -61,7 +62,7 @@ PDF_PAGE_BATCH_SIZE = 12
 VISION_PAGE_BATCH_SIZE = 2
 OVERLAP_CROP_BOTTOM_RATIO = 0.35
 
-OCR_SPACE_ENDPOINT = os.getenv("OCR_API_URL", "[https://api.ocr.space/parse/image](https://api.ocr.space/parse/image)").strip()
+OCR_SPACE_ENDPOINT = os.getenv("OCR_API_URL", "https://api.ocr.space/parse/image").strip()
 
 # Legacy non-Unicode ASCII-mapped Hindi font markers (Ghatna Chakra, YCT, Lucent, etc.)
 LEGACY_HINDI_FONT_MARKERS: tuple[str, ...] = (
@@ -81,37 +82,6 @@ LEGACY_HINDI_FONT_MARKERS: tuple[str, ...] = (
 )
 
 # High-confidence ASCII-mapped Hindi gibberish sequences produced by Kruti Dev / Chanakya / DevLys
-LEGACY_GIBBERISH_TOKENS: tuple[str, ...] = (
-    "ceW",
-    "keâ",
-    "efJe",
-    "neslee",
-    "GheÙeg",
-    "yewkeä",
-    "Deeveg",
-    "efvecve",
-    "efkeâme",
-    "keâj",
-    "meYeer",
-    "efveE",
-    "Deewj",
-    "heâ",
-    "meb",
-    "efue",
-    "efJe",
-    "Øe",
-    "kª",
-    "gS",
-    "esa",
-    "dk",
-    "dh",
-    "ds",
-    "ls",
-    "fd",
-    "iz",
-    "vk",
-)
-
 LEGACY_GIBBERISH_HIGH_SIGNAL_RE = re.compile(
     r"(?:ceW|keâ|efJe|neslee|GheÙeg|yewkeä|Deeveg|efvecve|efkeâme|meYeer|Deewj|heâ)"
 )
@@ -121,9 +91,16 @@ KRUTI_WORD_CLUSTER_RE = re.compile(
     r"\b(?:esa|dk|dh|ds|ls|fd|gS|gSa|ugha|fd;k|tkrk|mRrj|iz'u|fuEu|dFku|dkj.k)\b"
 )
 
-# Unusual legacy diacritic/symbol glyphs embedded inside ASCII/Hindi words
-LEGACY_SYMBOL_CHARS = set("âÙòäš~&¢£¤¥§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÚÛÜÝÞßàáãåæçèéêëìíîïðñóôõö÷øùúûüýþÿŒœŠŸƒ")
-LEGACY_INWORD_SYMBOL_RE = re.compile(r"[A-Za-z\u0900-\u097f][âÙòäš~&¢£¤¥§¨ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿À-ÖØ-öø-ÿŒœŠŸƒ]+[A-Za-z\u0900-\u097f]?")
+# Unusual legacy diacritic/symbol glyphs embedded inside ASCII-mapped Hindi words.
+# Deliberately excludes standard math/science/currency symbols (° ± ² ³ ¹ µ × ÷ ¼ ½ ¾ © ® £ ¥ § ¶ ·)
+# so clean English Science & Math PDFs never false-trigger Vision OCR.
+LEGACY_SYMBOL_CHARS = set(
+    "âÙòäš~¢¤¨ª¬¯´¸º¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÚÛÜÝÞßàáãåæçèéêëìíîïðñóôõöøùúûüýþÿŒœŠŸƒ"
+)
+LEGACY_INWORD_SYMBOL_RE = re.compile(
+    r"[A-Za-z\u0900-\u097f][âÙòäš~¢¤¨ª¬¯´¸º¿À-ÖØ-öø-ÿŒœŠŸƒ]+[A-Za-z\u0900-\u097f]?"
+    r"|[a-z]{2,}&[a-z]{1,}"
+)
 
 DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
 LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
@@ -209,7 +186,7 @@ def _detect_file_extension_from_magic(file_path: Path) -> str:
         return ".png"
     if head.startswith(b"\xff\xd8\xff"):
         return ".jpg"
-    if head.startswith(b"RIFF") and head == b"WEBP":
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
         return ".webp"
     if head.startswith(b"PK\x03\x04"):
         return ".xlsx"
@@ -236,7 +213,7 @@ async def download_gdrive_file(
         await progress_cb("Downloading file from Google Drive...")
 
     dest_dir.mkdir(parents=True, exist_ok=True)
-    direct_url = f"[https://drive.google.com/uc?id=](https://drive.google.com/uc?id=){file_id}"
+    direct_url = f"https://drive.google.com/uc?id={file_id}"
 
     # Attempt 1: gdown in background thread (trailing os.sep ensures gdown treats dest_dir as a directory)
     def _run_gdown() -> str | None:
@@ -651,7 +628,6 @@ def _has_legacy_hindi_font(page: fitz.Page) -> tuple[bool, str]:
         fonts = []
 
     for font_entry in fonts:
-        # PyMuPDF font tuple: (xref, ext, type, basefont, name, encoding, ...)
         font_names_blob = " ".join(str(x).lower() for x in font_entry[3:6] if x)
         for marker in LEGACY_HINDI_FONT_MARKERS:
             if marker in font_names_blob:
@@ -662,7 +638,7 @@ def _has_legacy_hindi_font(page: fitz.Page) -> tuple[bool, str]:
 def _has_legacy_gibberish_text(extracted_text: str) -> bool:
     """
     Detect ASCII-mapped legacy Hindi gibberish (Kruti Dev / Chanakya / DevLys / Shree-Dev)
-    or abnormal symbol density inside words.
+    or abnormal symbol density inside words (without false-triggering on clean Math/Science symbols).
     """
     text = (extracted_text or "").strip()
     if not text:
@@ -678,7 +654,7 @@ def _has_legacy_gibberish_text(extracted_text: str) -> bool:
     if len(kruti_hits) >= 5:
         return True
 
-    # 3. Abnormal density of legacy diacritic/symbol glyphs (â, Ù, ò, ä, š, ~, &)
+    # 3. Abnormal density of legacy diacritic/symbol glyphs inside words (â, Ù, ò, ä, š, ~, etc.)
     stripped = re.sub(r"\s+", "", text)
     if len(stripped) >= 40:
         legacy_sym_count = sum(1 for ch in stripped if ch in LEGACY_SYMBOL_CHARS)
@@ -737,18 +713,15 @@ def _has_broken_two_column_bilingual_layout(page: fitz.Page, extracted_text: str
         elif x0 >= mid_x - gutter_margin:
             right_cnt += 1
         else:
-            # Block crosses the center gutter; check if it mixes scripts across a wide span
             if (x1 - x0) > page_w * 0.52:
                 crossing_cnt += 1
 
     if total_text_blocks < 8:
         return False
 
-    # Case A: True 2-column bilingual page with heavy gutter collisions (lines merged across columns)
     if left_cnt >= 3 and right_cnt >= 3 and crossing_cnt >= max(4, int(total_text_blocks * 0.35)):
         return True
 
-    # Case B: Shattered bilingual glyph/fragment blocks (broken font shaping or table-boxed bilingual layout)
     if (micro_blocks / total_text_blocks) >= 0.45 and total_text_blocks >= 25:
         return True
 
@@ -764,27 +737,23 @@ def needs_vision_ocr(page: fitz.Page, extracted_text: str) -> bool:
       1. Embedded PDF font names (`page.get_fonts()`) contain legacy Hindi font markers
          (kruti, chanakya, chankya, devlys, walkman, aps, shree, dv-tt, surekh, yogesh, k010, agrawal).
       2. Extracted text contains legacy-font gibberish patterns (ceW, keâ, efJe, neslee, GheÙeg,
-         yewkeä, Deeveg, etc.) or abnormal density of symbols (â, Ù, ò, ä, š, ~, &) inside words.
+         yewkeä, Deeveg, etc.) or abnormal density of legacy symbols inside words.
       3. The page is scanned/image-only, has broken Unicode glyphs, or has a broken 2-column
          mixed bilingual layout.
     """
-    # Condition 1: Legacy non-Unicode Hindi embedded font inspection
     has_legacy_font, font_marker = _has_legacy_hindi_font(page)
     if has_legacy_font:
         logger.debug("Page %d triggered Vision OCR via legacy font marker '%s'.", page.number + 1, font_marker)
         return True
 
-    # Condition 3a: Scanned / image-only / broken Unicode PUA/replacement glyphs
     if _text_needs_ocr(extracted_text):
         logger.debug("Page %d triggered Vision OCR via low text / broken Unicode glyphs.", page.number + 1)
         return True
 
-    # Condition 2: Legacy ASCII-mapped Hindi gibberish or abnormal symbol density
     if _has_legacy_gibberish_text(extracted_text):
         logger.debug("Page %d triggered Vision OCR via legacy Hindi gibberish pattern.", page.number + 1)
         return True
 
-    # Condition 3b: Broken 2-column mixed bilingual layout
     if _has_broken_two_column_bilingual_layout(page, extracted_text):
         logger.debug("Page %d triggered Vision OCR via broken 2-column mixed bilingual layout.", page.number + 1)
         return True
@@ -906,7 +875,6 @@ async def _ocr_via_api_key(image_bytes: bytes, filename: str = "page.png") -> st
         def _compress_jpeg(raw: bytes) -> bytes:
             with Image.open(io.BytesIO(raw)) as img:
                 rgb = img.convert("RGB")
-                # Scale down slightly if extraordinarily huge so 950 KB JPEG stays crisp
                 max_dim = 2200
                 if max(rgb.size) > max_dim:
                     rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
@@ -1049,7 +1017,6 @@ def _inspect_pdf_pages_sync(
                 continue
             page_text = _extract_page_text_column_aware(page)
             if needs_vision_ocr(page, page_text):
-                # Bypass raw PyMuPDF text completely for legacy/scanned/broken pages
                 results.append((idx + 1, "", True))
             else:
                 results.append((idx + 1, page_text, False))
@@ -1088,25 +1055,28 @@ async def _extract_vision_pages_in_pairs(
     generate_missing_exp: bool,
     warnings: list[str],
     progress_cb: ProgressCallback | None = None,
-) -> tuple[list[dict[str, Any]], int]:
+    initial_overlap_strip: bytes | None = None,
+    initial_overlap_page_num: int | None = None,
+) -> tuple[list[dict[str, Any]], int, bytes | None, int | None]:
     """
     Render & process Vision-required PDF pages at 180 DPI (`fitz.Matrix(2.5, 2.5)`)
-    in batches of 2 consecutive pages with a bottom-35% cross-page overlap strip.
+    in memory-safe batches of 2 consecutive pages with continuous cross-page AND cross-batch
+    bottom-35% overlap strips.
     Failover chain per batch:
       1. Gemini Multimodal Vision (direct 2-page JSON MCQ extraction in UTF-8 Devanagari)
       2. OCR_API_KEY (OCREngine=2, Hindi+English) -> Local Tesseract safety net -> Groq text parsing
-    Returns (extracted_questions, raw_ocr_text_chars).
+    Returns (extracted_questions, raw_ocr_text_chars, last_overlap_strip, last_overlap_page_num).
     """
     if not vision_page_nums:
-        return [], 0
+        return [], 0, initial_overlap_strip, initial_overlap_page_num
 
     ordered_pages = sorted(set(vision_page_nums))
     extracted_all: list[dict[str, Any]] = []
     seen_sigs: set[str] = set()
     ocr_text_chars = 0
 
-    prev_overlap_strip: bytes | None = None
-    prev_page_num: int | None = None
+    prev_overlap_strip: bytes | None = initial_overlap_strip
+    prev_page_num: int | None = initial_overlap_page_num
 
     for start in range(0, len(ordered_pages), VISION_PAGE_BATCH_SIZE):
         pair_nums = ordered_pages[start : start + VISION_PAGE_BATCH_SIZE]
@@ -1127,7 +1097,7 @@ async def _extract_vision_pages_in_pairs(
         if not rendered_pair:
             continue
 
-        # Only attach previous page's bottom overlap strip if this batch is immediately consecutive
+        # Attach previous page's bottom overlap strip whenever pages are consecutive (even across 12-page batches)
         use_overlap = (
             prev_overlap_strip is not None
             and prev_page_num is not None
@@ -1189,7 +1159,7 @@ async def _extract_vision_pages_in_pairs(
                 if len(fallback_qs) > len(batch_qs):
                     batch_qs = fallback_qs
 
-        # Prepare overlap crop from the last page of this batch before freeing full PNGs
+        # Prepare overlap crop from the last page of this batch and immediately release full PNGs from RAM
         last_pnum, last_png = rendered_pair[-1]
         try:
             prev_overlap_strip = await asyncio.to_thread(
@@ -1202,6 +1172,8 @@ async def _extract_vision_pages_in_pairs(
             logger.debug("Could not build overlap strip for page %d: %s", last_pnum, exc)
             prev_overlap_strip = None
             prev_page_num = None
+        finally:
+            del rendered_pair
 
         for item in batch_qs:
             sig = _question_sig(item["q"])
@@ -1217,7 +1189,7 @@ async def _extract_vision_pages_in_pairs(
             language_hint=language_hint,
         )
 
-    return extracted_all, ocr_text_chars
+    return extracted_all, ocr_text_chars, prev_overlap_strip, prev_page_num
 
 
 async def parse_pdf_file(
@@ -1233,7 +1205,7 @@ async def parse_pdf_file(
     and Scanned PDFs in memory-safe batches.
       - Uses `needs_vision_ocr(page, extracted_text)` on every page.
       - Routes flagged pages through 180 DPI (`fitz.Matrix(2.5, 2.5)`) 2-page Vision batches
-        with cross-page overlap handling and OCR_API_KEY -> Groq fallback.
+        with continuous cross-page & cross-batch overlap handling and OCR_API_KEY -> Groq fallback.
       - Safety Retry Rule: If raw-text extraction yields 0 or abnormally few questions
         compared to page count, automatically retries those pages via the Vision/OCR pipeline.
     """
@@ -1250,6 +1222,10 @@ async def parse_pdf_file(
     text_layer_page_nums: list[int] = []
     vision_page_nums_all: list[int] = []
     text_extracted_count = 0
+
+    # Preserves cross-page overlap seamlessly across 12-page PDF batch boundaries (e.g. page 12 -> page 13)
+    carry_overlap_strip: bytes | None = None
+    carry_overlap_page_num: int | None = None
 
     for batch_start in range(0, total_pages, page_batch_size):
         batch_end = min(total_pages, batch_start + page_batch_size)
@@ -1302,7 +1278,7 @@ async def parse_pdf_file(
         # 2. Process legacy-font / scanned / broken-layout pages via 180 DPI 2-page Vision pipeline
         if batch_vision_pages:
             ocr_pages_count += len(batch_vision_pages)
-            vision_qs, ocr_chars = await _extract_vision_pages_in_pairs(
+            vision_qs, ocr_chars, carry_overlap_strip, carry_overlap_page_num = await _extract_vision_pages_in_pairs(
                 pdf_path,
                 batch_vision_pages,
                 total_pages=total_pages,
@@ -1310,6 +1286,8 @@ async def parse_pdf_file(
                 generate_missing_exp=generate_missing_exp,
                 warnings=warnings,
                 progress_cb=progress_cb,
+                initial_overlap_strip=carry_overlap_strip,
+                initial_overlap_page_num=carry_overlap_page_num,
             )
             total_text_len += ocr_chars
             for item in vision_qs:
@@ -1319,6 +1297,9 @@ async def parse_pdf_file(
                 if sig:
                     seen_sigs.add(sig)
                 all_questions.append(item)
+
+    # Free carried overlap image buffer immediately after main loop finishes
+    carry_overlap_strip = None
 
     # 3. SAFETY RETRY RULE:
     # If raw-text extraction returned 0 questions OR abnormally few compared to text page count,
@@ -1344,7 +1325,7 @@ async def parse_pdf_file(
                 f"Low yield from raw text ({text_extracted_count} Qs on {text_pages_cnt} pages). "
                 "Auto-retrying with 180 DPI Vision/OCR..."
             )
-        retry_qs, retry_chars = await _extract_vision_pages_in_pairs(
+        retry_qs, retry_chars, _, _ = await _extract_vision_pages_in_pairs(
             pdf_path,
             text_layer_page_nums,
             total_pages=total_pages,
@@ -1360,7 +1341,6 @@ async def parse_pdf_file(
                 f"Auto-retried {text_pages_cnt} text page(s) via Vision/OCR "
                 f"(improved yield from {text_extracted_count} to {len(retry_qs)} MCQs)."
             )
-            # Replace underperforming raw-text results cleanly while preserving any Vision-page MCQs
             if not vision_page_nums_all:
                 all_questions = retry_qs
             else:
