@@ -1,15 +1,23 @@
 """
 utils/pdf_maker.py
-Production-ready WeasyPrint PDF + Self-Contained Offline Interactive CBT HTML Notes Engine &
+Production-ready WeasyPrint PDF + Self-Contained Offline Interactive CBT HTML Engine &
 Interactive Customization Studio for the Telegram Quiz Bot.
 
-Supports 4 Pro PDF Layout Types (with WeasyPrint-safe block/table page-break CSS
-and full Hindi Devanagari + English Noto font support):
+PDF Engine (WeasyPrint static print HTML — 4 Pro PDF Layout Types):
   1. test_series      - Part 1: Clean Exam Paper (Q + Options only);
                         Part 2 (page break): Answer Key Table + Numbered Detailed Explanations
   2. highlight_only   - Quick-revision: Q + Options with ONLY correct option highlighted (green + bold + ✓)
   3. inline_full      - Q -> Options -> Correct Answer -> Detailed Explanation directly below
   4. two_column_split - 2-Column side-by-side table per question (Left ~52% Q+Opts | Right ~48% Ans+Exp)
+
+Offline Interactive HTML Engine (`build_interactive_cbt_html`):
+  - 100% self-contained offline HTML5 + CSS3 + Vanilla JS (zero external CDNs/fonts/scripts)
+  - Android Telegram `content://` safe (safe JSON embedding + try/catch localStorage with in-memory fallback)
+  - Owner custom branding header/footer/logos/hex colors
+  - Exam Mode (timer, negative marking, palette, mark for review, hidden answers until submit)
+  - Practice Mode (instant Green ✅ / Red ❌ feedback + immediate Detailed Explanation)
+  - Quick Study / Notes View (read all questions & explanations together)
+  - Result Dashboard + Retest Full Quiz + Retest Wrong & Skipped Questions Only
 
 Exports:
   - build_interactive_cbt_html(quiz, preset=None) -> str
@@ -379,7 +387,7 @@ def _format_multiline_html(text: str) -> str:
 
 
 def _normalize_render_questions(questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Normalize raw question dictionaries uniformly before rendering any of the 4 layouts."""
+    """Normalize raw question dictionaries uniformly before rendering any of the 4 PDF layouts."""
     items: list[dict[str, Any]] = []
     for raw in questions:
         if not isinstance(raw, dict):
@@ -439,7 +447,7 @@ def _normalize_render_questions(questions: list[dict[str, Any]]) -> list[dict[st
 
 
 # =============================================================================
-# 2. LAYOUT BLOCK BUILDERS (WEASYPRINT-SAFE TABLE/BLOCK ARCHITECTURE)
+# 2. STATIC PRINT LAYOUT BLOCK BUILDERS (STRICTLY FOR WEASYPRINT .PDF)
 # =============================================================================
 
 def _render_revision_status_pill(item: dict[str, Any], is_revision: bool) -> str:
@@ -664,7 +672,7 @@ def _render_layout_two_column_split(items: list[dict[str, Any]], *, is_revision:
 
 
 # =============================================================================
-# 3. PRO TEST-SERIES STATIC PRINT HTML BUILDER (STRICTLY FOR WEASYPRINT .PDF)
+# 3. STATIC PRINT HTML BUILDER (STRICTLY FOR WEASYPRINT .PDF GENERATION)
 # =============================================================================
 
 def _build_pro_document_html(
@@ -677,7 +685,7 @@ def _build_pro_document_html(
     student_banner: dict[str, Any] | None = None,
 ) -> str:
     """
-    Build the complete Pro Test-Series HTML5 + Paged CSS document across all 4 Layout Types.
+    Build the complete Pro Test-Series static HTML5 + Paged CSS document strictly for WeasyPrint PDFs.
     Layout features:
       - Top Header Bar (table-aligned): Colorful Left Logo | Centered Header + Title | Colorful Right Logo
       - Center Page Watermark (repeating on every page): Watermark Logo + Diagonal Tilted Watermark Text
@@ -1343,1978 +1351,1788 @@ def _build_pro_document_html(
 
 
 # =============================================================================
-# 3B. SELF-CONTAINED OFFLINE INTERACTIVE CBT QUIZ WEB APP (.HTML EXPORT)
-#     100% pure inline HTML5 + CSS3 + ES5-compatible Vanilla JS
-#     Android Telegram content:// safe | Zero external CDNs | Zero external fonts
+# 4. 100% SELF-CONTAINED OFFLINE INTERACTIVE CBT HTML BUILDER (EXPORTED .HTML)
 # =============================================================================
 
 _INTERACTIVE_CBT_HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="hi">
 <head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-<title>__DOC_TITLE_ESCAPED__</title>
-<style>
-  :root {
-    --header-color: __HEADER_COLOR__;
-    --title-color: __TITLE_COLOR__;
-    --accent-color: __ACCENT_COLOR__;
-    --answer-color: __ANSWER_COLOR__;
-    --footer-color: __FOOTER_COLOR__;
-    --watermark-color: __WATERMARK_COLOR__;
-    --bg-page: #F1F5F9;
-    --bg-card: #FFFFFF;
-    --text-main: #0F172A;
-    --text-muted: #475569;
-    --border-soft: #CBD5E1;
-    --danger: #DC2626;
-    --danger-bg: #FEE2E2;
-    --warn: #D97706;
-    --warn-bg: #FEF3C7;
-    --ok-bg: #DCFCE7;
-    --review-color: #7C3AED;
-    --review-bg: #EDE9FE;
-  }
-
-  * {
-    box-sizing: border-box;
-    -webkit-tap-highlight-color: transparent;
-  }
-
-  html, body {
-    margin: 0;
-    padding: 0;
-    background: var(--bg-page);
-    color: var(--text-main);
-    font-family: "Noto Sans Devanagari", "Kohinoor Devanagari", "Nirmala UI", "Mangal", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    font-size: 15px;
-    line-height: 1.5;
-    min-height: 100vh;
-  }
-
-  .app-shell {
-    max-width: 820px;
-    margin: 0 auto;
-    padding: 12px 12px 28px 12px;
-  }
-
-  /* Custom Branded Header */
-  .brand-header {
-    background: var(--bg-card);
-    border: 1.5px solid var(--accent-color);
-    border-top: 6px solid var(--header-color);
-    border-radius: 14px;
-    padding: 12px 14px;
-    margin-bottom: 14px;
-    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
-  }
-
-  .brand-top-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-  }
-
-  .brand-logo-wrap {
-    flex: 0 0 auto;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .brand-logo-img {
-    max-width: 56px;
-    max-height: 56px;
-    width: auto;
-    height: auto;
-    border-radius: 8px;
-    object-fit: contain;
-  }
-
-  .brand-center {
-    flex: 1 1 auto;
-    text-align: center;
-    min-width: 0;
-  }
-
-  .brand-banner {
-    font-size: 11px;
-    font-weight: 800;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--header-color);
-    margin-bottom: 3px;
-  }
-
-  .brand-title {
-    font-size: 18px;
-    font-weight: 800;
-    color: var(--title-color);
-    margin: 0;
-    line-height: 1.28;
-    word-wrap: break-word;
-  }
-
-  .brand-meta-chips {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 6px;
-    margin-top: 10px;
-    padding-top: 9px;
-    border-top: 1px dashed var(--border-soft);
-  }
-
-  .meta-chip {
-    display: inline-block;
-    font-size: 11.5px;
-    font-weight: 700;
-    color: var(--text-muted);
-    background: #F8FAFC;
-    border: 1px solid #E2E8F0;
-    border-radius: 999px;
-    padding: 3px 9px;
-  }
-
-  .meta-chip-neg {
-    color: #991B1B;
-    background: #FEF2F2;
-    border-color: #FECACA;
-  }
-
-  .meta-chip-ok {
-    color: #166534;
-    background: #F0FDF4;
-    border-color: #BBF7D0;
-  }
-
-  /* Generic Cards & Buttons */
-  .card {
-    background: var(--bg-card);
-    border: 1px solid var(--border-soft);
-    border-radius: 14px;
-    padding: 15px;
-    margin-bottom: 12px;
-    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
-  }
-
-  .btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    font-family: inherit;
-    font-size: 14px;
-    font-weight: 700;
-    padding: 10px 14px;
-    border-radius: 10px;
-    border: 1.5px solid transparent;
-    cursor: pointer;
-    transition: opacity 0.15s ease, transform 0.08s ease;
-    text-align: center;
-    line-height: 1.25;
-  }
-
-  .btn:active {
-    transform: scale(0.98);
-  }
-
-  .btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-    transform: none;
-  }
-
-  .btn-primary {
-    background: var(--header-color);
-    color: #FFFFFF;
-  }
-
-  .btn-accent {
-    background: var(--accent-color);
-    color: #FFFFFF;
-  }
-
-  .btn-success {
-    background: var(--answer-color);
-    color: #FFFFFF;
-  }
-
-  .btn-danger {
-    background: var(--danger);
-    color: #FFFFFF;
-  }
-
-  .btn-review {
-    background: var(--review-bg);
-    color: var(--review-color);
-    border-color: #C4B5FD;
-  }
-
-  .btn-review.active {
-    background: var(--review-color);
-    color: #FFFFFF;
-    border-color: var(--review-color);
-  }
-
-  .btn-outline {
-    background: #FFFFFF;
-    color: var(--text-main);
-    border-color: var(--border-soft);
-  }
-
-  .btn-soft {
-    background: #F1F5F9;
-    color: var(--text-main);
-    border-color: #CBD5E1;
-  }
-
-  .btn-sm {
-    font-size: 12.5px;
-    padding: 7px 11px;
-    border-radius: 8px;
-  }
-
-  .btn-block {
-    width: 100%;
-  }
-
-  /* Home Screen Mode Cards */
-  .home-heading {
-    font-size: 15px;
-    font-weight: 800;
-    color: var(--title-color);
-    margin: 0 0 10px 0;
-    text-align: center;
-  }
-
-  .mode-grid {
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: 11px;
-  }
-
-  .mode-card {
-    background: #FFFFFF;
-    border: 1.5px solid var(--border-soft);
-    border-left: 5px solid var(--accent-color);
-    border-radius: 12px;
-    padding: 14px;
-    cursor: pointer;
-    text-align: left;
-    font-family: inherit;
-    width: 100%;
-    transition: border-color 0.15s ease, box-shadow 0.15s ease;
-  }
-
-  .mode-card:hover {
-    border-color: var(--header-color);
-    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
-  }
-
-  .mode-card-exam {
-    border-left-color: var(--header-color);
-  }
-
-  .mode-card-practice {
-    border-left-color: var(--answer-color);
-  }
-
-  .mode-card-study {
-    border-left-color: var(--warn);
-  }
-
-  .mode-title {
-    font-size: 16px;
-    font-weight: 800;
-    color: var(--text-main);
-    margin-bottom: 4px;
-  }
-
-  .mode-desc {
-    font-size: 13px;
-    color: var(--text-muted);
-    margin-bottom: 8px;
-  }
-
-  .mode-pill-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .mode-pill {
-    font-size: 11px;
-    font-weight: 700;
-    padding: 3px 8px;
-    border-radius: 999px;
-    background: #F1F5F9;
-    color: #334155;
-  }
-
-  .saved-best-bar {
-    background: #EFF6FF;
-    border: 1px solid #BFDBFE;
-    color: #1E3A8A;
-    border-radius: 10px;
-    padding: 8px 12px;
-    font-size: 12.5px;
-    font-weight: 700;
-    text-align: center;
-    margin-bottom: 12px;
-  }
-
-  /* Quiz Sticky Top Bar */
-  .quiz-topbar {
-    position: sticky;
-    top: 6px;
-    z-index: 30;
-    background: #FFFFFF;
-    border: 1.5px solid var(--border-soft);
-    border-radius: 12px;
-    padding: 9px 11px;
-    margin-bottom: 11px;
-    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.09);
-  }
-
-  .topbar-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  .mode-badge {
-    display: inline-block;
-    font-size: 11.5px;
-    font-weight: 800;
-    padding: 4px 9px;
-    border-radius: 999px;
-    background: var(--header-color);
-    color: #FFFFFF;
-  }
-
-  .subset-badge {
-    display: inline-block;
-    font-size: 11px;
-    font-weight: 800;
-    padding: 3px 8px;
-    border-radius: 999px;
-    background: #FEF3C7;
-    color: #92400E;
-    border: 1px solid #FCD34D;
-    margin-left: 5px;
-  }
-
-  .timer-pill {
-    font-size: 14px;
-    font-weight: 800;
-    font-variant-numeric: tabular-nums;
-    padding: 4px 10px;
-    border-radius: 8px;
-    background: #EFF6FF;
-    color: #1E40AF;
-    border: 1px solid #BFDBFE;
-  }
-
-  .timer-pill.timer-warn {
-    background: var(--warn-bg);
-    color: #92400E;
-    border-color: #FCD34D;
-  }
-
-  .timer-pill.timer-danger {
-    background: var(--danger-bg);
-    color: #991B1B;
-    border-color: #FCA5A5;
-  }
-
-  .practice-live-stats {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    font-size: 12px;
-    font-weight: 800;
-  }
-
-  .pstat-ok {
-    background: var(--ok-bg);
-    color: #166534;
-    padding: 3px 8px;
-    border-radius: 7px;
-  }
-
-  .pstat-wrong {
-    background: var(--danger-bg);
-    color: #991B1B;
-    padding: 3px 8px;
-    border-radius: 7px;
-  }
-
-  .pstat-left {
-    background: #F1F5F9;
-    color: #334155;
-    padding: 3px 8px;
-    border-radius: 7px;
-  }
-
-  .progress-track {
-    width: 100%;
-    height: 6px;
-    background: #E2E8F0;
-    border-radius: 999px;
-    overflow: hidden;
-    margin-top: 8px;
-  }
-
-  .progress-fill {
-    height: 100%;
-    background: var(--accent-color);
-    transition: width 0.2s ease;
-  }
-
-  /* Question Palette */
-  .palette-panel {
-    background: #FFFFFF;
-    border: 1.5px solid var(--border-soft);
-    border-radius: 12px;
-    padding: 12px;
-    margin-bottom: 12px;
-  }
-
-  .palette-legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
-    font-size: 11.5px;
-    font-weight: 700;
-    color: var(--text-muted);
-    margin-bottom: 10px;
-  }
-
-  .legend-dot {
-    display: inline-block;
-    width: 10px;
-    height: 10px;
-    border-radius: 3px;
-    margin-right: 4px;
-    vertical-align: middle;
-  }
-
-  .palette-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(38px, 1fr));
-    gap: 6px;
-  }
-
-  .pal-btn {
-    height: 36px;
-    border-radius: 8px;
-    border: 1.5px solid #CBD5E1;
-    background: #F8FAFC;
-    color: #334155;
-    font-family: inherit;
-    font-size: 13px;
-    font-weight: 800;
-    cursor: pointer;
-    position: relative;
-  }
-
-  .pal-btn.pal-answered {
-    background: var(--answer-color);
-    border-color: var(--answer-color);
-    color: #FFFFFF;
-  }
-
-  .pal-btn.pal-wrong {
-    background: var(--danger);
-    border-color: var(--danger);
-    color: #FFFFFF;
-  }
-
-  .pal-btn.pal-marked {
-    background: var(--review-color);
-    border-color: var(--review-color);
-    color: #FFFFFF;
-  }
-
-  .pal-btn.pal-answered-marked {
-    background: var(--review-color);
-    border-color: var(--answer-color);
-    color: #FFFFFF;
-    box-shadow: inset 0 0 0 2px #86EFAC;
-  }
-
-  .pal-btn.pal-current {
-    outline: 2.5px solid var(--header-color);
-    outline-offset: 1px;
-  }
-
-  /* Question Card & Options */
-  .q-card {
-    background: #FFFFFF;
-    border: 1px solid var(--border-soft);
-    border-left: 4px solid var(--accent-color);
-    border-radius: 13px;
-    padding: 15px;
-    margin-bottom: 12px;
-    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
-  }
-
-  .q-meta-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-bottom: 10px;
-  }
-
-  .q-badge {
-    display: inline-block;
-    background: var(--header-color);
-    color: #FFFFFF;
-    font-size: 12px;
-    font-weight: 800;
-    padding: 3px 9px;
-    border-radius: 6px;
-  }
-
-  .q-orig-tag {
-    font-size: 11.5px;
-    font-weight: 700;
-    color: var(--text-muted);
-    margin-left: 6px;
-  }
-
-  .q-stem {
-    font-size: 15.8px;
-    font-weight: 700;
-    color: var(--text-main);
-    line-height: 1.55;
-    margin-bottom: 14px;
-    word-wrap: break-word;
-  }
-
-  .options-list {
-    display: flex;
-    flex-direction: column;
-    gap: 9px;
-  }
-
-  .opt-btn {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    width: 100%;
-    text-align: left;
-    font-family: inherit;
-    font-size: 14.5px;
-    line-height: 1.45;
-    padding: 11px 12px;
-    border-radius: 10px;
-    border: 1.5px solid #CBD5E1;
-    background: #F8FAFC;
-    color: var(--text-main);
-    cursor: pointer;
-    transition: background 0.12s ease, border-color 0.12s ease;
-  }
-
-  .opt-btn:hover:not(:disabled) {
-    border-color: var(--accent-color);
-    background: #EFF6FF;
-  }
-
-  .opt-btn:disabled {
-    cursor: default;
-  }
-
-  .opt-letter {
-    flex: 0 0 auto;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 26px;
-    height: 26px;
-    border-radius: 7px;
-    background: #E2E8F0;
-    color: var(--title-color);
-    font-size: 12.5px;
-    font-weight: 800;
-    margin-top: 1px;
-  }
-
-  .opt-text {
-    flex: 1 1 auto;
-    word-wrap: break-word;
-  }
-
-  .opt-tag {
-    flex: 0 0 auto;
-    font-size: 11.5px;
-    font-weight: 800;
-    padding: 2px 7px;
-    border-radius: 6px;
-    white-space: nowrap;
-  }
-
-  .opt-btn.opt-selected {
-    background: #DBEAFE;
-    border-color: var(--accent-color);
-    color: #1E3A8A;
-    font-weight: 700;
-  }
-
-  .opt-btn.opt-selected .opt-letter {
-    background: var(--accent-color);
-    color: #FFFFFF;
-  }
-
-  .opt-btn.opt-correct {
-    background: var(--ok-bg);
-    border-color: var(--answer-color);
-    color: #14532D;
-    font-weight: 700;
-  }
-
-  .opt-btn.opt-correct .opt-letter {
-    background: var(--answer-color);
-    color: #FFFFFF;
-  }
-
-  .opt-btn.opt-correct .opt-tag {
-    background: var(--answer-color);
-    color: #FFFFFF;
-  }
-
-  .opt-btn.opt-wrong {
-    background: var(--danger-bg);
-    border-color: var(--danger);
-    color: #7F1D1D;
-    font-weight: 700;
-  }
-
-  .opt-btn.opt-wrong .opt-letter {
-    background: var(--danger);
-    color: #FFFFFF;
-  }
-
-  .opt-btn.opt-wrong .opt-tag {
-    background: var(--danger);
-    color: #FFFFFF;
-  }
-
-  /* Explanation Box */
-  .exp-box {
-    margin-top: 13px;
-    background: #F1F5F9;
-    border-left: 4px solid var(--accent-color);
-    border-radius: 0 10px 10px 0;
-    padding: 10px 12px;
-  }
-
-  .exp-head {
-    font-size: 11.5px;
-    font-weight: 800;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--accent-color);
-    margin-bottom: 5px;
-  }
-
-  .exp-body {
-    font-size: 13.8px;
-    color: #1E293B;
-    line-height: 1.55;
-    word-wrap: break-word;
-  }
-
-  .exp-sep {
-    height: 1px;
-    background: #CBD5E1;
-    margin: 7px 0;
-  }
-
-  .ans-banner {
-    margin-top: 11px;
-    background: #ECFDF5;
-    border: 1px solid var(--answer-color);
-    color: #064E3B;
-    border-radius: 8px;
-    padding: 7px 10px;
-    font-size: 13.5px;
-    font-weight: 700;
-  }
-
-  /* Navigation Controls */
-  .nav-bar {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-    margin-bottom: 9px;
-  }
-
-  .nav-bar-3 {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-    margin-bottom: 9px;
-  }
-
-  /* Result Scorecard */
-  .result-hero {
-    text-align: center;
-    padding: 16px 14px;
-    border-top: 5px solid var(--header-color);
-  }
-
-  .result-title {
-    font-size: 18px;
-    font-weight: 800;
-    color: var(--title-color);
-    margin: 0 0 4px 0;
-  }
-
-  .result-sub {
-    font-size: 13px;
-    color: var(--text-muted);
-    margin-bottom: 14px;
-  }
-
-  .score-grid {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 9px;
-    margin-bottom: 14px;
-  }
-
-  @media (min-width: 560px) {
-    .score-grid {
-      grid-template-columns: repeat(3, 1fr);
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>__PAGE_TITLE__</title>
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --header-color: __COLOR_HEADER__;
+      --title-color: __COLOR_TITLE__;
+      --accent: __COLOR_ACCENT__;
+      --answer-color: __COLOR_ANSWER__;
+      --footer-color: __COLOR_FOOTER__;
+      --ok: #15803d;
+      --ok-bg: #dcfce7;
+      --err: #dc2626;
+      --err-bg: #fee2e2;
+      --warn: #d97706;
+      --warn-bg: #fef3c7;
+      --review: #7c3aed;
+      --review-bg: #ede9fe;
+      --radius: 14px;
+      --shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
     }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Devanagari", "Noto Sans", Roboto, sans-serif;
+      font-size: 15px;
+      line-height: 1.52;
+      min-height: 100vh;
+      overscroll-behavior-y: contain;
+    }
+
+    .hidden { display: none !important; }
+
+    .container {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 12px 12px 92px 12px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px;
+      box-shadow: var(--shadow);
+      margin-bottom: 12px;
+    }
+
+    /* Brand Header */
+    .brand-card {
+      border-top: 5px solid var(--header-color);
+      border-color: var(--border);
+      background: linear-gradient(180deg, #f8fafc 0%, #ffffff 100%);
+    }
+
+    .brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .brand-logo-slot {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .brand-logo {
+      max-width: 58px;
+      max-height: 58px;
+      border-radius: 8px;
+      object-fit: contain;
+    }
+
+    .brand-center {
+      flex: 1 1 auto;
+      text-align: center;
+      min-width: 0;
+    }
+
+    .brand-sub {
+      font-size: 11.5px;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--header-color);
+      margin-bottom: 4px;
+    }
+
+    .brand-title {
+      margin: 0;
+      font-size: 18.5px;
+      font-weight: 800;
+      color: var(--title-color);
+      line-height: 1.3;
+      word-break: break-word;
+    }
+
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 6px;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px dashed #cbd5e1;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #f8fafc;
+      color: var(--text);
+    }
+
+    .pill.accent { border-color: var(--accent); color: var(--accent); background: #eff6ff; }
+    .pill.ok { border-color: var(--ok); color: var(--ok); background: var(--ok-bg); }
+    .pill.err { border-color: var(--err); color: var(--err); background: var(--err-bg); }
+    .pill.warn { border-color: var(--warn); color: var(--warn); background: var(--warn-bg); }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: 1.5px solid transparent;
+      border-radius: 11px;
+      padding: 11px 14px;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      font-family: inherit;
+      transition: transform 0.08s ease, opacity 0.15s ease;
+    }
+
+    .btn:active { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.52; cursor: not-allowed; }
+    .btn-block { width: 100%; }
+    .btn-sm { padding: 7px 11px; font-size: 12.5px; border-radius: 9px; }
+
+    .btn-primary { background: var(--accent); color: #ffffff; }
+    .btn-success { background: var(--ok); color: #ffffff; }
+    .btn-danger { background: var(--err); color: #ffffff; }
+    .btn-review { background: var(--review); color: #ffffff; }
+    .btn-outline { background: #ffffff; color: var(--text); border-color: #cbd5e1; }
+    .btn-soft { background: #f1f5f9; color: var(--text); border-color: #cbd5e1; }
+
+    /* Mode Selector Cards */
     .mode-grid {
-      grid-template-columns: 1fr 1fr;
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+      margin-top: 12px;
     }
-    .mode-card-study {
-      grid-column: 1 / -1;
+
+    .mode-card {
+      width: 100%;
+      text-align: left;
+      background: #ffffff;
+      border: 1.5px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      cursor: pointer;
+      color: var(--text);
+      font-family: inherit;
+      transition: transform 0.08s ease, border-color 0.15s ease;
     }
-  }
 
-  .stat-tile {
-    background: #F8FAFC;
-    border: 1px solid #E2E8F0;
-    border-radius: 11px;
-    padding: 10px 8px;
-    text-align: center;
-  }
+    .mode-card:active { transform: scale(0.99); }
+    .mode-card.exam { border-left: 5px solid var(--accent); }
+    .mode-card.practice { border-left: 5px solid var(--ok); }
+    .mode-card.study { border-left: 5px solid var(--review); }
+    .mode-card.retest-prev { border-left: 5px solid var(--err); }
 
-  .stat-tile-score {
-    background: #EFF6FF;
-    border-color: #93C5FD;
-  }
-
-  .stat-tile-ok {
-    background: #F0FDF4;
-    border-color: #86EFAC;
-  }
-
-  .stat-tile-wrong {
-    background: #FEF2F2;
-    border-color: #FECACA;
-  }
-
-  .stat-tile-skip {
-    background: #FFFBEB;
-    border-color: #FDE68A;
-  }
-
-  .stat-val {
-    font-size: 20px;
-    font-weight: 800;
-    color: var(--text-main);
-    line-height: 1.2;
-  }
-
-  .stat-lbl {
-    font-size: 11.5px;
-    font-weight: 700;
-    color: var(--text-muted);
-    margin-top: 3px;
-  }
-
-  .perfect-banner {
-    background: #DCFCE7;
-    border: 1.5px solid var(--answer-color);
-    color: #14532D;
-    border-radius: 11px;
-    padding: 11px 13px;
-    font-size: 14px;
-    font-weight: 800;
-    text-align: center;
-    margin-bottom: 12px;
-  }
-
-  .retest-actions {
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: 9px;
-    margin-top: 10px;
-  }
-
-  @media (min-width: 560px) {
-    .retest-actions {
-      grid-template-columns: 1fr 1fr;
+    .mode-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 15.5px;
+      font-weight: 800;
+      margin-bottom: 4px;
     }
-  }
 
-  /* Filter Pills */
-  .filter-tabs {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 7px;
-    margin-bottom: 12px;
-  }
+    .mode-desc {
+      font-size: 12.8px;
+      color: var(--muted);
+      line-height: 1.44;
+    }
 
-  .filter-tab {
-    flex: 1 1 auto;
-    min-width: 90px;
-    padding: 8px 10px;
-    border-radius: 9px;
-    border: 1.5px solid var(--border-soft);
-    background: #FFFFFF;
-    color: var(--text-muted);
-    font-family: inherit;
-    font-size: 12.5px;
-    font-weight: 800;
-    cursor: pointer;
-  }
+    /* Sticky Topbar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: #ffffff;
+      border-bottom: 1px solid var(--border);
+      padding: 9px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
+    }
 
-  .filter-tab.active {
-    background: var(--header-color);
-    border-color: var(--header-color);
-    color: #FFFFFF;
-  }
+    .topbar-left, .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
 
-  .status-pill {
-    display: inline-block;
-    font-size: 11.5px;
-    font-weight: 800;
-    padding: 3px 9px;
-    border-radius: 999px;
-  }
+    .q-counter {
+      font-weight: 800;
+      font-size: 14px;
+      white-space: nowrap;
+    }
 
-  .sp-ok {
-    background: var(--ok-bg);
-    color: #166534;
-  }
+    .timer-badge {
+      font-variant-numeric: tabular-nums;
+      font-weight: 800;
+      font-size: 13px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: #f1f5f9;
+      border: 1px solid #cbd5e1;
+      white-space: nowrap;
+    }
 
-  .sp-wrong {
-    background: var(--danger-bg);
-    color: #991B1B;
-  }
+    .timer-badge.urgent {
+      background: var(--err-bg);
+      border-color: var(--err);
+      color: var(--err);
+      animation: pulse 1s infinite;
+    }
 
-  .sp-skip {
-    background: var(--warn-bg);
-    color: #92400E;
-  }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.6; }
+    }
 
-  /* Custom Modal Dialog (Android content:// safe replacement for confirm()) */
-  .modal-backdrop {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: rgba(15, 23, 42, 0.58);
-    display: none;
-    align-items: center;
-    justify-content: center;
-    padding: 16px;
-    z-index: 100;
-  }
+    /* Practice Live Counter Strip */
+    .practice-live-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 8px 12px;
+      margin-bottom: 10px;
+      font-size: 12.8px;
+      font-weight: 700;
+    }
 
-  .modal-backdrop.open {
-    display: flex;
-  }
+    /* Toolbar Row */
+    .tools-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
 
-  .modal-box {
-    background: #FFFFFF;
-    border-radius: 15px;
-    max-width: 400px;
-    width: 100%;
-    padding: 18px 16px;
-    box-shadow: 0 12px 30px rgba(15, 23, 42, 0.25);
-  }
+    .icon-toggle {
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+      color: var(--text);
+      border-radius: 9px;
+      padding: 6px 10px;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: inherit;
+    }
 
-  .modal-title {
-    font-size: 16.5px;
-    font-weight: 800;
-    color: var(--title-color);
-    margin: 0 0 8px 0;
-  }
+    .icon-toggle.marked-review {
+      background: var(--review-bg);
+      border-color: var(--review);
+      color: var(--review);
+    }
 
-  .modal-body {
-    font-size: 13.8px;
-    color: var(--text-muted);
-    margin-bottom: 15px;
-    line-height: 1.5;
-  }
+    /* Question & Formatted Exam Blocks */
+    .q-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
 
-  .modal-stats {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 6px;
-    margin: 10px 0 14px 0;
-  }
+    .q-stem {
+      font-size: 15.8px;
+      font-weight: 700;
+      line-height: 1.56;
+      word-break: break-word;
+    }
 
-  .modal-stat-item {
-    background: #F8FAFC;
-    border: 1px solid #E2E8F0;
-    border-radius: 8px;
-    padding: 7px 5px;
-    text-align: center;
-    font-size: 12px;
-    font-weight: 700;
-  }
+    .q-line { margin: 0 0 6px 0; }
+    .q-line:last-child { margin-bottom: 0; }
 
-  .modal-stat-num {
-    display: block;
-    font-size: 17px;
-    font-weight: 800;
-    color: var(--text-main);
-  }
+    .q-ar-box {
+      background: #f8fafc;
+      border-left: 3.5px solid var(--accent);
+      padding: 7px 10px;
+      border-radius: 0 8px 8px 0;
+      margin: 6px 0;
+      font-weight: 600;
+      font-size: 14.6px;
+    }
 
-  .modal-actions {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
+    .q-stmt-item {
+      padding: 5px 9px;
+      margin: 5px 0;
+      background: #f8fafc;
+      border-radius: 7px;
+      font-weight: 600;
+      font-size: 14.4px;
+    }
 
-  .modal-actions-row {
-    display: flex;
-    gap: 8px;
-  }
+    .q-match-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 8px 0;
+      font-size: 13.6px;
+      font-weight: 600;
+    }
 
-  .modal-actions-row .btn {
-    flex: 1 1 0;
-  }
+    .q-match-table td {
+      border: 1px solid #cbd5e1;
+      padding: 6px 8px;
+      vertical-align: top;
+      width: 50%;
+    }
 
-  .app-footer {
-    margin-top: 20px;
-    padding-top: 12px;
-    border-top: 1.5px solid #CBD5E1;
-    text-align: center;
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--footer-color);
-  }
+    /* Options */
+    .options-list {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      margin-top: 13px;
+    }
 
-  .empty-state {
-    text-align: center;
-    padding: 24px 12px;
-    color: var(--text-muted);
-    font-weight: 700;
-  }
-</style>
+    .option-btn {
+      width: 100%;
+      text-align: left;
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 12px 13px;
+      border-radius: 12px;
+      border: 1.5px solid #cbd5e1;
+      background: #ffffff;
+      color: var(--text);
+      font-size: 14.6px;
+      line-height: 1.45;
+      cursor: pointer;
+      font-family: inherit;
+      transition: border-color 0.12s ease, background 0.12s ease;
+    }
+
+    .option-btn:active { transform: scale(0.995); }
+
+    .opt-key {
+      flex: 0 0 26px;
+      height: 26px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12.5px;
+      font-weight: 800;
+      background: #f1f5f9;
+      border: 1px solid #cbd5e1;
+      color: var(--text);
+      margin-top: 1px;
+    }
+
+    .opt-body {
+      flex: 1 1 auto;
+      word-break: break-word;
+    }
+
+    .opt-badge-end {
+      flex: 0 0 auto;
+      font-size: 12px;
+      font-weight: 800;
+      margin-left: 4px;
+    }
+
+    .option-btn.selected {
+      border-color: var(--accent);
+      background: #eff6ff;
+    }
+    .option-btn.selected .opt-key {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .option-btn.correct {
+      border-color: var(--ok);
+      background: var(--ok-bg);
+      color: #14532d;
+      font-weight: 700;
+    }
+    .option-btn.correct .opt-key {
+      background: var(--ok);
+      border-color: var(--ok);
+      color: #ffffff;
+    }
+
+    .option-btn.wrong {
+      border-color: var(--err);
+      background: var(--err-bg);
+      color: #991b1b;
+      font-weight: 700;
+    }
+    .option-btn.wrong .opt-key {
+      background: var(--err);
+      border-color: var(--err);
+      color: #ffffff;
+    }
+
+    /* Explanation Box */
+    .exp-box {
+      margin-top: 13px;
+      padding: 12px 13px;
+      border-radius: 11px;
+      background: #f8fafc;
+      border-left: 4px solid var(--accent);
+      font-size: 13.8px;
+      line-height: 1.55;
+    }
+
+    .exp-title {
+      font-weight: 800;
+      font-size: 12.4px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--accent);
+      margin-bottom: 4px;
+    }
+
+    /* Bottom Fixed Nav */
+    .bottom-nav {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 45;
+      background: #ffffff;
+      border-top: 1px solid var(--border);
+      padding: 9px 12px calc(9px + env(safe-area-inset-bottom));
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      max-width: 780px;
+      margin: 0 auto;
+    }
+
+    .bottom-nav .btn { flex: 1; }
+
+    /* Palette Slide-Up Drawer */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      background: rgba(15, 23, 42, 0.58);
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+    }
+
+    .drawer-sheet {
+      width: 100%;
+      max-width: 780px;
+      max-height: 82vh;
+      background: #ffffff;
+      border-radius: 18px 18px 0 0;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .drawer-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+
+    .legend-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+
+    .legend-dot {
+      display: inline-block;
+      width: 11px;
+      height: 11px;
+      border-radius: 3px;
+      margin-right: 4px;
+      vertical-align: middle;
+    }
+
+    .palette-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(46px, 1fr));
+      gap: 8px;
+      overflow-y: auto;
+      padding: 2px 0 14px 0;
+    }
+
+    .pal-item {
+      height: 42px;
+      border-radius: 10px;
+      border: 1.5px solid #cbd5e1;
+      background: #f8fafc;
+      color: var(--text);
+      font-weight: 800;
+      font-size: 13.5px;
+      cursor: pointer;
+      font-family: inherit;
+    }
+
+    .pal-item.answered { background: var(--ok); border-color: var(--ok); color: #ffffff; }
+    .pal-item.wrong-ans { background: var(--err); border-color: var(--err); color: #ffffff; }
+    .pal-item.review { background: var(--review); border-color: var(--review); color: #ffffff; }
+    .pal-item.answered-review {
+      background: linear-gradient(135deg, var(--ok) 50%, var(--review) 50%);
+      border-color: var(--review);
+      color: #ffffff;
+    }
+    .pal-item.current {
+      outline: 2.5px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    /* Scorecard & Results */
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin: 12px 0;
+    }
+
+    .stat-box {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 10px 12px;
+    }
+
+    .stat-label { font-size: 11.8px; color: var(--muted); font-weight: 700; }
+    .stat-value { font-size: 18px; font-weight: 800; margin-top: 2px; }
+
+    .text-scorecard {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 11px;
+      padding: 13px;
+      white-space: pre-wrap;
+      font-size: 12.6px;
+      line-height: 1.58;
+      margin-bottom: 12px;
+    }
+
+    .perfect-banner {
+      background: var(--ok-bg);
+      border: 1.5px solid var(--ok);
+      color: #14532d;
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-weight: 800;
+      text-align: center;
+      margin-bottom: 10px;
+      font-size: 14px;
+    }
+
+    .action-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      margin-top: 10px;
+    }
+
+    .filter-tabs {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+      margin-bottom: 10px;
+    }
+
+    .filter-tab {
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+      color: var(--text);
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      font-family: inherit;
+    }
+
+    .filter-tab.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .review-card {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 13px;
+      margin-bottom: 10px;
+      background: #ffffff;
+    }
+
+    .review-card.status-correct { border-left: 4px solid var(--ok); }
+    .review-card.status-wrong { border-left: 4px solid var(--err); }
+    .review-card.status-skipped { border-left: 4px solid var(--warn); }
+
+    .study-search {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1.5px solid #cbd5e1;
+      font-size: 14px;
+      font-family: inherit;
+      margin-bottom: 10px;
+    }
+
+    .app-footer {
+      text-align: center;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--footer-color);
+      padding: 10px 4px 4px 4px;
+    }
+
+    /* Modals & Toast */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: rgba(15, 23, 42, 0.62);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+
+    .modal-box {
+      width: 100%;
+      max-width: 420px;
+      background: #ffffff;
+      border-radius: 16px;
+      padding: 18px;
+      border: 1px solid var(--border);
+      box-shadow: 0 12px 32px rgba(15, 23, 42, 0.25);
+    }
+
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 78px;
+      transform: translateX(-50%);
+      z-index: 120;
+      background: #0f172a;
+      color: #ffffff;
+      padding: 10px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      max-width: 90vw;
+      text-align: center;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+    }
+  </style>
 </head>
 <body>
-  <div class="app-shell">
-    <header class="brand-header">
-      <div class="brand-top-row">
-        __LEFT_LOGO_BLOCK__
+
+  <!-- VIEW 1: MODE SELECTION HOME SCREEN -->
+  <div id="view-home" class="container">
+    <header class="card brand-card">
+      <div class="brand-row">
+        <div class="brand-logo-slot" id="home-left-logo"></div>
         <div class="brand-center">
-          <div class="brand-banner">__HEADER_TEXT_ESCAPED__</div>
-          <h1 class="brand-title">__DOC_TITLE_ESCAPED__</h1>
+          <div class="brand-sub" id="home-header-text"></div>
+          <h1 class="brand-title" id="home-title-text"></h1>
         </div>
-        __RIGHT_LOGO_BLOCK__
+        <div class="brand-logo-slot" id="home-right-logo"></div>
       </div>
-      <div class="brand-meta-chips" id="brandMetaChips"></div>
+      <div class="pill-row" id="home-meta-pills"></div>
     </header>
 
-    <div id="appRoot"></div>
+    <section class="card">
+      <div style="font-weight:800; font-size:15.5px;">Choose Mode to Start Offline CBT</div>
+      <div style="font-size:12.8px; color:var(--muted); margin-top:2px;">
+        100% Offline Interactive Web App &bull; Works smoothly inside Android Telegram &amp; any browser.
+      </div>
 
-    <footer class="app-footer">
-      <div>__FOOTER_TEXT_ESCAPED__</div>
-      <div style="margin-top:3px;opacity:0.85;">Offline Interactive CBT Web App &bull; Generated __GENERATED_IST_ESCAPED__</div>
-    </footer>
+      <div class="mode-grid">
+        <button class="mode-card exam" onclick="startQuiz('exam', false)">
+          <div class="mode-head">
+            <span>📝 Exam Mode (Full CBT)</span>
+            <span class="pill accent" id="home-exam-timer-pill">Timed</span>
+          </div>
+          <div class="mode-desc">
+            Live countdown timer with auto-submit, negative marking, interactive Question Palette, Mark for Review, and complete Scorecard + Solutions after final submit.
+          </div>
+        </button>
+
+        <button class="mode-card practice" onclick="startQuiz('practice', false)">
+          <div class="mode-head">
+            <span>📖 Practice Mode (Instant Learning)</span>
+            <span class="pill ok">Instant Feedback</span>
+          </div>
+          <div class="mode-desc">
+            Tap any option to immediately see Green ✅ / Red ❌ feedback and read the Detailed Explanation right below, with live accuracy tracking.
+          </div>
+        </button>
+
+        <button class="mode-card retest-prev hidden" id="btn-home-prev-wrong" onclick="openRetestModeModal(true)">
+          <div class="mode-head">
+            <span>🎯 Retest Wrong &amp; Skipped Only</span>
+            <span class="pill err" id="home-prev-wrong-pill">0 Qs</span>
+          </div>
+          <div class="mode-desc">
+            Focus exclusively on the questions you missed or answered wrong in your previous attempt.
+          </div>
+        </button>
+
+        <button class="mode-card study" onclick="openStudyView('home')">
+          <div class="mode-head">
+            <span>📚 Quick Study / Notes View</span>
+            <span class="pill">All Solutions</span>
+          </div>
+          <div class="mode-desc">
+            Read all questions, highlighted correct answers, and detailed explanations together on one searchable page.
+          </div>
+        </button>
+      </div>
+    </section>
+
+    <footer class="app-footer" id="home-footer-text"></footer>
   </div>
 
-  <!-- Custom Modal (Works reliably inside Android Telegram content:// WebViews) -->
-  <div class="modal-backdrop" id="modalBackdrop" role="dialog" aria-modal="true">
-    <div class="modal-box" id="modalBox"></div>
+  <!-- VIEW 2: ACTIVE CBT EXAM / PRACTICE SCREEN -->
+  <div id="view-cbt" class="hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="btn btn-soft btn-sm" onclick="openPalette()">☰ Palette</button>
+        <span class="q-counter" id="cbt-q-counter">Q 1 / 10</span>
+      </div>
+      <div class="topbar-right">
+        <span class="timer-badge" id="cbt-timer">00:00</span>
+        <button class="btn btn-danger btn-sm" id="btn-top-finish" onclick="onFinishClick()">Submit</button>
+      </div>
+    </header>
+
+    <div class="container">
+      <!-- Live Practice Stats Bar (Practice Mode Only) -->
+      <div id="practice-live-bar" class="practice-live-bar hidden">
+        <span id="prac-stat-ok" style="color:var(--ok);">✅ Correct: 0</span>
+        <span id="prac-stat-err" style="color:var(--err);">❌ Wrong: 0</span>
+        <span id="prac-stat-rem" style="color:var(--warn);">⏭ Left: 0</span>
+      </div>
+
+      <!-- Control Strip -->
+      <div class="tools-row">
+        <span class="pill accent" id="cbt-mode-badge">📝 Exam Mode</span>
+        <div style="display:flex; gap:6px;">
+          <button class="icon-toggle" id="btn-mark-review" onclick="toggleMarkReview()">🟣 Mark Review</button>
+          <button class="icon-toggle" onclick="confirmExitToHome()">🏠 Home</button>
+        </div>
+      </div>
+
+      <!-- Question Card -->
+      <div class="card">
+        <div class="q-meta">
+          <span id="cbt-q-subtopic"></span>
+          <span id="cbt-marks-info">+1 / 0</span>
+        </div>
+
+        <div class="q-stem" id="cbt-q-stem"></div>
+        <div class="options-list" id="cbt-options"></div>
+
+        <div id="clear-resp-wrap" style="margin-top:11px; text-align:right;">
+          <button class="btn btn-outline btn-sm" onclick="clearCurrentResponse()">🧹 Clear Response</button>
+        </div>
+
+        <!-- Practice Mode Instant Explanation -->
+        <div id="practice-exp-box" class="exp-box hidden">
+          <div class="exp-title" id="practice-exp-title">Detailed Explanation</div>
+          <div id="practice-exp-body"></div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="bottom-nav">
+      <button class="btn btn-outline" id="btn-prev" onclick="goPrev()">◀ Prev</button>
+      <button class="btn btn-soft" onclick="openPalette()">📋 Grid</button>
+      <button class="btn btn-primary" id="btn-next" onclick="goNext()">Next ▶</button>
+    </nav>
   </div>
 
-<script>
-(function () {
-  "use strict";
+  <!-- VIEW 3: RESULT DASHBOARD & SOLUTION REVIEW -->
+  <div id="view-result" class="container hidden">
+    <div class="card brand-card">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+        <h2 style="margin:0; font-size:18.5px; font-weight:800; color:var(--title-color);">🏁 Result Dashboard</h2>
+        <span class="pill accent" id="res-mode-badge">Exam Mode</span>
+      </div>
+      <div style="font-size:13px; color:var(--muted); margin-top:4px;" id="res-quiz-subtitle"></div>
 
-  var QUIZ_DATA = __CBT_DATA_JSON__;
-  var OPTION_LABELS = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
+      <div class="stats-grid">
+        <div class="stat-box">
+          <div class="stat-label">Final Score</div>
+          <div class="stat-value" id="res-score" style="color:var(--accent);">0 / 0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Accuracy</div>
+          <div class="stat-value" id="res-accuracy" style="color:var(--ok);">0%</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Correct / Wrong / Skipped</div>
+          <div class="stat-value" id="res-cws" style="font-size:15px;">0 / 0 / 0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Time Taken</div>
+          <div class="stat-value" id="res-time" style="font-size:15.5px;">00:00</div>
+        </div>
+      </div>
 
-  /* Android content:// safe storage wrapper with in-memory fallback */
-  var safeStorage = (function () {
-    var memoryStore = {};
-    return {
-      get: function (key) {
-        try {
-          if (window.localStorage) {
-            var val = window.localStorage.getItem(key);
-            if (val !== null) return val;
+      <div id="res-perfect-banner" class="perfect-banner hidden">
+        🏆 Congratulations! Perfect Score — 0 Wrong &amp; 0 Skipped Questions!
+      </div>
+
+      <div class="text-scorecard" id="res-text-scorecard"></div>
+
+      <div class="action-stack">
+        <button class="btn btn-danger btn-block" id="btn-res-retest-wrong" onclick="openRetestModeModal(true)">
+          🎯 Retest Wrong &amp; Skipped Questions Only
+        </button>
+        <button class="btn btn-primary btn-block" onclick="openRetestModeModal(false)">
+          🔄 Retest Full Quiz
+        </button>
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-outline" style="flex:1;" onclick="openStudyView('result')">📚 Study Notes View</button>
+          <button class="btn btn-soft" style="flex:1;" onclick="goHome()">🏠 Home Screen</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin:0 0 10px 0; font-size:16px; font-weight:800;">📖 Question-by-Question Solutions</h3>
+      <div class="filter-tabs" id="res-filter-tabs">
+        <button class="filter-tab active" data-filter="all" onclick="setReviewFilter('all')">All</button>
+        <button class="filter-tab" data-filter="wrong" onclick="setReviewFilter('wrong')">❌ Wrong Only</button>
+        <button class="filter-tab" data-filter="skipped" onclick="setReviewFilter('skipped')">⏭ Skipped</button>
+        <button class="filter-tab" data-filter="correct" onclick="setReviewFilter('correct')">✅ Correct</button>
+      </div>
+      <div id="res-review-list"></div>
+    </div>
+
+    <footer class="app-footer" id="res-footer-text"></footer>
+  </div>
+
+  <!-- VIEW 4: QUICK STUDY / NOTES VIEW (BONUS TAB) -->
+  <div id="view-study" class="container hidden">
+    <div class="card brand-card">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+        <h2 style="margin:0; font-size:17.5px; font-weight:800; color:var(--title-color);">📚 Quick Study &amp; Notes View</h2>
+        <button class="btn btn-soft btn-sm" onclick="closeStudyView()">⬅️ Back</button>
+      </div>
+      <div style="font-size:12.8px; color:var(--muted); margin-bottom:10px;" id="study-subtitle"></div>
+      <input type="text" id="study-search" class="study-search" placeholder="Search questions, options, or explanations..." oninput="renderStudyNotes()" />
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="btn btn-outline btn-sm" id="btn-toggle-study-ans" onclick="toggleStudyAnswers()">👁 Hide Answers</button>
+        <button class="btn btn-primary btn-sm" onclick="startQuiz('exam', false)">📝 Take Exam Mode</button>
+        <button class="btn btn-success btn-sm" onclick="startQuiz('practice', false)">📖 Practice Mode</button>
+      </div>
+    </div>
+
+    <div id="study-notes-list"></div>
+    <footer class="app-footer" id="study-footer-text"></footer>
+  </div>
+
+  <!-- QUESTION PALETTE DRAWER -->
+  <div id="palette-drawer" class="drawer-backdrop hidden" onclick="if(event.target===this) closePalette()">
+    <div class="drawer-sheet">
+      <div class="drawer-header">
+        <div>
+          <strong style="font-size:16px;">Question Palette</strong>
+          <div style="font-size:12.5px; color:var(--muted);" id="palette-summary"></div>
+        </div>
+        <button class="btn btn-soft btn-sm" onclick="closePalette()">✕ Close</button>
+      </div>
+      <div class="legend-row" id="palette-legend">
+        <span><i class="legend-dot" style="background:var(--ok);"></i>Answered</span>
+        <span><i class="legend-dot" style="background:#f8fafc; border:1.5px solid #cbd5e1;"></i>Unanswered</span>
+        <span><i class="legend-dot" style="background:var(--review);"></i>Marked for Review</span>
+      </div>
+      <div class="palette-grid" id="palette-grid"></div>
+      <button class="btn btn-danger btn-block" id="btn-palette-finish" onclick="closePalette(); onFinishClick();">
+        🏁 Submit Exam
+      </button>
+    </div>
+  </div>
+
+  <!-- SUBMIT CONFIRMATION MODAL -->
+  <div id="submit-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeSubmitModal()">
+    <div class="modal-box">
+      <h3 style="margin:0 0 8px 0; font-size:17px;" id="submit-modal-title">Submit Exam Now?</h3>
+      <p style="margin:0 0 14px 0; font-size:13.5px; color:var(--muted);" id="submit-modal-summary"></p>
+      <div style="display:flex; gap:8px;">
+        <button class="btn btn-outline" style="flex:1;" onclick="closeSubmitModal()">Continue</button>
+        <button class="btn btn-danger" style="flex:1;" onclick="finalizeAttempt(false)">✅ Confirm Submit</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- RETEST MODE PICKER MODAL (EXAM vs PRACTICE FOR FULL OR WRONG-ONLY RETEST) -->
+  <div id="retest-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeRetestModal()">
+    <div class="modal-box">
+      <h3 style="margin:0 0 6px 0; font-size:17px;" id="retest-modal-title">Choose Retest Mode</h3>
+      <p style="margin:0 0 14px 0; font-size:13.2px; color:var(--muted);" id="retest-modal-desc"></p>
+      <div style="display:flex; flex-direction:column; gap:8px;">
+        <button class="btn btn-primary btn-block" onclick="launchChosenRetest('exam')">📝 Start in Exam Mode (Timed)</button>
+        <button class="btn btn-success btn-block" onclick="launchChosenRetest('practice')">📖 Start in Practice Mode (Instant Exp)</button>
+        <button class="btn btn-soft btn-block" onclick="closeRetestModal()">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const QUIZ_DATA = __QUIZ_PAYLOAD_JSON__;
+      const OPTION_LABELS = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
+
+      // Android content:// safe storage with in-memory fallback
+      const memStore = {};
+      const SafeStore = {
+        get: function (key) {
+          try {
+            return window.localStorage.getItem(key);
+          } catch (e) {
+            return Object.prototype.hasOwnProperty.call(memStore, key) ? memStore[key] : null;
           }
-        } catch (e) {}
-        return Object.prototype.hasOwnProperty.call(memoryStore, key) ? memoryStore[key] : null;
-      },
-      set: function (key, val) {
-        memoryStore[key] = String(val);
-        try {
-          if (window.localStorage) {
+        },
+        set: function (key, val) {
+          memStore[key] = String(val);
+          try {
             window.localStorage.setItem(key, String(val));
-          }
-        } catch (e) {}
-      }
-    };
-  })();
-
-  var STORAGE_KEY = "cbt_quiz_best_" + (QUIZ_DATA.quizId || "default");
-
-  var state = {
-    screen: "home",            /* home | quiz | result | study */
-    mode: "exam",              /* exam | practice */
-    allQuestions: QUIZ_DATA.questions || [],
-    activeQuestions: QUIZ_DATA.questions || [],
-    isSubsetRetest: false,
-    currentIndex: 0,
-    answers: {},               /* index -> optionIndex */
-    marked: {},                /* index -> true */
-    paletteOpen: false,
-    timerTotalSec: 0,
-    timerLeftSec: 0,
-    timerId: null,
-    startedAtMs: 0,
-    elapsedSec: 0,
-    autoSubmitted: false,
-    reviewFilter: "all",       /* all | wrong | skipped */
-    lastWrongSkipped: [],
-    lastResultSummary: null,
-    studyShowAnswers: true,
-    studyReturnScreen: "home"
-  };
-
-  function escapeHtml(str) {
-    if (str === null || str === undefined) return "";
-    return String(str)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  }
-
-  function formatMultiline(str) {
-    return escapeHtml(str).replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n/g, "<br>");
-  }
-
-  function formatDuration(sec) {
-    var s = Math.max(0, Math.floor(sec || 0));
-    var hrs = Math.floor(s / 3600);
-    var mins = Math.floor((s % 3600) / 60);
-    var rem = s % 60;
-    var mm = (mins < 10 ? "0" : "") + mins;
-    var ss = (rem < 10 ? "0" : "") + rem;
-    if (hrs > 0) {
-      return (hrs < 10 ? "0" : "") + hrs + ":" + mm + ":" + ss;
-    }
-    return mm + ":" + ss;
-  }
-
-  function formatScoreNum(val) {
-    var num = Number(val || 0);
-    if (Math.abs(num - Math.round(num)) < 0.0001) {
-      return String(Math.round(num));
-    }
-    return num.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
-  }
-
-  function getOptionLabel(idx) {
-    return idx >= 0 && idx < OPTION_LABELS.length ? OPTION_LABELS[idx] : String(idx + 1);
-  }
-
-  function buildExplanationHtml(q) {
-    var parts = [];
-    if (q.explanation_en) {
-      parts.push(formatMultiline(q.explanation_en));
-    }
-    if (q.explanation_hi && q.explanation_hi !== q.explanation_en) {
-      parts.push(formatMultiline(q.explanation_hi));
-    }
-    if (parts.length === 0 && q.explanation) {
-      parts.push(formatMultiline(q.explanation));
-    }
-    if (parts.length === 0) {
-      return "Review the core concept behind the correct option above.";
-    }
-    return parts.join('<div class="exp-sep"></div>');
-  }
-
-  function stopTimer() {
-    if (state.timerId !== null) {
-      clearInterval(state.timerId);
-      state.timerId = null;
-    }
-  }
-
-  function renderBrandMeta() {
-    var el = document.getElementById("brandMetaChips");
-    if (!el) return;
-    var chips = [];
-    if (QUIZ_DATA.quizId) {
-      chips.push('<span class="meta-chip">ID: ' + escapeHtml(QUIZ_DATA.quizId) + "</span>");
-    }
-    if (QUIZ_DATA.subject) {
-      chips.push('<span class="meta-chip">Subject: ' + escapeHtml(QUIZ_DATA.subject) + "</span>");
-    }
-    if (QUIZ_DATA.topic) {
-      chips.push('<span class="meta-chip">Topic: ' + escapeHtml(QUIZ_DATA.topic) + "</span>");
-    }
-    chips.push('<span class="meta-chip">Questions: ' + state.allQuestions.length + "</span>");
-    if (QUIZ_DATA.negativeMarking > 0) {
-      chips.push(
-        '<span class="meta-chip meta-chip-neg">Negative: -' +
-          formatScoreNum(QUIZ_DATA.negativeMarking) +
-          "</span>"
-      );
-    } else {
-      chips.push('<span class="meta-chip meta-chip-ok">No Negative Marking</span>');
-    }
-    el.innerHTML = chips.join("");
-  }
-
-  function closeModal() {
-    var bd = document.getElementById("modalBackdrop");
-    if (bd) bd.className = "modal-backdrop";
-  }
-
-  function openModal(htmlContent) {
-    var bd = document.getElementById("modalBackdrop");
-    var box = document.getElementById("modalBox");
-    if (!bd || !box) return;
-    box.innerHTML = htmlContent;
-    bd.className = "modal-backdrop open";
-  }
-
-  function loadBestSummary() {
-    var raw = safeStorage.get(STORAGE_KEY);
-    if (!raw) return null;
-    try {
-      return JSON.parse(raw);
-    } catch (e) {
-      return null;
-    }
-  }
-
-  function saveBestSummary(summary) {
-    if (state.isSubsetRetest) return;
-    var prev = loadBestSummary();
-    var attempts = prev && prev.attempts ? prev.attempts + 1 : 1;
-    var bestScore = prev && typeof prev.bestScore === "number" ? Math.max(prev.bestScore, summary.score) : summary.score;
-    var bestAcc = prev && typeof prev.bestAccuracy === "number" ? Math.max(prev.bestAccuracy, summary.accuracy) : summary.accuracy;
-    var payload = {
-      attempts: attempts,
-      bestScore: bestScore,
-      maxScore: summary.maxScore,
-      bestAccuracy: bestAcc
-    };
-    try {
-      safeStorage.set(STORAGE_KEY, JSON.stringify(payload));
-    } catch (e) {}
-  }
-
-  /* =========================================================================
-   * SESSION LAUNCHERS & SCORING ENGINE
-   * ========================================================================= */
-
-  function startQuizSession(mode, questionsList, isSubset) {
-    stopTimer();
-    closeModal();
-    state.mode = mode;
-    state.activeQuestions = questionsList.slice();
-    state.isSubsetRetest = !!isSubset;
-    state.currentIndex = 0;
-    state.answers = {};
-    state.marked = {};
-    state.paletteOpen = false;
-    state.autoSubmitted = false;
-    state.reviewFilter = "all";
-    state.startedAtMs = Date.now();
-    state.elapsedSec = 0;
-    state.timerTotalSec = state.activeQuestions.length * (QUIZ_DATA.timerPerQuestion || 30);
-    state.timerLeftSec = state.timerTotalSec;
-    state.screen = "quiz";
-
-    if (mode === "exam") {
-      state.timerId = setInterval(function () {
-        state.timerLeftSec -= 1;
-        updateTimerDom();
-        if (state.timerLeftSec <= 0) {
-          state.timerLeftSec = 0;
-          finishQuiz(true);
-        }
-      }, 1000);
-    }
-
-    render();
-    window.scrollTo(0, 0);
-  }
-
-  function updateTimerDom() {
-    var el = document.getElementById("examTimerPill");
-    if (!el) return;
-    el.textContent = "⏱ " + formatDuration(state.timerLeftSec);
-    var cls = "timer-pill";
-    if (state.timerLeftSec <= 60) {
-      cls += " timer-danger";
-    } else if (state.timerTotalSec > 0 && state.timerLeftSec <= state.timerTotalSec * 0.2) {
-      cls += " timer-warn";
-    }
-    el.className = cls;
-  }
-
-  function computeResultSummary() {
-    var total = state.activeQuestions.length;
-    var correct = 0;
-    var wrong = 0;
-    var skipped = 0;
-    var wrongSkippedList = [];
-
-    for (var i = 0; i < total; i++) {
-      var q = state.activeQuestions[i];
-      var hasAns = Object.prototype.hasOwnProperty.call(state.answers, i);
-      if (!hasAns) {
-        skipped += 1;
-        wrongSkippedList.push(q);
-      } else if (state.answers[i] === q.correct_index) {
-        correct += 1;
-      } else {
-        wrong += 1;
-        wrongSkippedList.push(q);
-      }
-    }
-
-    var posMark = QUIZ_DATA.marksPerQuestion || 1;
-    var negMark = QUIZ_DATA.negativeMarking || 0;
-    var score = correct * posMark - wrong * negMark;
-    var maxScore = total * posMark;
-    var attempted = correct + wrong;
-    var accuracy = attempted > 0 ? (correct / attempted) * 100 : 0;
-
-    return {
-      total: total,
-      correct: correct,
-      wrong: wrong,
-      skipped: skipped,
-      attempted: attempted,
-      score: score,
-      maxScore: maxScore,
-      accuracy: accuracy,
-      wrongSkippedList: wrongSkippedList
-    };
-  }
-
-  function finishQuiz(wasAutoSubmit) {
-    stopTimer();
-    closeModal();
-    state.autoSubmitted = !!wasAutoSubmit;
-    if (state.mode === "exam" && wasAutoSubmit) {
-      state.elapsedSec = state.timerTotalSec;
-    } else {
-      state.elapsedSec = Math.max(1, Math.round((Date.now() - state.startedAtMs) / 1000));
-    }
-
-    var summary = computeResultSummary();
-    state.lastResultSummary = summary;
-    state.lastWrongSkipped = summary.wrongSkippedList;
-    state.reviewFilter = "all";
-    state.screen = "result";
-
-    saveBestSummary(summary);
-    render();
-    window.scrollTo(0, 0);
-  }
-
-  function openSubmitConfirmModal() {
-    var total = state.activeQuestions.length;
-    var answered = 0;
-    var markedCount = 0;
-    for (var i = 0; i < total; i++) {
-      if (Object.prototype.hasOwnProperty.call(state.answers, i)) answered += 1;
-      if (state.marked[i]) markedCount += 1;
-    }
-    var unanswered = total - answered;
-    var titleText = state.mode === "exam" ? "Submit Exam Now?" : "Finish Practice Session?";
-    var bodyText =
-      state.mode === "exam"
-        ? "Once submitted, your score, negative marking, and detailed solutions will be displayed."
-        : "View your complete scorecard, accuracy breakdown, and retest wrong or skipped questions.";
-
-    var htmlStr =
-      '<h3 class="modal-title">' + escapeHtml(titleText) + "</h3>" +
-      '<div class="modal-body">' + escapeHtml(bodyText) + "</div>" +
-      '<div class="modal-stats">' +
-        '<div class="modal-stat-item"><span class="modal-stat-num" style="color:var(--answer-color);">' + answered + "</span>Answered</div>" +
-        '<div class="modal-stat-item"><span class="modal-stat-num" style="color:var(--warn);">' + unanswered + "</span>Skipped</div>" +
-        '<div class="modal-stat-item"><span class="modal-stat-num" style="color:var(--review-color);">' + markedCount + "</span>Marked</div>" +
-      "</div>" +
-      '<div class="modal-actions-row">' +
-        '<button type="button" class="btn btn-outline" id="btnCancelModal">Cancel</button>' +
-        '<button type="button" class="btn btn-primary" id="btnConfirmSubmit">Confirm Submit</button>' +
-      "</div>";
-
-    openModal(htmlStr);
-    var cancelBtn = document.getElementById("btnCancelModal");
-    var confirmBtn = document.getElementById("btnConfirmSubmit");
-    if (cancelBtn) cancelBtn.onclick = closeModal;
-    if (confirmBtn) confirmBtn.onclick = function () { finishQuiz(false); };
-  }
-
-  function openRetestModeModal(scope) {
-    var isSubset = scope === "wrong_skipped";
-    var list = isSubset ? state.lastWrongSkipped : state.allQuestions;
-    if (!list || list.length === 0) return;
-
-    var examDur = formatDuration(list.length * (QUIZ_DATA.timerPerQuestion || 30));
-    var heading = isSubset
-      ? "🎯 Retest Wrong & Skipped (" + list.length + " Qs)"
-      : "🔄 Retest Full Quiz (" + list.length + " Qs)";
-    var subText = isSubset
-      ? "Choose how you want to re-attempt ONLY the questions you got wrong or skipped:"
-      : "All answers and timer will be reset. Choose your mode to start fresh:";
-
-    var htmlStr =
-      '<h3 class="modal-title">' + escapeHtml(heading) + "</h3>" +
-      '<div class="modal-body">' + escapeHtml(subText) + "</div>" +
-      '<div class="modal-actions">' +
-        '<button type="button" class="btn btn-primary btn-block" id="btnLaunchExamRetest">📝 Start in Exam Mode (' + examDur + ")</button>" +
-        '<button type="button" class="btn btn-success btn-block" id="btnLaunchPracticeRetest">📖 Start in Practice Mode (Instant Feedback)</button>' +
-        '<button type="button" class="btn btn-outline btn-block" id="btnCancelRetest">Cancel</button>' +
-      "</div>";
-
-    openModal(htmlStr);
-    var bExam = document.getElementById("btnLaunchExamRetest");
-    var bPrac = document.getElementById("btnLaunchPracticeRetest");
-    var bCan = document.getElementById("btnCancelRetest");
-    if (bExam) bExam.onclick = function () { startQuizSession("exam", list, isSubset); };
-    if (bPrac) bPrac.onclick = function () { startQuizSession("practice", list, isSubset); };
-    if (bCan) bCan.onclick = closeModal;
-  }
-
-  /* =========================================================================
-   * RENDERERS: HOME, QUIZ (EXAM & PRACTICE), RESULT, STUDY VIEW
-   * ========================================================================= */
-
-  function renderHome() {
-    var root = document.getElementById("appRoot");
-    var totalQ = state.allQuestions.length;
-    var totalExamDur = formatDuration(totalQ * (QUIZ_DATA.timerPerQuestion || 30));
-    var negText = QUIZ_DATA.negativeMarking > 0 ? "-" + formatScoreNum(QUIZ_DATA.negativeMarking) + " per wrong" : "No negative marking";
-    var best = loadBestSummary();
-
-    var bestBanner = "";
-    if (best && best.attempts > 0) {
-      bestBanner =
-        '<div class="saved-best-bar">' +
-        "🏅 Previous Best: " + formatScoreNum(best.bestScore) + " / " + formatScoreNum(best.maxScore) +
-        " &bull; Accuracy: " + Number(best.bestAccuracy || 0).toFixed(1) + "%" +
-        " &bull; Attempts: " + best.attempts +
-        "</div>";
-    }
-
-    root.innerHTML =
-      '<div class="card">' +
-        bestBanner +
-        '<div class="home-heading">Choose Your Interactive Quiz Mode</div>' +
-        '<div class="mode-grid">' +
-          '<button type="button" class="mode-card mode-card-exam" id="btnStartExam">' +
-            '<div class="mode-title">📝 Exam Mode</div>' +
-            '<div class="mode-desc">Real CBT exam environment with live countdown timer, question palette, mark for review, and scorecard after final submit.</div>' +
-            '<div class="mode-pill-row">' +
-              '<span class="mode-pill">⏱ ' + totalExamDur + "</span>" +
-              '<span class="mode-pill">' + escapeHtml(negText) + "</span>" +
-              '<span class="mode-pill">Answers hidden till submit</span>' +
-            "</div>" +
-          "</button>" +
-
-          '<button type="button" class="mode-card mode-card-practice" id="btnStartPractice">' +
-            '<div class="mode-title">📖 Practice Mode</div>' +
-            '<div class="mode-desc">Learn as you solve! Instant Green ✅ / Red ❌ feedback with detailed explanation right below each question.</div>' +
-            '<div class="mode-pill-row">' +
-              '<span class="mode-pill">⚡ Instant Feedback</span>' +
-              '<span class="mode-pill">Live Accuracy Tracker</span>' +
-              '<span class="mode-pill">No Time Pressure</span>' +
-            "</div>" +
-          "</button>" +
-
-          '<button type="button" class="mode-card mode-card-study" id="btnOpenStudy">' +
-            '<div class="mode-title">📚 Quick Study / Notes View</div>' +
-            '<div class="mode-desc">Browse all ' + totalQ + " questions, highlighted correct answers, and detailed explanations together on one scrollable screen.</div>" +
-            '<div class="mode-pill-row">' +
-              '<span class="mode-pill">All ' + totalQ + " Questions</span>" +
-              '<span class="mode-pill">Show / Hide Answers Toggle</span>' +
-            "</div>" +
-          "</button>" +
-        "</div>" +
-      "</div>";
-
-    document.getElementById("btnStartExam").onclick = function () {
-      startQuizSession("exam", state.allQuestions, false);
-    };
-    document.getElementById("btnStartPractice").onclick = function () {
-      startQuizSession("practice", state.allQuestions, false);
-    };
-    document.getElementById("btnOpenStudy").onclick = function () {
-      state.studyReturnScreen = "home";
-      state.screen = "study";
-      render();
-      window.scrollTo(0, 0);
-    };
-  }
-
-  function renderQuiz() {
-    var root = document.getElementById("appRoot");
-    var total = state.activeQuestions.length;
-    var idx = state.currentIndex;
-    var q = state.activeQuestions[idx];
-    var hasAns = Object.prototype.hasOwnProperty.call(state.answers, idx);
-    var selectedOpt = hasAns ? state.answers[idx] : -1;
-    var isMarked = !!state.marked[idx];
-    var isExam = state.mode === "exam";
-
-    /* Compute live stats */
-    var answeredCount = 0;
-    var pracCorrect = 0;
-    var pracWrong = 0;
-    for (var k = 0; k < total; k++) {
-      if (Object.prototype.hasOwnProperty.call(state.answers, k)) {
-        answeredCount += 1;
-        if (state.answers[k] === state.activeQuestions[k].correct_index) {
-          pracCorrect += 1;
-        } else {
-          pracWrong += 1;
-        }
-      }
-    }
-    var pracLeft = total - answeredCount;
-    var pct = total > 0 ? Math.round((answeredCount / total) * 100) : 0;
-
-    /* Top Bar HTML */
-    var modePill =
-      '<span class="mode-badge">' + (isExam ? "📝 Exam Mode" : "📖 Practice Mode") + "</span>" +
-      (state.isSubsetRetest ? '<span class="subset-badge">🎯 Retest Wrong &amp; Skipped</span>' : "");
-
-    var rightStatusHtml = "";
-    if (isExam) {
-      rightStatusHtml = '<span class="timer-pill" id="examTimerPill">⏱ ' + formatDuration(state.timerLeftSec) + "</span>";
-    } else {
-      rightStatusHtml =
-        '<div class="practice-live-stats">' +
-          '<span class="pstat-ok">✅ ' + pracCorrect + "</span>" +
-          '<span class="pstat-wrong">❌ ' + pracWrong + "</span>" +
-          '<span class="pstat-left">⏭ ' + pracLeft + "</span>" +
-        "</div>";
-    }
-
-    var topbarHtml =
-      '<div class="quiz-topbar">' +
-        '<div class="topbar-row">' +
-          "<div>" + modePill + "</div>" +
-          "<div>" + rightStatusHtml + "</div>" +
-        "</div>" +
-        '<div class="topbar-row" style="margin-top:8px;">' +
-          '<span style="font-size:12.5px;font-weight:800;color:var(--text-muted);">Question ' + (idx + 1) + " of " + total + " (" + answeredCount + " answered)</span>" +
-          '<div style="display:flex;gap:6px;">' +
-            '<button type="button" class="btn btn-soft btn-sm" id="btnTogglePalette">' +
-              (state.paletteOpen ? "▲ Hide Palette" : "🔢 Palette") +
-            "</button>" +
-            '<button type="button" class="btn btn-danger btn-sm" id="btnTopSubmit">' +
-              (isExam ? "Submit" : "Finish") +
-            "</button>" +
-          "</div>" +
-        "</div>" +
-        '<div class="progress-track"><div class="progress-fill" style="width:' + pct + '%;"></div></div>' +
-      "</div>";
-
-    /* Question Palette HTML */
-    var paletteHtml = "";
-    if (state.paletteOpen) {
-      var legendHtml = isExam
-        ? '<span><i class="legend-dot" style="background:var(--answer-color);"></i>Answered</span>' +
-          '<span><i class="legend-dot" style="background:var(--review-color);"></i>Marked</span>' +
-          '<span><i class="legend-dot" style="background:#CBD5E1;"></i>Unanswered</span>'
-        : '<span><i class="legend-dot" style="background:var(--answer-color);"></i>Correct</span>' +
-          '<span><i class="legend-dot" style="background:var(--danger);"></i>Wrong</span>' +
-          '<span><i class="legend-dot" style="background:#CBD5E1;"></i>Skipped</span>';
-
-      var palButtons = [];
-      for (var p = 0; p < total; p++) {
-        var cls = "pal-btn";
-        var pHasAns = Object.prototype.hasOwnProperty.call(state.answers, p);
-        if (isExam) {
-          if (pHasAns && state.marked[p]) cls += " pal-answered-marked";
-          else if (state.marked[p]) cls += " pal-marked";
-          else if (pHasAns) cls += " pal-answered";
-        } else {
-          if (pHasAns) {
-            cls += state.answers[p] === state.activeQuestions[p].correct_index ? " pal-answered" : " pal-wrong";
-          }
-        }
-        if (p === idx) cls += " pal-current";
-        palButtons.push('<button type="button" class="' + cls + '" data-qidx="' + p + '">' + (p + 1) + "</button>");
-      }
-
-      paletteHtml =
-        '<div class="palette-panel">' +
-          '<div class="palette-legend">' + legendHtml + "</div>" +
-          '<div class="palette-grid">' + palButtons.join("") + "</div>" +
-        "</div>";
-    }
-
-    /* Options HTML */
-    var optsHtml = [];
-    for (var oi = 0; oi < q.options.length; oi++) {
-      var oCls = "opt-btn";
-      var oTag = "";
-      var disabledAttr = "";
-
-      if (isExam) {
-        if (selectedOpt === oi) {
-          oCls += " opt-selected";
-        }
-      } else {
-        if (hasAns) {
-          disabledAttr = " disabled";
-          if (oi === q.correct_index) {
-            oCls += " opt-correct";
-            oTag = '<span class="opt-tag">✅ Correct</span>';
-          } else if (oi === selectedOpt) {
-            oCls += " opt-wrong";
-            oTag = '<span class="opt-tag">❌ Wrong</span>';
-          }
-        }
-      }
-
-      optsHtml.push(
-        '<button type="button" class="' + oCls + '" data-opt="' + oi + '"' + disabledAttr + ">" +
-          '<span class="opt-letter">' + getOptionLabel(oi) + "</span>" +
-          '<span class="opt-text">' + formatMultiline(q.options[oi]) + "</span>" +
-          oTag +
-        "</button>"
-      );
-    }
-
-    /* Instant Explanation in Practice Mode */
-    var practiceFeedbackHtml = "";
-    if (!isExam && hasAns) {
-      var isRight = selectedOpt === q.correct_index;
-      practiceFeedbackHtml =
-        '<div class="ans-banner" style="' +
-          (isRight ? "" : "background:#FEF2F2;border-color:var(--danger);color:#991B1B;") +
-        '">' +
-          (isRight
-            ? "✅ Correct! Answer: (" + getOptionLabel(q.correct_index) + ")"
-            : "❌ Wrong! Correct Answer: (" + getOptionLabel(q.correct_index) + ") " + formatMultiline(q.options[q.correct_index])) +
-        "</div>" +
-        '<div class="exp-box">' +
-          '<div class="exp-head">Detailed Explanation</div>' +
-          '<div class="exp-body">' + buildExplanationHtml(q) + "</div>" +
-        "</div>";
-    }
-
-    /* Question Card HTML */
-    var origTag = state.isSubsetRetest && q.origNum ? '<span class="q-orig-tag">(Original Q.' + q.origNum + ")</span>" : "";
-    var reviewPill = isExam && isMarked ? '<span class="status-pill" style="background:var(--review-bg);color:var(--review-color);">★ Marked for Review</span>' : "";
-
-    var qCardHtml =
-      '<div class="q-card">' +
-        '<div class="q-meta-row">' +
-          '<div><span class="q-badge">Q.' + (idx + 1) + "</span>" + origTag + "</div>" +
-          reviewPill +
-        "</div>" +
-        '<div class="q-stem">' + formatMultiline(q.question) + "</div>" +
-        '<div class="options-list">' + optsHtml.join("") + "</div>" +
-        practiceFeedbackHtml +
-      "</div>";
-
-    /* Bottom Action Controls */
-    var controlsHtml = "";
-    if (isExam) {
-      controlsHtml =
-        '<div class="nav-bar">' +
-          '<button type="button" class="btn btn-outline" id="btnPrev"' + (idx === 0 ? " disabled" : "") + ">← Previous</button>" +
-          '<button type="button" class="btn btn-accent" id="btnNext">' + (idx === total - 1 ? "Submit Exam ✓" : "Next →") + "</button>" +
-        "</div>" +
-        '<div class="nav-bar-3">' +
-          '<button type="button" class="btn btn-soft btn-sm" id="btnClearResp"' + (!hasAns ? " disabled" : "") + ">🧹 Clear Response</button>" +
-          '<button type="button" class="btn btn-review btn-sm' + (isMarked ? " active" : "") + '" id="btnMarkReview">' +
-            (isMarked ? "★ Unmark Review" : "☆ Mark for Review") +
-          "</button>" +
-        "</div>" +
-        '<button type="button" class="btn btn-primary btn-block" id="btnBottomSubmit">✅ Final Submit Exam</button>';
-    } else {
-      controlsHtml =
-        '<div class="nav-bar">' +
-          '<button type="button" class="btn btn-outline" id="btnPrev"' + (idx === 0 ? " disabled" : "") + ">← Previous</button>" +
-          '<button type="button" class="btn btn-accent" id="btnNext">' + (idx === total - 1 ? "View Result ✓" : "Next →") + "</button>" +
-        "</div>" +
-        '<button type="button" class="btn btn-primary btn-block" id="btnBottomSubmit">📊 Finish &amp; View Result</button>';
-    }
-
-    root.innerHTML = topbarHtml + paletteHtml + qCardHtml + controlsHtml;
-
-    if (isExam) updateTimerDom();
-
-    /* Bind Events */
-    document.getElementById("btnTogglePalette").onclick = function () {
-      state.paletteOpen = !state.paletteOpen;
-      render();
-    };
-    document.getElementById("btnTopSubmit").onclick = openSubmitConfirmModal;
-    document.getElementById("btnBottomSubmit").onclick = openSubmitConfirmModal;
-
-    var palBtns = root.querySelectorAll(".pal-btn");
-    for (var i = 0; i < palBtns.length; i++) {
-      palBtns[i].onclick = function () {
-        var target = parseInt(this.getAttribute("data-qidx"), 10);
-        if (!isNaN(target) && target >= 0 && target < total) {
-          state.currentIndex = target;
-          state.paletteOpen = false;
-          render();
-          window.scrollTo(0, 0);
+          } catch (e) {}
         }
       };
-    }
 
-    var optBtns = root.querySelectorAll(".opt-btn");
-    for (var j = 0; j < optBtns.length; j++) {
-      optBtns[j].onclick = function () {
-        var optIdx = parseInt(this.getAttribute("data-opt"), 10);
-        if (isNaN(optIdx)) return;
-        if (!isExam && Object.prototype.hasOwnProperty.call(state.answers, idx)) {
+      const STORAGE_KEY_WRONG = "cbt_offline_wrong_" + String(QUIZ_DATA.quiz_id || "quiz");
+
+      const state = {
+        mode: "exam",            // "exam" | "practice"
+        isWrongRetest: false,
+        activeQuestions: [],
+        currentIndex: 0,
+        answers: {},             // index -> selected option int
+        markedReview: {},        // index -> true
+        timerHandle: null,
+        remainingSec: 0,
+        startedAtMs: 0,
+        lastWrongIds: [],        // array of question .id strings from latest finished attempt
+        lastResult: null,
+        reviewFilter: "all",
+        studyReturnView: "home",
+        studyShowAnswers: true,
+        pendingRetestWrongOnly: false
+      };
+
+      // =======================================================================
+      // HELPERS
+      // =======================================================================
+
+      function escapeHtml(str) {
+        return String(str == null ? "" : str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      let toastTimer = null;
+      function showToast(msg, ms) {
+        const el = document.getElementById("toast");
+        el.textContent = msg;
+        el.classList.remove("hidden");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { el.classList.add("hidden"); }, ms || 2400);
+      }
+
+      function formatClock(totalSeconds) {
+        const s = Math.max(0, Math.floor(totalSeconds));
+        const hrs = Math.floor(s / 3600);
+        const mins = Math.floor((s % 3600) / 60);
+        const secs = s % 60;
+        const pad = function (n) { return String(n).padStart(2, "0"); };
+        return hrs > 0 ? (pad(hrs) + ":" + pad(mins) + ":" + pad(secs)) : (pad(mins) + ":" + pad(secs));
+      }
+
+      function showView(viewId) {
+        ["view-home", "view-cbt", "view-result", "view-study"].forEach(function (id) {
+          document.getElementById(id).classList.toggle("hidden", id !== viewId);
+        });
+        try { window.scrollTo(0, 0); } catch (e) {}
+      }
+
+      function formatStructuredQuestionHtml(rawQuestion) {
+        const text = String(rawQuestion || "").trim();
+        const lines = text.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
+        if (lines.length <= 1) {
+          return '<div class="q-line">' + escapeHtml(text) + "</div>";
+        }
+
+        const out = [];
+        let matchRows = [];
+        const flushMatch = function () {
+          if (!matchRows.length) return;
+          const rowsHtml = matchRows.map(function (pair) {
+            return "<tr><td>" + escapeHtml(pair[0]) + "</td><td>" + escapeHtml(pair[1]) + "</td></tr>";
+          }).join("");
+          out.push('<table class="q-match-table"><tbody>' + rowsHtml + "</tbody></table>");
+          matchRows = [];
+        };
+
+        const arRe = /^(?:assertion|reason|कथन|कारण)\s*(?:\([ARar]\))?\s*[:\-–]/i;
+        const stmtRe = /^(?:\d+[\.\)]|[IVXivx]+[\.\)]|statement\s*\d+|कथन\s*\d+)\s+/i;
+        const matchRe = /^([A-Ea-e1-5][\.\)]\s*.+?)\s*(?:—|–|--|\||->)\s*([1-5A-Ea-e][\.\)]\s*.+)$/;
+
+        lines.forEach(function (line) {
+          const m = line.match(matchRe);
+          if (m) {
+            matchRows.push([m[1].trim(), m[2].trim()]);
+            return;
+          }
+          flushMatch();
+          if (arRe.test(line)) {
+            out.push('<div class="q-ar-box">' + escapeHtml(line) + "</div>");
+          } else if (stmtRe.test(line)) {
+            out.push('<div class="q-stmt-item">' + escapeHtml(line) + "</div>");
+          } else {
+            out.push('<div class="q-line">' + escapeHtml(line) + "</div>");
+          }
+        });
+        flushMatch();
+        return out.join("");
+      }
+
+      function loadSavedWrongIds() {
+        const raw = SafeStore.get(STORAGE_KEY_WRONG);
+        if (!raw) return;
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            const validIds = {};
+            QUIZ_DATA.questions.forEach(function (q) { validIds[q.id] = true; });
+            state.lastWrongIds = parsed.filter(function (id) { return validIds[id]; });
+          }
+        } catch (e) {}
+      }
+
+      function persistWrongIds(ids) {
+        state.lastWrongIds = ids.slice();
+        try {
+          SafeStore.set(STORAGE_KEY_WRONG, JSON.stringify(state.lastWrongIds));
+        } catch (e) {}
+      }
+
+      // =======================================================================
+      // HOME SCREEN INITIALIZATION
+      // =======================================================================
+
+      function initHome() {
+        loadSavedWrongIds();
+
+        const b = QUIZ_DATA.branding || {};
+        document.getElementById("home-header-text").textContent = b.header || "COMPETITIVE EXAM TEST SERIES";
+        document.getElementById("home-title-text").textContent = b.title || QUIZ_DATA.title || "Mock Test";
+
+        const leftSlot = document.getElementById("home-left-logo");
+        const rightSlot = document.getElementById("home-right-logo");
+        if (b.left_logo) {
+          leftSlot.innerHTML = '<img class="brand-logo" src="' + escapeHtml(b.left_logo) + '" alt="Logo" />';
+        }
+        if (b.right_logo) {
+          rightSlot.innerHTML = '<img class="brand-logo" src="' + escapeHtml(b.right_logo) + '" alt="Logo" />';
+        }
+
+        const totalQ = QUIZ_DATA.questions.length;
+        const perQ = Math.max(5, Number(QUIZ_DATA.timer || 30));
+        const totalClock = formatClock(perQ * totalQ);
+        const neg = Number(QUIZ_DATA.negative_marking || 0);
+
+        const pills = [
+          '<span class="pill accent">🆔 ' + escapeHtml(QUIZ_DATA.quiz_id) + "</span>",
+          '<span class="pill">📚 ' + escapeHtml(QUIZ_DATA.subject) + "</span>",
+          '<span class="pill">🏷 ' + escapeHtml(QUIZ_DATA.topic) + "</span>",
+          '<span class="pill">❓ ' + totalQ + " Questions</span>",
+          '<span class="pill">⏱ ' + perQ + "s/Q (" + totalClock + ")</span>",
+          '<span class="pill ' + (neg > 0 ? "warn" : "ok") + '">➖ ' + (neg > 0 ? ("-" + neg + " Negative") : "No Negative") + "</span>"
+        ];
+        document.getElementById("home-meta-pills").innerHTML = pills.join("");
+        document.getElementById("home-exam-timer-pill").textContent = "⏱ " + totalClock;
+
+        const footerText = b.footer || "Generated via Telegram CBT Quiz Bot";
+        document.getElementById("home-footer-text").textContent = footerText;
+        document.getElementById("res-footer-text").textContent = footerText;
+        document.getElementById("study-footer-text").textContent = footerText;
+
+        refreshHomePrevWrongButton();
+        showView("view-home");
+      }
+
+      function refreshHomePrevWrongButton() {
+        const btn = document.getElementById("btn-home-prev-wrong");
+        const pill = document.getElementById("home-prev-wrong-pill");
+        if (state.lastWrongIds.length > 0) {
+          pill.textContent = state.lastWrongIds.length + " Qs";
+          btn.classList.remove("hidden");
+        } else {
+          btn.classList.add("hidden");
+        }
+      }
+
+      window.goHome = function () {
+        stopTimer();
+        refreshHomePrevWrongButton();
+        showView("view-home");
+      };
+
+      window.confirmExitToHome = function () {
+        stopTimer();
+        refreshHomePrevWrongButton();
+        showView("view-home");
+      };
+
+      // =======================================================================
+      // START QUIZ / RETEST LAUNCHER
+      // =======================================================================
+
+      window.startQuiz = function (mode, wrongOnly) {
+        stopTimer();
+        let pool = QUIZ_DATA.questions.slice();
+        if (wrongOnly) {
+          const wrongMap = {};
+          state.lastWrongIds.forEach(function (id) { wrongMap[id] = true; });
+          pool = QUIZ_DATA.questions.filter(function (q) { return wrongMap[q.id]; });
+          if (!pool.length) {
+            showToast("🎉 0 wrong/skipped questions left to retest!", 2800);
+            return;
+          }
+        }
+        if (!pool.length) {
+          showToast("No questions available in this quiz.", 2500);
+          return;
+        }
+
+        state.mode = mode === "practice" ? "practice" : "exam";
+        state.isWrongRetest = Boolean(wrongOnly);
+        state.activeQuestions = pool;
+        state.currentIndex = 0;
+        state.answers = {};
+        state.markedReview = {};
+        state.startedAtMs = Date.now();
+
+        const perQ = Math.max(5, Number(QUIZ_DATA.timer || 30));
+        state.remainingSec = perQ * pool.length;
+
+        const timerEl = document.getElementById("cbt-timer");
+        timerEl.classList.remove("urgent");
+
+        const topFinishBtn = document.getElementById("btn-top-finish");
+        const palFinishBtn = document.getElementById("btn-palette-finish");
+        const pracBar = document.getElementById("practice-live-bar");
+        const modeBadge = document.getElementById("cbt-mode-badge");
+
+        if (state.mode === "exam") {
+          timerEl.textContent = "⏱ " + formatClock(state.remainingSec);
+          topFinishBtn.textContent = "Submit";
+          palFinishBtn.textContent = "🏁 Submit Exam";
+          pracBar.classList.add("hidden");
+          modeBadge.textContent = state.isWrongRetest ? "🎯 Exam Retest (Wrong Only)" : "📝 Exam Mode";
+          startExamTimer();
+        } else {
+          timerEl.textContent = "📖 Practice";
+          topFinishBtn.textContent = "Finish";
+          palFinishBtn.textContent = "🏁 Finish & View Result";
+          pracBar.classList.remove("hidden");
+          modeBadge.textContent = state.isWrongRetest ? "🎯 Practice Retest (Wrong Only)" : "📖 Practice Mode";
+        }
+
+        const neg = Number(QUIZ_DATA.negative_marking || 0);
+        document.getElementById("cbt-marks-info").textContent = neg > 0 ? ("+1 / -" + neg) : "+1 / 0";
+        document.getElementById("cbt-q-subtopic").textContent = QUIZ_DATA.subject + " • " + QUIZ_DATA.topic;
+
+        showView("view-cbt");
+        renderCurrentQuestion();
+      };
+
+      function startExamTimer() {
+        stopTimer();
+        state.timerHandle = setInterval(function () {
+          if (state.mode !== "exam") return;
+          state.remainingSec = Math.max(0, state.remainingSec - 1);
+          const timerEl = document.getElementById("cbt-timer");
+          timerEl.textContent = "⏱ " + formatClock(state.remainingSec);
+          if (state.remainingSec <= 60) {
+            timerEl.classList.add("urgent");
+          }
+          if (state.remainingSec <= 0) {
+            stopTimer();
+            showToast("⏰ Time's up! Auto-submitting exam...", 2800);
+            finalizeAttempt(true);
+          }
+        }, 1000);
+      }
+
+      function stopTimer() {
+        if (state.timerHandle) {
+          clearInterval(state.timerHandle);
+          state.timerHandle = null;
+        }
+      }
+
+      // =======================================================================
+      // QUESTION RENDERING (EXAM MODE & PRACTICE MODE)
+      // =======================================================================
+
+      function updatePracticeLiveBar() {
+        if (state.mode !== "practice") return;
+        let ok = 0;
+        let err = 0;
+        state.activeQuestions.forEach(function (q, idx) {
+          if (typeof state.answers[idx] === "number") {
+            if (state.answers[idx] === q.correct_index) ok += 1;
+            else err += 1;
+          }
+        });
+        const left = state.activeQuestions.length - (ok + err);
+        document.getElementById("prac-stat-ok").textContent = "✅ Correct: " + ok;
+        document.getElementById("prac-stat-err").textContent = "❌ Wrong: " + err;
+        document.getElementById("prac-stat-rem").textContent = "⏭ Left: " + left;
+      }
+
+      function renderCurrentQuestion() {
+        const total = state.activeQuestions.length;
+        const idx = state.currentIndex;
+        const q = state.activeQuestions[idx];
+        if (!q) return;
+
+        document.getElementById("cbt-q-counter").textContent = "Q " + (idx + 1) + " / " + total;
+        document.getElementById("cbt-q-stem").innerHTML = formatStructuredQuestionHtml(q.question);
+
+        const revBtn = document.getElementById("btn-mark-review");
+        const isRev = Boolean(state.markedReview[idx]);
+        revBtn.classList.toggle("marked-review", isRev);
+        revBtn.textContent = isRev ? "🟣 Marked" : "🟣 Mark Review";
+
+        const selectedIdx = state.answers[idx];
+        const hasSelected = typeof selectedIdx === "number";
+        const isPracticeRevealed = state.mode === "practice" && hasSelected;
+
+        const optsEl = document.getElementById("cbt-options");
+        optsEl.innerHTML = q.options.map(function (optText, oi) {
+          const lbl = OPTION_LABELS[oi] || String(oi + 1);
+          let cls = "option-btn";
+          let endBadge = "";
+
+          if (isPracticeRevealed) {
+            if (oi === q.correct_index) {
+              cls += " correct";
+              endBadge = '<span class="opt-badge-end">✅</span>';
+            } else if (oi === selectedIdx) {
+              cls += " wrong";
+              endBadge = '<span class="opt-badge-end">❌</span>';
+            }
+          } else if (hasSelected && oi === selectedIdx) {
+            cls += " selected";
+          }
+
+          return (
+            '<button class="' + cls + '" onclick="selectOption(' + oi + ')">' +
+              '<span class="opt-key">' + lbl + "</span>" +
+              '<span class="opt-body">' + escapeHtml(optText).replace(/\r?\n/g, "<br>") + "</span>" +
+              endBadge +
+            "</button>"
+          );
+        }).join("");
+
+        // Clear Response button (Exam Mode only, when selected)
+        document.getElementById("clear-resp-wrap").classList.toggle("hidden", state.mode !== "exam" || !hasSelected);
+
+        // Practice Mode Instant Explanation Box
+        const expBox = document.getElementById("practice-exp-box");
+        if (isPracticeRevealed) {
+          const isOk = selectedIdx === q.correct_index;
+          const cLbl = OPTION_LABELS[q.correct_index] || String(q.correct_index + 1);
+          const expTitle = document.getElementById("practice-exp-title");
+          expTitle.textContent = isOk
+            ? ("✅ Correct! Option (" + cLbl + ") — Detailed Explanation")
+            : ("❌ Wrong! Correct Option is (" + cLbl + ") — Detailed Explanation");
+          expTitle.style.color = isOk ? "var(--ok)" : "var(--err)";
+          expBox.style.borderLeftColor = isOk ? "var(--ok)" : "var(--err)";
+          document.getElementById("practice-exp-body").innerHTML =
+            escapeHtml(q.explanation || "No detailed explanation provided.").replace(/\r?\n/g, "<br>");
+          expBox.classList.remove("hidden");
+        } else {
+          expBox.classList.add("hidden");
+        }
+
+        updatePracticeLiveBar();
+
+        // Prev / Next Nav
+        document.getElementById("btn-prev").disabled = idx === 0;
+        const nextBtn = document.getElementById("btn-next");
+        if (idx === total - 1) {
+          nextBtn.textContent = state.mode === "exam" ? "Submit 🏁" : "Finish 🏁";
+          nextBtn.className = "btn btn-success";
+        } else {
+          nextBtn.textContent = "Next ▶";
+          nextBtn.className = "btn btn-primary";
+        }
+      }
+
+      window.selectOption = function (optIdx) {
+        const idx = state.currentIndex;
+        if (state.mode === "practice" && typeof state.answers[idx] === "number") {
           return;
         }
         state.answers[idx] = optIdx;
-        render();
+        renderCurrentQuestion();
       };
-    }
 
-    var prevBtn = document.getElementById("btnPrev");
-    if (prevBtn) {
-      prevBtn.onclick = function () {
-        if (state.currentIndex > 0) {
-          state.currentIndex -= 1;
-          render();
-          window.scrollTo(0, 0);
-        }
+      window.clearCurrentResponse = function () {
+        if (state.mode !== "exam") return;
+        delete state.answers[state.currentIndex];
+        renderCurrentQuestion();
       };
-    }
 
-    var nextBtn = document.getElementById("btnNext");
-    if (nextBtn) {
-      nextBtn.onclick = function () {
-        if (state.currentIndex < total - 1) {
-          state.currentIndex += 1;
-          render();
-          window.scrollTo(0, 0);
+      window.toggleMarkReview = function () {
+        const idx = state.currentIndex;
+        if (state.markedReview[idx]) {
+          delete state.markedReview[idx];
         } else {
-          openSubmitConfirmModal();
+          state.markedReview[idx] = true;
+          showToast("🟣 Marked for review", 1400);
         }
+        renderCurrentQuestion();
       };
-    }
 
-    if (isExam) {
-      var clearBtn = document.getElementById("btnClearResp");
-      if (clearBtn) {
-        clearBtn.onclick = function () {
-          delete state.answers[idx];
-          render();
-        };
-      }
-      var markBtn = document.getElementById("btnMarkReview");
-      if (markBtn) {
-        markBtn.onclick = function () {
-          if (state.marked[idx]) {
-            delete state.marked[idx];
-          } else {
-            state.marked[idx] = true;
+      window.goPrev = function () {
+        if (state.currentIndex <= 0) return;
+        state.currentIndex -= 1;
+        renderCurrentQuestion();
+      };
+
+      window.goNext = function () {
+        if (state.currentIndex >= state.activeQuestions.length - 1) {
+          onFinishClick();
+          return;
+        }
+        state.currentIndex += 1;
+        renderCurrentQuestion();
+      };
+
+      window.jumpToQuestion = function (targetIdx) {
+        if (targetIdx < 0 || targetIdx >= state.activeQuestions.length) return;
+        state.currentIndex = targetIdx;
+        closePalette();
+        renderCurrentQuestion();
+      };
+
+      // =======================================================================
+      // QUESTION PALETTE DRAWER
+      // =======================================================================
+
+      window.openPalette = function () {
+        const total = state.activeQuestions.length;
+        let answered = 0;
+        let reviewCount = 0;
+
+        const gridHtml = state.activeQuestions.map(function (q, idx) {
+          const hasAns = typeof state.answers[idx] === "number";
+          const isRev = Boolean(state.markedReview[idx]);
+          if (hasAns) answered += 1;
+          if (isRev) reviewCount += 1;
+
+          let cls = "pal-item";
+          if (state.mode === "practice" && hasAns) {
+            cls += (state.answers[idx] === q.correct_index) ? " answered" : " wrong-ans";
+          } else if (hasAns && isRev) {
+            cls += " answered-review";
+          } else if (isRev) {
+            cls += " review";
+          } else if (hasAns) {
+            cls += " answered";
           }
-          render();
+          if (idx === state.currentIndex) cls += " current";
+
+          return '<button class="' + cls + '" onclick="jumpToQuestion(' + idx + ')">' + (idx + 1) + "</button>";
+        }).join("");
+
+        const unanswered = total - answered;
+        document.getElementById("palette-summary").textContent =
+          answered + " Answered • " + unanswered + " Unanswered • " + reviewCount + " Marked for Review";
+        document.getElementById("palette-grid").innerHTML = gridHtml;
+        document.getElementById("palette-drawer").classList.remove("hidden");
+      };
+
+      window.closePalette = function () {
+        document.getElementById("palette-drawer").classList.add("hidden");
+      };
+
+      // =======================================================================
+      // SUBMIT / FINISH & RESULT DASHBOARD
+      // =======================================================================
+
+      window.onFinishClick = function () {
+        const total = state.activeQuestions.length;
+        const answered = Object.keys(state.answers).length;
+        const unanswered = total - answered;
+        const reviewCnt = Object.keys(state.markedReview).length;
+
+        document.getElementById("submit-modal-title").textContent =
+          state.mode === "exam" ? "Submit Exam Now?" : "Finish Practice & View Result?";
+        document.getElementById("submit-modal-summary").textContent =
+          "Answered: " + answered + "/" + total + " | Unanswered: " + unanswered + " | Marked for Review: " + reviewCnt + ".";
+        document.getElementById("submit-modal").classList.remove("hidden");
+      };
+
+      window.closeSubmitModal = function () {
+        document.getElementById("submit-modal").classList.add("hidden");
+      };
+
+      window.finalizeAttempt = function (autoTimedOut) {
+        closeSubmitModal();
+        stopTimer();
+
+        const elapsedSec = Math.max(1, Math.round((Date.now() - state.startedAtMs) / 1000));
+        const total = state.activeQuestions.length;
+        const negRate = Math.max(0, Number(QUIZ_DATA.negative_marking || 0));
+
+        let correct = 0;
+        let wrong = 0;
+        let skipped = 0;
+        const wrongOrSkippedIds = [];
+        const breakdown = [];
+
+        state.activeQuestions.forEach(function (q, idx) {
+          const sel = typeof state.answers[idx] === "number" ? state.answers[idx] : null;
+          let status = "skipped";
+          if (sel === null) {
+            skipped += 1;
+            wrongOrSkippedIds.push(q.id);
+          } else if (sel === q.correct_index) {
+            correct += 1;
+            status = "correct";
+          } else {
+            wrong += 1;
+            status = "wrong";
+            wrongOrSkippedIds.push(q.id);
+          }
+          breakdown.push({
+            num: idx + 1,
+            q: q,
+            selected: sel,
+            status: status
+          });
+        });
+
+        const attempted = correct + wrong;
+        const rawScore = correct;
+        const negDeduction = Number((wrong * negRate).toFixed(3));
+        const finalScore = Number((rawScore - negDeduction).toFixed(3));
+        const accuracy = attempted > 0 ? Number(((correct / attempted) * 100).toFixed(2)) : 0;
+        const avgSec = attempted > 0 ? Number((elapsedSec / attempted).toFixed(2)) : 0;
+
+        persistWrongIds(wrongOrSkippedIds);
+
+        state.lastResult = {
+          total: total,
+          correct: correct,
+          wrong: wrong,
+          skipped: skipped,
+          attempted: attempted,
+          rawScore: rawScore,
+          negRate: negRate,
+          negDeduction: negDeduction,
+          finalScore: finalScore,
+          accuracy: accuracy,
+          elapsedSec: elapsedSec,
+          avgSec: avgSec,
+          autoTimedOut: Boolean(autoTimedOut),
+          wrongOrSkippedCount: wrongOrSkippedIds.length,
+          breakdown: breakdown
         };
-      }
-    }
-  }
 
-  function renderResult() {
-    var root = document.getElementById("appRoot");
-    var summary = state.lastResultSummary || computeResultSummary();
-    var wsCount = state.lastWrongSkipped.length;
-    var modeLabel = state.mode === "exam" ? "Exam Mode Result" : "Practice Mode Result";
-    var subNotice = [];
-    if (state.isSubsetRetest) subNotice.push("Wrong & Skipped Retest");
-    if (state.autoSubmitted) subNotice.push("⏰ Auto-Submitted on Timeout");
-    if (QUIZ_DATA.negativeMarking > 0) subNotice.push("Negative Marking: -" + formatScoreNum(QUIZ_DATA.negativeMarking));
-
-    var wrongSkipBlock = "";
-    if (wsCount === 0) {
-      wrongSkipBlock =
-        '<div class="perfect-banner">🏆 Perfect Score! 0 Wrong &amp; 0 Skipped Questions — Outstanding Performance!</div>';
-    }
-
-    var retestWrongBtn =
-      wsCount > 0
-        ? '<button type="button" class="btn btn-danger" id="btnRetestWrong">🎯 Retest Wrong &amp; Skipped Only (' + wsCount + ")</button>"
-        : '<button type="button" class="btn btn-success" disabled>🏆 All Correct (0 Wrong/Skipped)</button>';
-
-    var accPct = summary.accuracy.toFixed(1);
-
-    var heroHtml =
-      '<div class="card result-hero">' +
-        '<h2 class="result-title">📊 ' + escapeHtml(modeLabel) + "</h2>" +
-        '<div class="result-sub">' + escapeHtml(subNotice.join(" • ") || "Complete Performance Scorecard") + "</div>" +
-        wrongSkipBlock +
-        '<div class="score-grid">' +
-          '<div class="stat-tile stat-tile-score">' +
-            '<div class="stat-val" style="color:var(--header-color);">' + formatScoreNum(summary.score) + " / " + formatScoreNum(summary.maxScore) + "</div>" +
-            '<div class="stat-lbl">Final Score</div>' +
-          "</div>" +
-          '<div class="stat-tile stat-tile-ok">' +
-            '<div class="stat-val" style="color:var(--answer-color);">' + summary.correct + "</div>" +
-            '<div class="stat-lbl">✅ Correct</div>' +
-          "</div>" +
-          '<div class="stat-tile stat-tile-wrong">' +
-            '<div class="stat-val" style="color:var(--danger);">' + summary.wrong + "</div>" +
-            '<div class="stat-lbl">❌ Wrong</div>' +
-          "</div>" +
-          '<div class="stat-tile stat-tile-skip">' +
-            '<div class="stat-val" style="color:var(--warn);">' + summary.skipped + "</div>" +
-            '<div class="stat-lbl">⏭ Skipped</div>' +
-          "</div>" +
-          '<div class="stat-tile">' +
-            '<div class="stat-val">' + accPct + "%</div>" +
-            '<div class="stat-lbl">🎯 Accuracy</div>' +
-          "</div>" +
-          '<div class="stat-tile">' +
-            '<div class="stat-val">' + formatDuration(state.elapsedSec) + "</div>" +
-            '<div class="stat-lbl">⏱ Time Taken</div>' +
-          "</div>" +
-        "</div>" +
-        '<div class="retest-actions">' +
-          '<button type="button" class="btn btn-primary" id="btnRetestFull">🔄 Retest Full Quiz (' + state.allQuestions.length + ")</button>" +
-          retestWrongBtn +
-          '<button type="button" class="btn btn-soft" id="btnResultStudy">📚 Quick Study / Notes View</button>' +
-          '<button type="button" class="btn btn-outline" id="btnResultHome">🏠 Back to Mode Home</button>' +
-        "</div>" +
-      "</div>";
-
-    /* Filterable Solution Review */
-    var filterTabsHtml =
-      '<div class="filter-tabs">' +
-        '<button type="button" class="filter-tab' + (state.reviewFilter === "all" ? " active" : "") + '" data-filter="all">All (' + summary.total + ")</button>" +
-        '<button type="button" class="filter-tab' + (state.reviewFilter === "wrong" ? " active" : "") + '" data-filter="wrong">❌ Wrong Only (' + summary.wrong + ")</button>" +
-        '<button type="button" class="filter-tab' + (state.reviewFilter === "skipped" ? " active" : "") + '" data-filter="skipped">⏭ Skipped (' + summary.skipped + ")</button>" +
-      "</div>";
-
-    var reviewCards = [];
-    for (var i = 0; i < state.activeQuestions.length; i++) {
-      var q = state.activeQuestions[i];
-      var hasAns = Object.prototype.hasOwnProperty.call(state.answers, i);
-      var sel = hasAns ? state.answers[i] : -1;
-      var status = !hasAns ? "skipped" : sel === q.correct_index ? "correct" : "wrong";
-
-      if (state.reviewFilter === "wrong" && status !== "wrong") continue;
-      if (state.reviewFilter === "skipped" && status !== "skipped") continue;
-
-      var statusBadge =
-        status === "correct"
-          ? '<span class="status-pill sp-ok">✅ Correct</span>'
-          : status === "wrong"
-          ? '<span class="status-pill sp-wrong">❌ Wrong (Your Choice: ' + getOptionLabel(sel) + ")</span>"
-          : '<span class="status-pill sp-skip">⏭ Skipped</span>';
-
-      var optsMarkup = [];
-      for (var oi = 0; oi < q.options.length; oi++) {
-        var oCls = "opt-btn";
-        var oTag = "";
-        if (oi === q.correct_index) {
-          oCls += " opt-correct";
-          oTag = '<span class="opt-tag">✅ Correct</span>';
-        } else if (status === "wrong" && oi === sel) {
-          oCls += " opt-wrong";
-          oTag = '<span class="opt-tag">❌ Your Choice</span>';
-        }
-        optsMarkup.push(
-          '<div class="' + oCls + '" style="cursor:default;">' +
-            '<span class="opt-letter">' + getOptionLabel(oi) + "</span>" +
-            '<span class="opt-text">' + formatMultiline(q.options[oi]) + "</span>" +
-            oTag +
-          "</div>"
-        );
-      }
-
-      var origLbl = state.isSubsetRetest && q.origNum ? '<span class="q-orig-tag">(Orig Q.' + q.origNum + ")</span>" : "";
-      reviewCards.push(
-        '<div class="q-card">' +
-          '<div class="q-meta-row">' +
-            '<div><span class="q-badge">Q.' + (i + 1) + "</span>" + origLbl + "</div>" +
-            statusBadge +
-          "</div>" +
-          '<div class="q-stem">' + formatMultiline(q.question) + "</div>" +
-          '<div class="options-list">' + optsMarkup.join("") + "</div>" +
-          '<div class="ans-banner">Correct Answer: (' + getOptionLabel(q.correct_index) + ") " + formatMultiline(q.options[q.correct_index]) + "</div>" +
-          '<div class="exp-box">' +
-            '<div class="exp-head">Detailed Explanation</div>' +
-            '<div class="exp-body">' + buildExplanationHtml(q) + "</div>" +
-          "</div>" +
-        "</div>"
-      );
-    }
-
-    var reviewSectionHtml =
-      reviewCards.length > 0
-        ? reviewCards.join("")
-        : '<div class="card empty-state">No questions match this filter!</div>';
-
-    root.innerHTML = heroHtml + filterTabsHtml + reviewSectionHtml;
-
-    /* Bind Result Events */
-    document.getElementById("btnRetestFull").onclick = function () {
-      openRetestModeModal("full");
-    };
-    var wrongBtn = document.getElementById("btnRetestWrong");
-    if (wrongBtn) {
-      wrongBtn.onclick = function () {
-        openRetestModeModal("wrong_skipped");
+        renderResultDashboard(state.lastResult);
+        showView("view-result");
       };
-    }
-    document.getElementById("btnResultStudy").onclick = function () {
-      state.studyReturnScreen = "result";
-      state.screen = "study";
-      render();
-      window.scrollTo(0, 0);
-    };
-    document.getElementById("btnResultHome").onclick = function () {
-      state.screen = "home";
-      render();
-      window.scrollTo(0, 0);
-    };
 
-    var tabs = root.querySelectorAll(".filter-tab");
-    for (var t = 0; t < tabs.length; t++) {
-      tabs[t].onclick = function () {
-        state.reviewFilter = this.getAttribute("data-filter") || "all";
-        render();
-      };
-    }
-  }
+      function renderResultDashboard(res) {
+        const modeLabel = (state.isWrongRetest ? "🎯 Wrong-Only " : "") +
+          (state.mode === "exam" ? "Exam Mode" : "Practice Mode");
+        document.getElementById("res-mode-badge").textContent = modeLabel;
+        document.getElementById("res-quiz-subtitle").textContent =
+          QUIZ_DATA.title + " (" + QUIZ_DATA.quiz_id + ")" + (res.autoTimedOut ? " • Auto-Submitted on Timeout" : "");
 
-  function renderStudyView() {
-    var root = document.getElementById("appRoot");
-    var showAns = state.studyShowAnswers;
-    var backLabel = state.studyReturnScreen === "result" ? "← Back to Result" : "← Back to Home";
+        document.getElementById("res-score").textContent = res.finalScore + " / " + res.total;
+        document.getElementById("res-accuracy").textContent = res.accuracy.toFixed(1) + "%";
+        document.getElementById("res-cws").textContent = "✅ " + res.correct + "  ❌ " + res.wrong + "  ⏭ " + res.skipped;
+        document.getElementById("res-time").textContent = formatClock(res.elapsedSec) + " (" + res.avgSec + "s/Q)";
 
-    var topControls =
-      '<div class="quiz-topbar">' +
-        '<div class="topbar-row">' +
-          '<button type="button" class="btn btn-outline btn-sm" id="btnStudyBack">' + backLabel + "</button>" +
-          '<span style="font-size:13px;font-weight:800;color:var(--title-color);">📚 Quick Study (' + state.allQuestions.length + " Qs)</span>" +
-          '<button type="button" class="btn btn-accent btn-sm" id="btnToggleStudyAns">' +
-            (showAns ? "🙈 Hide Answers" : "👁 Show Answers") +
-          "</button>" +
-        "</div>" +
-      "</div>";
+        const pct = res.total > 0 ? Math.max(0, (res.finalScore / res.total) * 100) : 0;
+        const negLine = res.negRate > 0
+          ? ("Negative Deduct. : -" + res.negDeduction + " (-" + res.negRate + "/wrong)")
+          : "Negative Deduct. : None (0)";
 
-    var cards = [];
-    for (var i = 0; i < state.allQuestions.length; i++) {
-      var q = state.allQuestions[i];
-      var optsMarkup = [];
-      for (var oi = 0; oi < q.options.length; oi++) {
-        var oCls = "opt-btn";
-        var oTag = "";
-        if (showAns && oi === q.correct_index) {
-          oCls += " opt-correct";
-          oTag = '<span class="opt-tag">✓</span>';
+        const cardLines = [
+          "========== OFFLINE CBT SCORECARD ==========",
+          "Quiz             : " + QUIZ_DATA.title + " (" + QUIZ_DATA.quiz_id + ")",
+          "Mode             : " + modeLabel,
+          "-------------------------------------------",
+          "Final Score      : " + res.finalScore + " / " + res.total + " (" + pct.toFixed(1) + "%)",
+          "Raw Correct      : +" + res.rawScore,
+          negLine,
+          "Correct          : " + res.correct,
+          "Wrong            : " + res.wrong,
+          "Skipped          : " + res.skipped,
+          "Accuracy         : " + res.accuracy.toFixed(2) + "%",
+          "Time Taken       : " + formatClock(res.elapsedSec) + " (" + res.elapsedSec + "s)",
+          "Avg Time / Q     : " + res.avgSec + "s",
+          "==========================================="
+        ].join("\n");
+        document.getElementById("res-text-scorecard").textContent = cardLines;
+
+        const perfectBanner = document.getElementById("res-perfect-banner");
+        const retestWrongBtn = document.getElementById("btn-res-retest-wrong");
+        if (res.wrongOrSkippedCount === 0) {
+          perfectBanner.classList.remove("hidden");
+          retestWrongBtn.disabled = true;
+          retestWrongBtn.textContent = "🏆 Perfect Score! 0 Wrong & 0 Skipped";
+        } else {
+          perfectBanner.classList.add("hidden");
+          retestWrongBtn.disabled = false;
+          retestWrongBtn.textContent = "🎯 Retest Wrong & Skipped Questions Only (" + res.wrongOrSkippedCount + " Qs)";
         }
-        optsMarkup.push(
-          '<div class="' + oCls + '" style="cursor:default;">' +
-            '<span class="opt-letter">' + getOptionLabel(oi) + "</span>" +
-            '<span class="opt-text">' + formatMultiline(q.options[oi]) + "</span>" +
-            oTag +
-          "</div>"
-        );
+
+        state.reviewFilter = "all";
+        updateReviewFilterTabs();
+        renderResultSolutions();
       }
 
-      var ansBlock = "";
-      if (showAns) {
-        ansBlock =
-          '<div class="ans-banner">Correct Answer: (' + getOptionLabel(q.correct_index) + ") " + formatMultiline(q.options[q.correct_index]) + "</div>" +
-          '<div class="exp-box">' +
-            '<div class="exp-head">Detailed Explanation</div>' +
-            '<div class="exp-body">' + buildExplanationHtml(q) + "</div>" +
-          "</div>";
+      function updateReviewFilterTabs() {
+        document.querySelectorAll("#res-filter-tabs .filter-tab").forEach(function (btn) {
+          btn.classList.toggle("active", btn.getAttribute("data-filter") === state.reviewFilter);
+        });
       }
 
-      cards.push(
-        '<div class="q-card">' +
-          '<div class="q-meta-row"><span class="q-badge">Q.' + (i + 1) + "</span></div>" +
-          '<div class="q-stem">' + formatMultiline(q.question) + "</div>" +
-          '<div class="options-list">' + optsMarkup.join("") + "</div>" +
-          ansBlock +
-        "</div>"
-      );
-    }
+      window.setReviewFilter = function (filter) {
+        state.reviewFilter = filter;
+        updateReviewFilterTabs();
+        renderResultSolutions();
+      };
 
-    root.innerHTML =
-      topControls +
-      cards.join("") +
-      '<button type="button" class="btn btn-primary btn-block" id="btnStudyScrollTop">⬆ Back to Top</button>';
+      function renderResultSolutions() {
+        const listEl = document.getElementById("res-review-list");
+        const items = (state.lastResult && state.lastResult.breakdown) ? state.lastResult.breakdown : [];
+        const filtered = items.filter(function (it) {
+          return state.reviewFilter === "all" || it.status === state.reviewFilter;
+        });
 
-    document.getElementById("btnStudyBack").onclick = function () {
-      state.screen = state.studyReturnScreen || "home";
-      render();
-      window.scrollTo(0, 0);
-    };
-    document.getElementById("btnToggleStudyAns").onclick = function () {
-      state.studyShowAnswers = !state.studyShowAnswers;
-      render();
-    };
-    document.getElementById("btnStudyScrollTop").onclick = function () {
-      window.scrollTo(0, 0);
-    };
-  }
+        if (!filtered.length) {
+          listEl.innerHTML = '<div style="text-align:center; color:var(--muted); padding:16px;">No questions match this filter.</div>';
+          return;
+        }
 
-  function render() {
-    if (state.screen === "quiz") {
-      renderQuiz();
-    } else if (state.screen === "result") {
-      renderResult();
-    } else if (state.screen === "study") {
-      renderStudyView();
-    } else {
-      renderHome();
-    }
-  }
+        listEl.innerHTML = filtered.map(function (it) {
+          const q = it.q;
+          const badge = it.status === "correct"
+            ? '<span class="pill ok">✅ Correct</span>'
+            : (it.status === "wrong" ? '<span class="pill err">❌ Wrong</span>' : '<span class="pill warn">⏭ Skipped</span>');
 
-  /* Close modal on backdrop tap */
-  var bdEl = document.getElementById("modalBackdrop");
-  if (bdEl) {
-    bdEl.onclick = function (evt) {
-      if (evt.target === bdEl) closeModal();
-    };
-  }
+          const optsHtml = q.options.map(function (o, oi) {
+            const lbl = OPTION_LABELS[oi] || String(oi + 1);
+            let style = "padding:6px 9px; border-radius:8px; margin-top:5px; font-size:13.5px; border:1px solid #e2e8f0; background:#f8fafc;";
+            let tag = "";
+            if (oi === q.correct_index) {
+              style = "padding:6px 9px; border-radius:8px; margin-top:5px; font-size:13.5px; border:1.5px solid var(--ok); background:var(--ok-bg); color:#14532d; font-weight:700;";
+              tag = " ✓ Correct";
+            } else if (it.selected !== null && oi === it.selected) {
+              style = "padding:6px 9px; border-radius:8px; margin-top:5px; font-size:13.5px; border:1.5px solid var(--err); background:var(--err-bg); color:#991b1b; font-weight:700;";
+              tag = " ✗ Your Choice";
+            }
+            return '<div style="' + style + '"><strong>(' + lbl + ")</strong> " + escapeHtml(o).replace(/\r?\n/g, "<br>") + tag + "</div>";
+          }).join("");
 
-  renderBrandMeta();
-  render();
-})();
-</script>
+          return (
+            '<div class="review-card status-' + it.status + '">' +
+              '<div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px;">' +
+                '<strong style="font-size:13.5px;">Q.' + it.num + "</strong>" +
+                badge +
+              "</div>" +
+              '<div class="q-stem" style="font-size:14.6px;">' + formatStructuredQuestionHtml(q.question) + "</div>" +
+              '<div style="margin-top:8px;">' + optsHtml + "</div>" +
+              '<div class="exp-box" style="margin-top:10px;">' +
+                '<div class="exp-title">Detailed Explanation</div>' +
+                "<div>" + escapeHtml(q.explanation || "No explanation provided.").replace(/\r?\n/g, "<br>") + "</div>" +
+              "</div>" +
+            "</div>"
+          );
+        }).join("");
+      }
+
+      // =======================================================================
+      // RETEST MODAL (FULL QUIZ vs WRONG & SKIPPED ONLY -> EXAM OR PRACTICE)
+      // =======================================================================
+
+      window.openRetestModeModal = function (wrongOnly) {
+        if (wrongOnly && state.lastWrongIds.length === 0) {
+          showToast("🎉 0 wrong or skipped questions to retest!", 2600);
+          return;
+        }
+        state.pendingRetestWrongOnly = Boolean(wrongOnly);
+        const count = wrongOnly ? state.lastWrongIds.length : QUIZ_DATA.questions.length;
+        const perQ = Math.max(5, Number(QUIZ_DATA.timer || 30));
+
+        document.getElementById("retest-modal-title").textContent = wrongOnly
+          ? ("🎯 Retest Wrong & Skipped (" + count + " Qs)")
+          : ("🔄 Retest Full Quiz (" + count + " Qs)");
+        document.getElementById("retest-modal-desc").textContent =
+          "Choose how you want to attempt these " + count + " questions (Exam Timer: " + formatClock(perQ * count) + "):";
+        document.getElementById("retest-modal").classList.remove("hidden");
+      };
+
+      window.closeRetestModal = function () {
+        document.getElementById("retest-modal").classList.add("hidden");
+      };
+
+      window.launchChosenRetest = function (chosenMode) {
+        closeRetestModal();
+        startQuiz(chosenMode, state.pendingRetestWrongOnly);
+      };
+
+      // =======================================================================
+      // QUICK STUDY / NOTES VIEW (BONUS TAB)
+      // =======================================================================
+
+      window.openStudyView = function (fromView) {
+        stopTimer();
+        state.studyReturnView = fromView || "home";
+        document.getElementById("study-subtitle").textContent =
+          QUIZ_DATA.title + " (" + QUIZ_DATA.quiz_id + ") • " + QUIZ_DATA.questions.length + " Questions with Explanations";
+        document.getElementById("study-search").value = "";
+        renderStudyNotes();
+        showView("view-study");
+      };
+
+      window.closeStudyView = function () {
+        if (state.studyReturnView === "result" && state.lastResult) {
+          showView("view-result");
+        } else {
+          goHome();
+        }
+      };
+
+      window.toggleStudyAnswers = function () {
+        state.studyShowAnswers = !state.studyShowAnswers;
+        document.getElementById("btn-toggle-study-ans").textContent =
+          state.studyShowAnswers ? "👁 Hide Answers" : "👁 Show Answers";
+        renderStudyNotes();
+      };
+
+      window.renderStudyNotes = function () {
+        const term = String(document.getElementById("study-search").value || "").trim().toLowerCase();
+        const listEl = document.getElementById("study-notes-list");
+
+        const matched = QUIZ_DATA.questions.filter(function (q) {
+          if (!term) return true;
+          const hay = (q.question + " " + q.options.join(" ") + " " + q.explanation).toLowerCase();
+          return hay.indexOf(term) !== -1;
+        });
+
+        if (!matched.length) {
+          listEl.innerHTML = '<div class="card" style="text-align:center; color:var(--muted);">No matching questions found.</div>';
+          return;
+        }
+
+        listEl.innerHTML = matched.map(function (q) {
+          const cLbl = OPTION_LABELS[q.correct_index] || String(q.correct_index + 1);
+          const optsHtml = q.options.map(function (o, oi) {
+            const lbl = OPTION_LABELS[oi] || String(oi + 1);
+            const isAns = state.studyShowAnswers && oi === q.correct_index;
+            const style = isAns
+              ? "padding:6px 9px; border-radius:8px; margin-top:5px; font-size:13.5px; border:1.5px solid var(--ok); background:var(--ok-bg); color:#14532d; font-weight:700;"
+              : "padding:6px 9px; border-radius:8px; margin-top:5px; font-size:13.5px; border:1px solid #e2e8f0; background:#f8fafc;";
+            return '<div style="' + style + '"><strong>(' + lbl + ")</strong> " + escapeHtml(o).replace(/\r?\n/g, "<br>") + (isAns ? " ✓" : "") + "</div>";
+          }).join("");
+
+          const expBlock = state.studyShowAnswers
+            ? ('<div class="exp-box" style="margin-top:10px;">' +
+                '<div class="exp-title">Correct Answer: (' + cLbl + ") &bull; Detailed Explanation</div>" +
+                "<div>" + escapeHtml(q.explanation || "No explanation provided.").replace(/\r?\n/g, "<br>") + "</div>" +
+              "</div>")
+            : "";
+
+          return (
+            '<div class="card" style="border-left:4px solid var(--accent);">' +
+              '<div style="font-size:12.5px; font-weight:800; color:var(--header-color); margin-bottom:6px;">Question #' + q.num + "</div>" +
+              '<div class="q-stem" style="font-size:14.8px;">' + formatStructuredQuestionHtml(q.question) + "</div>" +
+              '<div style="margin-top:8px;">' + optsHtml + "</div>" +
+              expBlock +
+            "</div>"
+          );
+        }).join("");
+      };
+
+      initHome();
+    })();
+  </script>
 </body>
 </html>"""
 
@@ -3324,100 +3142,73 @@ def build_interactive_cbt_html(
     preset: dict[str, Any] | None = None,
 ) -> str:
     """
-    Build a 100% self-contained, offline-ready Interactive CBT Quiz Web App (.html)
-    compatible with Android Telegram `content://` WebViews and mobile/desktop browsers.
-
-    Includes:
-      - Owner's saved branding header, logos (embedded base64), footer & hex color theme
-      - Mode Selection Home Screen (Exam Mode, Practice Mode, Quick Study / Notes View)
-      - Live countdown timer, negative marking, interactive question palette & mark for review
-      - Instant Green/Red feedback + detailed explanations in Practice Mode
-      - Full Result Dashboard with All / Wrong Only / Skipped solution filters
-      - Retest Full Quiz & Retest Wrong & Skipped Questions Only engine
+    Build a 100% self-contained, offline Interactive CBT Quiz Web App (.html)
+    safe for Android Telegram `content://` WebView/Chrome (zero external CDNs,
+    safely escaped embedded quiz JSON, try/catch localStorage with in-memory fallback).
+    Includes Exam Mode, Practice Mode, Quick Study/Notes View, Result Scorecard,
+    Retest Full Quiz, and Retest Wrong & Skipped Questions Only.
     """
-    raw_questions = list(quiz.get("questions") or [])
-    if not raw_questions:
-        raise ValueError("Cannot generate interactive CBT HTML for a quiz with zero questions.")
-
     cfg = _merge_preset(quiz, preset)
     colors = cfg["colors"]
 
     left_logo_uri = _resolve_image_to_data_uri(cfg["left_logo"])
     right_logo_uri = _resolve_image_to_data_uri(cfg["right_logo"])
 
-    left_logo_block = (
-        f'<div class="brand-logo-wrap"><img class="brand-logo-img" src="{left_logo_uri}" alt="Left Logo" /></div>'
-        if left_logo_uri
-        else ""
-    )
-    right_logo_block = (
-        f'<div class="brand-logo-wrap"><img class="brand-logo-img" src="{right_logo_uri}" alt="Right Logo" /></div>'
-        if right_logo_uri
-        else ""
-    )
-
-    try:
-        neg_mark = max(0.0, float(quiz.get("negative_marking", 0.0) or 0.0))
-    except (TypeError, ValueError):
-        neg_mark = 0.0
-
-    try:
-        pos_mark = float(quiz.get("marks_per_question", quiz.get("positive_marking", 1.0)) or 1.0)
-        if pos_mark <= 0:
-            pos_mark = 1.0
-    except (TypeError, ValueError):
-        pos_mark = 1.0
-
-    raw_timer = (
-        quiz.get("timer_per_question")
-        or quiz.get("time_per_question")
-        or quiz.get("question_timer")
-        or quiz.get("timer")
-        or 30
-    )
-    try:
-        timer_per_q = max(5, int(float(raw_timer)))
-    except (TypeError, ValueError):
-        timer_per_q = 30
-
+    raw_questions = list(quiz.get("questions") or [])
     cbt_questions: list[dict[str, Any]] = []
-    for raw in raw_questions:
-        if not isinstance(raw, dict):
+
+    for idx, q in enumerate(raw_questions, start=1):
+        if not isinstance(q, dict):
             continue
-        q_text = str(raw.get("question") or raw.get("q") or "").strip()
-        options = [str(o).strip() for o in (raw.get("options") or []) if str(o).strip()]
-        if not q_text or not options:
+        q_text = str(q.get("question") or q.get("q") or "").strip()
+        opts = [str(o).strip() for o in (q.get("options") or []) if str(o).strip()]
+        if not q_text or len(opts) < 2:
             continue
+
         try:
-            correct_idx = int(raw.get("correct_index", raw.get("ans", 0)))
+            c_idx = int(q.get("correct_index", q.get("ans", 0)))
         except (TypeError, ValueError):
-            correct_idx = 0
-        if not (0 <= correct_idx < len(options)):
-            correct_idx = 0
+            c_idx = 0
+        if not (0 <= c_idx < len(opts)):
+            c_idx = 0
+
+        exp_en = str(q.get("explanation_en") or "").strip()
+        exp_hi = str(q.get("explanation_hi") or "").strip()
+        exp_base = str(q.get("explanation") or q.get("exp") or "").strip()
+
+        if exp_en and exp_hi and exp_en != exp_hi:
+            combined_exp = f"{exp_en}\n\n{exp_hi}"
+        else:
+            combined_exp = exp_en or exp_hi or exp_base or "Review the core concept behind the correct option."
 
         cbt_questions.append(
             {
-                "origNum": len(cbt_questions) + 1,
+                "id": str(q.get("q_id") or f"Q{idx:03d}"),
+                "num": len(cbt_questions) + 1,
                 "question": q_text,
-                "options": options,
-                "correct_index": correct_idx,
-                "explanation_en": str(raw.get("explanation_en") or "").strip(),
-                "explanation_hi": str(raw.get("explanation_hi") or "").strip(),
-                "explanation": str(raw.get("explanation") or raw.get("exp") or "").strip(),
+                "options": opts[:10],
+                "correct_index": c_idx,
+                "explanation": combined_exp,
             }
         )
 
     if not cbt_questions:
-        raise ValueError("No valid questions available for interactive CBT HTML.")
+        raise ValueError("Cannot build interactive CBT HTML for a quiz with zero valid questions.")
 
-    payload = {
-        "quizId": str(quiz.get("quiz_id") or "").strip(),
-        "title": cfg["title"],
+    payload: dict[str, Any] = {
+        "quiz_id": str(quiz.get("quiz_id") or "QUIZ").strip(),
+        "title": str(quiz.get("title") or cfg["title"] or "Mock Test").strip(),
         "subject": str(quiz.get("subject") or "General").strip(),
         "topic": str(quiz.get("topic") or "Mixed").strip(),
-        "negativeMarking": neg_mark,
-        "marksPerQuestion": pos_mark,
-        "timerPerQuestion": timer_per_q,
+        "timer": max(5, min(int(quiz.get("timer", 30)), 600)),
+        "negative_marking": round(max(0.0, float(quiz.get("negative_marking", 0.0))), 3),
+        "branding": {
+            "header": cfg["header"],
+            "title": cfg["title"],
+            "footer": cfg["footer"],
+            "left_logo": left_logo_uri,
+            "right_logo": right_logo_uri,
+        },
         "questions": cbt_questions,
     }
 
@@ -3428,32 +3219,21 @@ def build_interactive_cbt_html(
         .replace("\u2029", "\\u2029")
     )
 
-    generated_ist = datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
-
-    replacements = {
-        "__DOC_TITLE_ESCAPED__": _h(cfg["title"]),
-        "__HEADER_TEXT_ESCAPED__": _h(cfg["header"]),
-        "__FOOTER_TEXT_ESCAPED__": _h(cfg["footer"]),
-        "__GENERATED_IST_ESCAPED__": _h(generated_ist),
-        "__LEFT_LOGO_BLOCK__": left_logo_block,
-        "__RIGHT_LOGO_BLOCK__": right_logo_block,
-        "__HEADER_COLOR__": colors["header_color"],
-        "__TITLE_COLOR__": colors["title_color"],
-        "__ACCENT_COLOR__": colors["accent_color"],
-        "__ANSWER_COLOR__": colors["answer_color"],
-        "__FOOTER_COLOR__": colors["footer_color"],
-        "__WATERMARK_COLOR__": colors["watermark_color"],
-        "__CBT_DATA_JSON__": safe_json,
-    }
-
-    rendered = _INTERACTIVE_CBT_HTML_TEMPLATE
-    for token, value in replacements.items():
-        rendered = rendered.replace(token, value)
-    return rendered
+    page_title = _h(cfg["title"] or payload["title"])
+    return (
+        _INTERACTIVE_CBT_HTML_TEMPLATE
+        .replace("__PAGE_TITLE__", page_title)
+        .replace("__COLOR_HEADER__", colors["header_color"])
+        .replace("__COLOR_TITLE__", colors["title_color"])
+        .replace("__COLOR_ACCENT__", colors["accent_color"])
+        .replace("__COLOR_ANSWER__", colors["answer_color"])
+        .replace("__COLOR_FOOTER__", colors["footer_color"])
+        .replace("__QUIZ_PAYLOAD_JSON__", safe_json)
+    )
 
 
 # =============================================================================
-# 4. CORE FILE GENERATORS (HTML, PDF, BUNDLE & PERSONAL REVISION PDF)
+# 5. CORE FILE GENERATORS (INTERACTIVE .HTML, WEASYPRINT .PDF, BUNDLE & REVISION)
 # =============================================================================
 
 def _make_safe_output_path(prefix: str, ext: str, output_path: Path | str | None = None) -> Path:
@@ -3487,14 +3267,14 @@ def generate_quiz_notes_html(
     preset: dict[str, Any] | None = None,
     output_path: Path | str | None = None,
 ) -> Path:
-    """Generate a self-contained Offline Interactive CBT Quiz `.html` web app."""
+    """Generate a 100% self-contained offline Interactive CBT `.html` Web App file."""
     questions = list(quiz.get("questions") or [])
     if not questions:
-        raise ValueError("Cannot generate HTML notes for a quiz with zero questions.")
+        raise ValueError("Cannot generate interactive CBT HTML for a quiz with zero questions.")
 
-    html_content = build_interactive_cbt_html(quiz, preset=preset)
-    out = _make_safe_output_path(f"notes_{quiz.get('quiz_id', 'quiz')}", "html", output_path)
-    out.write_text(html_content, encoding="utf-8")
+    interactive_html = build_interactive_cbt_html(quiz, preset=preset)
+    out = _make_safe_output_path(f"cbt_{quiz.get('quiz_id', 'quiz')}", "html", output_path)
+    out.write_text(interactive_html, encoding="utf-8")
     return out
 
 
@@ -3503,12 +3283,12 @@ def generate_quiz_notes_pdf(
     preset: dict[str, Any] | None = None,
     output_path: Path | str | None = None,
 ) -> Path:
-    """Render a Pro Test-Series `.pdf` notes file via WeasyPrint with Hindi/English shaping."""
+    """Render a Pro Test-Series `.pdf` notes file via WeasyPrint using static print HTML."""
     questions = list(quiz.get("questions") or [])
     if not questions:
         raise ValueError("Cannot generate PDF notes for a quiz with zero questions.")
 
-    html_content = _build_pro_document_html(
+    static_print_html = _build_pro_document_html(
         title=str(quiz.get("title") or "Quiz Explanation Notes"),
         subtitle_meta=_build_quiz_meta_strip(quiz),
         questions=questions,
@@ -3516,7 +3296,7 @@ def generate_quiz_notes_pdf(
         is_revision=False,
     )
     out = _make_safe_output_path(f"notes_{quiz.get('quiz_id', 'quiz')}", "pdf", output_path)
-    WeasyHTML(string=html_content, base_url=str(settings.BASE_DIR)).write_pdf(str(out))
+    WeasyHTML(string=static_print_html, base_url=str(settings.BASE_DIR)).write_pdf(str(out))
     return out
 
 
@@ -3526,28 +3306,32 @@ def generate_quiz_notes_bundle(
 ) -> tuple[Path, Path]:
     """
     Generate BOTH:
-      - Static print Pro Test-Series `.pdf` via WeasyPrint (`_build_pro_document_html`)
-      - Offline Interactive CBT Quiz Web App `.html` (`build_interactive_cbt_html`)
+      1. Pro Test-Series `.pdf` (strictly from static print HTML via WeasyPrint)
+      2. Offline Interactive CBT `.html` Web App (via `build_interactive_cbt_html`)
+    Returns `(pdf_path, html_path)`.
     """
     questions = list(quiz.get("questions") or [])
     if not questions:
         raise ValueError("Cannot generate notes bundle for a quiz with zero questions.")
 
-    print_html_content = _build_pro_document_html(
+    qid = str(quiz.get("quiz_id") or "quiz")
+    pdf_out = _make_safe_output_path(f"notes_{qid}", "pdf")
+    html_out = _make_safe_output_path(f"cbt_{qid}", "html")
+
+    # 1. Static Print HTML -> WeasyPrint PDF (100% untouched Pro Test-Series layouts)
+    static_print_html = _build_pro_document_html(
         title=str(quiz.get("title") or "Quiz Explanation Notes"),
         subtitle_meta=_build_quiz_meta_strip(quiz),
         questions=questions,
         preset=preset,
         is_revision=False,
     )
-    interactive_html_content = build_interactive_cbt_html(quiz, preset=preset)
+    WeasyHTML(string=static_print_html, base_url=str(settings.BASE_DIR)).write_pdf(str(pdf_out))
 
-    qid = str(quiz.get("quiz_id") or "quiz")
-    html_out = _make_safe_output_path(f"notes_{qid}", "html")
-    pdf_out = _make_safe_output_path(f"notes_{qid}", "pdf")
+    # 2. Offline Interactive CBT Web App -> Saved .html file
+    interactive_html = build_interactive_cbt_html(quiz, preset=preset)
+    html_out.write_text(interactive_html, encoding="utf-8")
 
-    html_out.write_text(interactive_html_content, encoding="utf-8")
-    WeasyHTML(string=print_html_content, base_url=str(settings.BASE_DIR)).write_pdf(str(pdf_out))
     return pdf_out, html_out
 
 
@@ -3624,7 +3408,7 @@ def generate_revision_notes_pdf(
 
 
 # =============================================================================
-# 5. FULL CUSTOMIZATION UI (BUTTONS + TYPED TEXT + HEX COLOR + 4 LAYOUT TYPES)
+# 6. FULL CUSTOMIZATION UI (BUTTONS + TYPED TEXT + HEX COLOR + 4 LAYOUT TYPES)
 #    Typed text / Hex color codes ALWAYS take priority over quick-pick buttons.
 # =============================================================================
 
@@ -4000,7 +3784,7 @@ async def handle_pdfm_apply_input(update: Update, context: ContextTypes.DEFAULT_
 
 
 async def cb_pdfm_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Handle Save Customize PDF, Custom Explanation Notes PDF export, and Back to Dashboard."""
+    """Handle Save Customize PDF, Custom Explanation Notes PDF + Interactive HTML export, and Back to Dashboard."""
     query = update.callback_query
     user = update.effective_user
     chat = update.effective_chat
@@ -4067,7 +3851,7 @@ async def cb_pdfm_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await _edit_or_reply(update, text, reply_markup=markup)
         return STATE_PDFM_DASHBOARD
 
-    # Action 2: Custom Explanation Notes PDF -> applies layout + custom overrides immediately to current quiz (.pdf + .html)
+    # Action 2: Custom Explanation Notes PDF -> sends static Pro PDF + Offline Interactive CBT HTML
     if action == "export_now":
         qid = draft.get("quiz_id")
         if not qid:
@@ -4082,10 +3866,10 @@ async def cb_pdfm_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         layout_key = _normalize_layout_type(draft.get("pdf_layout_type", DEFAULT_PDF_LAYOUT_TYPE))
         layout_short = PDF_LAYOUT_META[layout_key]["short"]
 
-        await query.answer(f"Generating {layout_short} PDF + HTML...")
+        await query.answer(f"Generating {layout_short} PDF + Interactive CBT HTML...")
         status = await context.bot.send_message(
             chat_id=chat.id,
-            text=f"🎨 Rendering Custom Pro <b>PDF + HTML</b> notes ({_h(layout_short)}) with WeasyPrint...",
+            text=f"🎨 Rendering Custom Pro <b>PDF</b> ({_h(layout_short)}) + Offline Interactive CBT <b>HTML</b>...",
             parse_mode=ParseMode.HTML,
         )
 
@@ -4119,10 +3903,10 @@ async def cb_pdfm_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await context.bot.send_document(
                     chat_id=chat.id,
                     document=f_html,
-                    filename=f"{safe_stem}_{qid}_{layout_key}.html",
+                    filename=f"{safe_stem}_{qid}_Interactive_CBT.html",
                     caption=(
-                        f"🌐 <b>Custom Explanation Notes (HTML)</b>\n"
-                        f"📝 {_h(draft.get('title') or quiz['title'])} — {_h(layout_short)} (Offline Browser Ready)"
+                        f"🌐 <b>Offline Interactive CBT Quiz App (HTML)</b>\n"
+                        f"📝 {_h(draft.get('title') or quiz['title'])} — Exam Mode, Practice Mode &amp; Retest (Works 100% Offline!)"
                     ),
                     parse_mode=ParseMode.HTML,
                     protect_content=protect,
