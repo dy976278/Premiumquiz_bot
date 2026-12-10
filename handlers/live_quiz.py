@@ -13,6 +13,7 @@ Features:
      - Safely updated every 5 seconds with silent RetryAfter (FloodWait) & BadRequest handling
   3. Real-Time Vote Tracking via PollAnswerHandler:
      - In-memory poll_id -> (LiveQuizSession, q_index) mapping with zero-leak teardown
+     - 1.5s network grace window on natural timeout so final-second votes are never dropped
      - Tracks exact response times, negative marking, and all 4 Live Quiz Modes:
        * Mode 1: Normal Traditional Quiz
        * Mode 2: 1-Strike Sudden Death (1 wrong eliminates user; subsequent votes ignored in scoring)
@@ -75,6 +76,8 @@ OPTION_LABELS: tuple[str, ...] = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "
 POLL_QUESTION_MAX_LEN = 300
 POLL_OPTION_MAX_LEN = 100
 POLL_TRUNCATED_OPTION_MAX_LEN = 95
+# Grace window after natural timer expiry so late-arriving final-second Telegram PollAnswers are captured
+POLL_GRACE_PERIOD_SEC = 1.5
 
 MODE_META: dict[str, dict[str, str]] = {
     "normal": {
@@ -613,7 +616,6 @@ def _format_post_timer_summary_text(
         f"🎯 <b>Correct Answer:</b> ({correct_lbl}) {_h(correct_opt)}\n\n"
         f"💡 <b>Detailed Explanation:</b>\n{full_explanation}"
     )
-    # Only enforce Telegram's absolute 4096-char message ceiling while preserving full explanation length
     return _truncate(text, 4050)
 
 
@@ -708,8 +710,9 @@ async def _trigger_inactivity_autopause(bot: Any, session: LiveQuizSession) -> N
 async def _run_single_question(bot: Any, session: LiveQuizSession, q: PreparedQuestion) -> None:
     """
     Send one Native Telegram Quiz Poll (+ optional full question message if >300q / >100opt),
-    maintain the 5-second FloodWait-safe Live Status Bar below it, stop poll on Pause/Stop,
-    and edit the status bar into the full Post-Timer Result & Explanation Summary.
+    maintain the 5-second FloodWait-safe Live Status Bar below it, allow a 1.5s network grace
+    window on natural timeout so final-second PollAnswer votes are never lost, stop poll cleanly
+    on Pause/Stop, and edit the status bar into the full Post-Timer Result & Explanation Summary.
     """
     session.current_q_index = q.index
     session.current_poll_id = None
@@ -822,7 +825,14 @@ async def _run_single_question(bot: Any, session: LiveQuizSession, q: PreparedQu
 
         await asyncio.sleep(min(0.5, remaining))
 
-    # 5. Lock scoring and stop poll cleanly if stopped early or still open
+    # 5. QA Fix: 1.5s network grace window on natural timeout so final-second PollAnswer votes aren't dropped
+    #    (while still reacting immediately if Owner calls /stop or /pause)
+    if not session.stopped and not paused_mid_question:
+        grace_end = time.monotonic() + POLL_GRACE_PERIOD_SEC
+        while not session.stopped and not session.paused and time.monotonic() < grace_end:
+            await asyncio.sleep(min(0.25, max(0.0, grace_end - time.monotonic())))
+
+    # Lock scoring and stop poll cleanly if stopped early or still open
     session.current_q_accepting = False
     session.current_q_remaining = 0.0
     if session.stopped or paused_mid_question or not session.current_poll_closed:
