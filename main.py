@@ -2,7 +2,7 @@
 main.py
 Unified single-event-loop async entrypoint for:
   1. PyMongo Native Async MongoDB connection & startup verification
-  2. python-telegram-bot v22 Application (all handlers from quiz_creator, live_quiz, pdf_maker)
+  2. python-telegram-bot v22 Application (all handlers from quiz_creator, live_quiz + PollAnswerHandler, pdf_maker)
   3. APScheduler Live Quiz Scheduler (5-min & 1-min alerts + 3-2-1 countdown launches)
   4. FastAPI + Uvicorn server hosting /health, /app (CBT Mini App), and HMAC-protected /api/*
 """
@@ -178,7 +178,7 @@ async def cmd_start_private(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         "<b>Core Commands:</b>\n"
         "• /newquiz — Create quiz (Bulk Text, PDF, CSV/Excel, Photo, GDrive &gt;20MB, AI)\n"
         "• /myquizzes — Open saved quizzes &amp; launch dashboard\n"
-        "• /startquiz &lt;ID&gt; — Launch 4-Mode Live Quiz in Group or DM\n"
+        "• /startquiz &lt;ID&gt; — Launch 4-Mode Native Poll Live Quiz in Group or DM\n"
         "• /schedulelive &lt;ID&gt; &lt;YYYY-MM-DD&gt; &lt;HH:MM&gt; [mode] — Smart 5m/1m/3-2-1 scheduler\n"
         "• /pdfstudio [ID] — Pro Test-Series PDF &amp; HTML customizer\n"
         "• /pause | /resume | /stop — Live quiz controls"
@@ -197,7 +197,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "📘 <b>Quick Help Guide</b>\n\n"
         "1. <b>Create Quiz:</b> /newquiz (paste 100+ MCQs, upload PDF/CSV/Excel/Photo ≤20MB, send Google Drive link &gt;20MB, or generate via AI).\n"
         "2. <b>Live Group Quiz:</b> Use <i>🚀 Launch Live in Group</i> or run <code>/startquiz QUIZ_ID</code> in your group.\n"
-        "3. <b>4 Live Modes:</b> Normal, 1-Strike Sudden Death, 3-Lifeline Survival, Fastest Finger First.\n"
+        "3. <b>Native Quiz Polls &amp; 4 Modes:</b> Normal, 1-Strike Sudden Death, 3-Lifeline Survival, Fastest Finger First.\n"
         "4. <b>Auto-Pause:</b> Pauses automatically after 4 unanswered questions; any group member can click Resume.\n"
         "5. <b>Custom PDF Notes:</b> /pdfstudio to customize logos, watermarks, hex colors &amp; save default preset.\n"
         "6. <b>CBT Mini App:</b> Launch from quiz dashboard or group Retest button.",
@@ -262,7 +262,7 @@ def build_telegram_application() -> Application[Any, Any, Any, Any, Any, Any]:
     for handler in get_pdf_customizer_handlers():
         application.add_handler(handler)
 
-    # 4. Live Quiz Engine (4 Modes, 5s Countdown, Auto-Pause, APScheduler, Revision PDF)
+    # 4. Live Quiz Engine (Native Quiz Polls + PollAnswerHandler, 4 Modes, 5s Status Bar, Auto-Pause, APScheduler)
     for handler in get_live_quiz_handlers():
         application.add_handler(handler)
 
@@ -277,7 +277,7 @@ async def _register_bot_commands(application: Application[Any, Any, Any, Any, An
         BotCommand("start", "Open dashboard / help menu"),
         BotCommand("newquiz", "Create a new quiz (Text, PDF, CSV, GDrive, AI)"),
         BotCommand("myquizzes", "View saved quizzes & launch dashboard"),
-        BotCommand("startquiz", "Launch a 4-Mode Live Quiz"),
+        BotCommand("startquiz", "Launch a 4-Mode Native Poll Live Quiz"),
         BotCommand("schedulelive", "Schedule live quiz with 5m/1m alerts"),
         BotCommand("pdfstudio", "Customize Pro Test-Series PDF & HTML preset"),
         BotCommand("models", "Owner: View & switch live Gemini/Groq models"),
@@ -347,18 +347,23 @@ async def run_application() -> None:
         init_live_scheduler(application)
         set_bot_instance(application.bot)
 
-        # 5. Start Bot & non-blocking async Updater polling
+        # 5. Start Bot & non-blocking async Updater polling with explicit poll & poll_answer delivery
         await application.start()
         bot_started = True
         if application.updater is None:
             raise RuntimeError("PTB Updater is unavailable; cannot start polling.")
 
+        explicit_allowed_updates = sorted(set(Update.ALL_TYPES) | {"poll", "poll_answer"})
         await application.updater.start_polling(
             drop_pending_updates=True,
-            allowed_updates=Update.ALL_TYPES,
+            allowed_updates=explicit_allowed_updates,
         )
         me = await application.bot.get_me()
-        logger.info("Telegram Bot '@%s' (id=%s) is online and polling.", me.username, me.id)
+        logger.info(
+            "Telegram Bot '@%s' (id=%s) is online and polling (poll & poll_answer enabled).",
+            me.username,
+            me.id,
+        )
 
         # 6. Serve FastAPI inside the SAME running asyncio event loop
         uvicorn_config = uvicorn.Config(
