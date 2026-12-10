@@ -1,13 +1,14 @@
 """
 handlers/quiz_creator.py
-Production-ready Quiz Creation, Owner Administration, Live Model Switcher,
-Hybrid Customization Flow (Button + Typed Text Priority), Post-Creation Dashboard,
+Production-ready Quiz Creation, Owner Administration, Limited Operator Access,
+Live Model Switcher, Hybrid Customization Flow (Button + Typed Text Priority),
+Quiz Editing, Quiz Listing, Post-Creation Dashboard, Branded PDF/CBT HTML Export,
 and APScheduler Live Quiz Scheduler.
-Custom PDF/HTML Studio & Preset Builder are cleanly unified in utils/pdf_maker.py.
 """
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import html
 import logging
@@ -33,7 +34,7 @@ from telegram.ext import (
 
 from ai_engine import ai_engine, to_db_questions
 from config import MAX_TELEGRAM_FILE_MB, settings
-from database import db
+from database import db, is_authorized_operator, is_owner
 from file_parser import (
     FileTooLargeError,
     ParseResult,
@@ -72,7 +73,10 @@ IST = ZoneInfo("Asia/Kolkata")
     # Scheduler Flow
     STATE_SCHED_CHAT,
     STATE_SCHED_DATETIME,
-) = range(17)
+    # Quiz Edit Flow
+    STATE_EDIT_MENU,
+    STATE_EDIT_VALUE,
+) = range(19)
 
 PRESET_SUBJECTS: tuple[str, ...] = (
     "General Studies",
@@ -89,6 +93,16 @@ PRESET_TIMERS: tuple[int, ...] = (10, 15, 30, 45, 60)
 PRESET_NEGATIVES: tuple[float, ...] = (0.0, 0.25, 0.33, 0.5)
 QUIZ_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,31}$")
 
+EDITABLE_QUIZ_FIELDS: dict[str, str] = {
+    "title": "Quiz Name (Title)",
+    "subject": "Subject",
+    "topic": "Topic",
+    "timer": "Timer per Question (seconds)",
+    "negative_marking": "Negative Marking",
+    "shuffle_q": "Shuffle Questions",
+    "shuffle_opt": "Shuffle Options",
+}
+
 HandlerFunc = Callable[..., Awaitable[Any]]
 
 
@@ -97,8 +111,12 @@ HandlerFunc = Callable[..., Awaitable[Any]]
 # =============================================================================
 
 async def _is_authorized_user(user_id: int) -> bool:
-    """Verify user against OWNER_ID or MongoDB authorized_users allowlist."""
-    if int(user_id) == settings.OWNER_ID:
+    """
+    Verify user via Limited Operator Access (`is_authorized_operator`, which includes Main Owner
+    and all active Operators in MongoDB `operators`), with backward-compatible fallback to
+    legacy `authorized_users`.
+    """
+    if await is_authorized_operator(user_id):
         return True
     checker = getattr(db, "is_authorized", db.is_user_authorized)
     return bool(await checker(int(user_id)))
@@ -106,8 +124,8 @@ async def _is_authorized_user(user_id: int) -> bool:
 
 def authorized_only(func: HandlerFunc) -> HandlerFunc:
     """
-    Strict privacy guard for all quiz-creation & administrative actions.
-    - Allows OWNER_ID and Owner-approved users in MongoDB.
+    Privacy guard for quiz creation, editing, listing, scheduling, and branded Quiz PDF/HTML export.
+    - Allows Main Owner and authorized Operators (`await is_authorized_operator(user_id)`).
     - Politely blocks unauthorized users in private DMs; silently ignores in groups.
     """
 
@@ -124,13 +142,16 @@ def authorized_only(func: HandlerFunc) -> HandlerFunc:
         logger.warning("Blocked unauthorized access attempt by user_id=%s username=%s", user.id, user.username)
         if update.callback_query:
             try:
-                await update.callback_query.answer("🔒 Private Bot: Access restricted to authorized users.", show_alert=True)
+                await update.callback_query.answer(
+                    "🔒 Private Bot: Access restricted to Main Owner & authorized Operators.",
+                    show_alert=True,
+                )
             except TelegramError:
                 pass
         elif chat and chat.type == ChatType.PRIVATE and update.effective_message:
             await update.effective_message.reply_text(
                 "🔒 <b>Access Restricted</b>\n\n"
-                "This is a private Quiz Bot. Contact the Bot Owner with your Telegram ID to request approval:\n"
+                "This is a private Quiz Bot. Contact the Main Bot Owner with your Telegram ID to request Operator access:\n"
                 f"<code>{user.id}</code>",
                 parse_mode=ParseMode.HTML,
             )
@@ -140,7 +161,7 @@ def authorized_only(func: HandlerFunc) -> HandlerFunc:
 
 
 def owner_only(func: HandlerFunc) -> HandlerFunc:
-    """Strict guard allowing ONLY settings.OWNER_ID."""
+    """Strict guard allowing ONLY Main Owner via `is_owner(user_id)`."""
 
     @functools.wraps(func)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE, *args: Any, **kwargs: Any) -> Any:
@@ -149,16 +170,16 @@ def owner_only(func: HandlerFunc) -> HandlerFunc:
         if user is None:
             return ConversationHandler.END
 
-        if int(user.id) == settings.OWNER_ID:
+        if is_owner(user.id):
             return await func(update, context, *args, **kwargs)
 
         if update.callback_query:
             try:
-                await update.callback_query.answer("⛔ Owner-only command.", show_alert=True)
+                await update.callback_query.answer("⛔ Strictly Main Owner-only action.", show_alert=True)
             except TelegramError:
                 pass
         elif chat and chat.type == ChatType.PRIVATE and update.effective_message:
-            await update.effective_message.reply_text("⛔ This command is restricted to the Bot Owner.")
+            await update.effective_message.reply_text("⛔ This command is restricted strictly to the Main Bot Owner.")
         return ConversationHandler.END
 
     return wrapper
@@ -272,9 +293,16 @@ def _build_dashboard_content(
     quiz: dict[str, Any],
     bot_username: str,
     is_private_chat: bool,
+    *,
+    viewer_is_owner: bool = True,
     extra_note: str = "",
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Construct the Post-Creation Dashboard text and action buttons."""
+    """
+    Construct the Post-Creation Dashboard text and role-aware action buttons.
+    - Both Main Owner & Operators can Launch Live, Launch CBT Mini App, Schedule, Edit Quiz,
+      and Export Branded Quiz PDF + Offline Interactive CBT HTML (using Owner's saved branding).
+    - ONLY Main Owner (`is_owner(user_id)`) sees the Global PDF Brand Preset customizer/overwrite buttons.
+    """
     qid = quiz["quiz_id"]
     neg_val = float(quiz.get("negative_marking", 0.0))
     neg_display = f"-{neg_val:g}" if neg_val > 0 else "None (0)"
@@ -293,7 +321,7 @@ def _build_dashboard_content(
         f"⏱ <b>Timer:</b> {quiz.get('timer', 30)}s / question\n"
         f"➖ <b>Negative Marking:</b> {neg_display}\n"
         f"🔀 <b>Shuffle Q / Opt:</b> {shuf_q} / {shuf_opt}\n\n"
-        f"<i>Choose an action below to launch, schedule, or export custom PDF notes:</i>"
+        f"<i>Choose an action below to launch, edit, schedule, or export branded PDF &amp; Interactive CBT HTML:</i>"
     )
 
     clean_bot_user = bot_username.lstrip("@")
@@ -317,17 +345,22 @@ def _build_dashboard_content(
             callback_data=f"dash:webapp_missing:{qid}",
         )
 
-    # Routes directly into utils/pdf_maker.py's unified Pro Customizer (with 4 PDF Layout Types)
-    keyboard = InlineKeyboardMarkup(
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton("🚀 Launch Live in Group", url=group_launch_url)],
+        [webapp_button],
         [
-            [InlineKeyboardButton("🚀 Launch Live in Group", url=group_launch_url)],
-            [webapp_button],
-            [InlineKeyboardButton("🗓 Schedule Live Quiz", callback_data=f"sched:open:{qid}")],
-            [InlineKeyboardButton("🎨 Custom Explanation Notes PDF", callback_data=f"pdfm:open:{qid}")],
-            [InlineKeyboardButton("💾 Save Customize PDF Preset", callback_data=f"pdfm:save_preset:{qid}")],
-        ]
-    )
-    return summary_text, keyboard
+            InlineKeyboardButton("🗓 Schedule Live Quiz", callback_data=f"sched:open:{qid}"),
+            InlineKeyboardButton("✏️ Edit Quiz", callback_data=f"qedit:open:{qid}"),
+        ],
+        [InlineKeyboardButton("📄 Export Branded PDF & Interactive HTML", callback_data=f"dash:export_pdf:{qid}")],
+    ]
+
+    # Global Custom PDF Brand Preset customization & overwrite are strictly Main Owner-only
+    if viewer_is_owner:
+        rows.append([InlineKeyboardButton("🎨 Custom Explanation Notes PDF", callback_data=f"pdfm:open:{qid}")])
+        rows.append([InlineKeyboardButton("💾 Save Customize PDF Preset", callback_data=f"pdfm:save_preset:{qid}")])
+
+    return summary_text, InlineKeyboardMarkup(rows)
 
 
 async def send_post_creation_dashboard(
@@ -341,8 +374,17 @@ async def send_post_creation_dashboard(
     """Render the Post-Creation Dashboard immediately after saving or opening a quiz."""
     bot_user = context.bot.username or (await context.bot.get_me()).username or ""
     chat = update.effective_chat
+    user = update.effective_user
     is_private = bool(chat and chat.type == ChatType.PRIVATE)
-    text, markup = _build_dashboard_content(quiz, bot_user, is_private, extra_note=extra_note)
+    viewer_is_owner = bool(user and is_owner(user.id))
+
+    text, markup = _build_dashboard_content(
+        quiz,
+        bot_user,
+        is_private,
+        viewer_is_owner=viewer_is_owner,
+        extra_note=extra_note,
+    )
     if edit_existing and update.callback_query:
         await _safe_edit_or_reply(update, text, reply_markup=markup)
     elif update.effective_message:
@@ -362,13 +404,89 @@ async def send_post_creation_dashboard(
         )
 
 
+async def _export_quiz_with_owner_branding(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    quiz: dict[str, Any],
+) -> None:
+    """
+    Generate and send BOTH the branded Explanation Notes PDF (using the Main Owner's
+    saved default branding & layout preset read-only) AND the Offline Interactive CBT HTML.
+    Usable by Main Owner and all Authorized Operators without risking global preset overwrites.
+    """
+    qid = quiz["quiz_id"]
+    status = await context.bot.send_message(
+        chat_id=chat_id,
+        text="📄 Generating Branded Explanation Notes <b>PDF</b> + Offline Interactive CBT <b>HTML</b>...",
+        parse_mode=ParseMode.HTML,
+    )
+
+    owner_preset = await db.get_default_pdf_preset(settings.OWNER_ID)
+    pdf_path: Path | None = None
+    html_path: Path | None = None
+
+    try:
+        from utils.pdf_maker import generate_quiz_notes_bundle
+
+        pdf_path, html_path = await asyncio.to_thread(
+            generate_quiz_notes_bundle,
+            quiz=quiz,
+            preset=owner_preset,
+        )
+        protect = await db.get_protect_content()
+        safe_stem = re.sub(r"[^A-Za-z0-9_\-]+", "_", str(quiz.get("title", "Quiz")))[:45] or qid
+        layout_key = str((owner_preset or {}).get("pdf_layout_type", "inline_full"))
+
+        with pdf_path.open("rb") as f_pdf:
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=f_pdf,
+                filename=f"{safe_stem}_{qid}_{layout_key}.pdf",
+                caption=(
+                    f"📄 <b>Explanation Notes (PDF)</b>\n"
+                    f"📝 {_h(quiz.get('title', 'Quiz'))}\n"
+                    f"🆔 Quiz ID: <code>{_h(qid)}</code> • {quiz.get('total_questions', 0)} Questions"
+                ),
+                parse_mode=ParseMode.HTML,
+                protect_content=protect,
+            )
+
+        with html_path.open("rb") as f_html:
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=f_html,
+                filename=f"{safe_stem}_{qid}_Interactive_CBT.html",
+                caption=(
+                    f"🌐 <b>Offline Interactive CBT Quiz App (HTML)</b>\n"
+                    f"📝 {_h(quiz.get('title', 'Quiz'))} — Exam Mode, Practice Mode &amp; Retest (Works 100% Offline!)"
+                ),
+                parse_mode=ParseMode.HTML,
+                protect_content=protect,
+            )
+
+        await status.delete()
+    except Exception as exc:
+        logger.exception("Branded PDF/HTML export failed for quiz %s", qid)
+        try:
+            await status.edit_text(f"❌ Export failed: {_h(exc)}", parse_mode=ParseMode.HTML)
+        except TelegramError:
+            pass
+    finally:
+        for p in (pdf_path, html_path):
+            if p is not None:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
 # =============================================================================
-# 2. OWNER-ONLY ADMIN COMMANDS (/adduser, /removeuser, /users, /models, /protect)
+# 2. MAIN OWNER-ONLY ADMIN COMMANDS (/adduser, /removeuser, /users, /models, /protect)
 # =============================================================================
 
 @owner_only
 async def cmd_adduser(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner command: /adduser <user_id> (or reply to a user's message)."""
+    """Main Owner-only command: /adduser <user_id> (or reply to a user's message)."""
     msg = update.effective_message
     if msg is None:
         return
@@ -415,7 +533,7 @@ async def cmd_adduser(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 @owner_only
 async def cmd_removeuser(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner command: /removeuser <user_id>."""
+    """Main Owner-only command: /removeuser <user_id>."""
     msg = update.effective_message
     if msg is None:
         return
@@ -425,8 +543,8 @@ async def cmd_removeuser(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     target_id = int(context.args[0].strip())
-    if target_id == settings.OWNER_ID:
-        await msg.reply_text("⛔ Cannot revoke access for the Bot Owner.")
+    if is_owner(target_id):
+        await msg.reply_text("⛔ Cannot revoke access for the Main Bot Owner.")
         return
 
     removed = await db.revoke_user(target_id)
@@ -438,7 +556,7 @@ async def cmd_removeuser(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 @owner_only
 async def cmd_list_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner command: /users — view all authorized users."""
+    """Main Owner-only command: /users — view all authorized users."""
     msg = update.effective_message
     if msg is None:
         return
@@ -458,7 +576,7 @@ async def cmd_list_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 @owner_only
 async def cmd_protect_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner command: /protect [on|off] — toggle Telegram protect_content anti-forwarding."""
+    """Main Owner-only command: /protect [on|off] — toggle Telegram protect_content anti-forwarding."""
     msg = update.effective_message
     if msg is None:
         return
@@ -534,7 +652,7 @@ def _render_models_panel(info: dict[str, Any]) -> tuple[str, InlineKeyboardMarku
 
 @owner_only
 async def cmd_models(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner command: /models — inspect live Gemini/Groq models & switch dynamically in MongoDB."""
+    """Main Owner-only command: /models — inspect live Gemini/Groq models & switch dynamically in MongoDB."""
     msg = update.effective_message
     if msg is None:
         return
@@ -551,7 +669,7 @@ async def cmd_models(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 @owner_only
 async def cb_models_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle dynamic model switching callbacks from /models."""
+    """Main Owner-only callback handler for dynamic model switching from /models."""
     query = update.callback_query
     if query is None or not query.data:
         return
@@ -598,18 +716,19 @@ async def cb_models_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 # =============================================================================
-# 3. QUIZ LISTING & DASHBOARD RE-OPEN (/myquizzes)
+# 3. QUIZ LISTING, BRANDED EXPORT & DASHBOARD RE-OPEN (/myquizzes, /exportpdf)
 # =============================================================================
 
 @authorized_only
 async def cmd_myquizzes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """List recent saved quizzes with one-tap Dashboard openers."""
+    """List saved quizzes with one-tap Dashboard openers (Main Owner & Operators see all quizzes)."""
     user = update.effective_user
     msg = update.effective_message
     if user is None or msg is None:
         return
 
-    creator_filter = None if db.is_owner(user.id) else user.id
+    # Authorized Operators and Main Owner can list all active quizzes to run/edit/export them
+    creator_filter = None if await is_authorized_operator(user.id) else user.id
     quizzes = await db.list_quizzes(creator_id=creator_filter, limit=15)
     if not quizzes:
         await msg.reply_text("📭 No quizzes saved yet. Use /newquiz to create your first quiz!")
@@ -621,16 +740,42 @@ async def cmd_myquizzes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         rows.append([InlineKeyboardButton(label, callback_data=f"dash:open:{q['quiz_id']}")])
 
     await msg.reply_text(
-        "📚 <b>Saved Quizzes</b>\n<i>Tap any quiz to open its Launch, Schedule &amp; PDF Dashboard:</i>",
+        "📚 <b>Saved Quizzes</b>\n<i>Tap any quiz to open its Launch, Edit, Schedule &amp; PDF Dashboard:</i>",
         reply_markup=InlineKeyboardMarkup(rows),
         parse_mode=ParseMode.HTML,
     )
 
 
 @authorized_only
+async def cmd_exportpdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Authorized Operator & Main Owner command: /exportpdf <QUIZ_ID>
+    Immediately generates & sends Branded PDF + Offline Interactive CBT HTML using
+    the Main Owner's saved global branding preset (read-only).
+    """
+    chat = update.effective_chat
+    msg = update.effective_message
+    if chat is None or msg is None:
+        return
+
+    if not context.args:
+        await msg.reply_text("Usage: <code>/exportpdf &lt;QUIZ_ID&gt;</code>", parse_mode=ParseMode.HTML)
+        return
+
+    qid = context.args[0].strip().upper()
+    quiz = await db.get_quiz(qid)
+    if not quiz:
+        await msg.reply_text(f"❌ Quiz <code>{_h(qid)}</code> not found.", parse_mode=ParseMode.HTML)
+        return
+
+    await _export_quiz_with_owner_branding(context, chat.id, quiz)
+
+
+@authorized_only
 async def cb_dashboard_misc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Open saved quiz dashboard or handle missing WEBAPP_URL alert."""
+    """Handle saved quiz Dashboard open, instant Branded PDF/HTML export, and missing WEBAPP_URL alert."""
     query = update.callback_query
+    chat = update.effective_chat
     if query is None or not query.data:
         return
 
@@ -645,13 +790,25 @@ async def cb_dashboard_misc(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
         return
 
-    await query.answer()
     if action == "open" and qid:
+        await query.answer()
         quiz = await db.get_quiz(qid)
         if not quiz:
             await _safe_edit_or_reply(update, f"❌ Quiz <code>{_h(qid)}</code> not found.")
             return
         await send_post_creation_dashboard(update, context, quiz, edit_existing=True)
+        return
+
+    if action == "export_pdf" and qid and chat is not None:
+        quiz = await db.get_quiz(qid)
+        if not quiz:
+            await query.answer("Quiz not found.", show_alert=True)
+            return
+        await query.answer("Generating Branded PDF + Interactive CBT HTML...")
+        await _export_quiz_with_owner_branding(context, chat.id, quiz)
+        return
+
+    await query.answer()
 
 
 # =============================================================================
@@ -660,7 +817,7 @@ async def cb_dashboard_misc(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 @authorized_only
 async def start_new_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Entry point: /newquiz or /create."""
+    """Entry point: /newquiz or /create (Main Owner & Authorized Operators)."""
     if update.callback_query:
         await update.callback_query.answer()
 
@@ -679,7 +836,7 @@ async def start_new_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         "Select a source below, <b>OR</b> directly paste text / upload a file / send a Google Drive link right now:\n\n"
         f"• Direct Telegram file limit: <b>{MAX_TELEGRAM_FILE_MB} MB</b>\n"
         "• Larger PDFs/Books: Use a public <b>Google Drive link</b>\n"
-        "• Supports Hindi (including Kruti Dev/Chanakya PDFs), English &amp; Bilingual exam patterns"
+        "• Supports Hindi (including Kruti Dev/Chanakya 2-column Vision OCR), English &amp; Bilingual exam patterns"
     )
     await _safe_edit_or_reply(update, text, reply_markup=keyboard)
     return STATE_CHOOSE_SOURCE
@@ -692,6 +849,7 @@ async def cancel_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.callback_query.answer("Cancelled")
     _clear_draft(context)
     context.user_data.pop("sched_ctx", None)
+    context.user_data.pop("edit_quiz_ctx", None)
     await _safe_edit_or_reply(update, "❌ Operation cancelled.")
     return ConversationHandler.END
 
@@ -1498,7 +1656,251 @@ async def step_shuffle_opt_and_save(update: Update, context: ContextTypes.DEFAUL
 
 
 # =============================================================================
-# 6. LIVE QUIZ SCHEDULER FLOW (WIRED TO APSCHEDULER 5M / 1M / 3-2-1 ALERTS)
+# 6. QUIZ EDITING FLOW (/editquiz & Dashboard Edit Button — Main Owner & Operators)
+# =============================================================================
+
+def _render_edit_quiz_panel(quiz: dict[str, Any], notice: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    qid = quiz["quiz_id"]
+    neg_val = float(quiz.get("negative_marking", 0.0))
+    neg_str = f"-{neg_val:g}" if neg_val > 0 else "0 (None)"
+    notice_line = f"✅ <i>{_h(notice)}</i>\n\n" if notice else ""
+
+    text = (
+        f"{notice_line}"
+        f"✏️ <b>Edit Quiz Settings</b> — <code>{_h(qid)}</code>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"📝 <b>Title:</b> {_h(quiz.get('title', 'Untitled'))}\n"
+        f"📚 <b>Subject:</b> {_h(quiz.get('subject', 'General'))}\n"
+        f"🏷 <b>Topic:</b> {_h(quiz.get('topic', 'Mixed'))}\n"
+        f"⏱ <b>Timer:</b> {quiz.get('timer', 30)}s / Q\n"
+        f"➖ <b>Negative Marking:</b> {neg_str}\n"
+        f"🔀 <b>Shuffle Q:</b> {'Yes ✅' if quiz.get('shuffle_q') else 'No ❌'} | "
+        f"<b>Shuffle Opt:</b> {'Yes ✅' if quiz.get('shuffle_opt') else 'No ❌'}\n\n"
+        "<i>Tap any field below to update via button or custom typed text:</i>"
+    )
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✏️ Title", callback_data="qedit:field:title"),
+                InlineKeyboardButton("📚 Subject", callback_data="qedit:field:subject"),
+            ],
+            [
+                InlineKeyboardButton("🏷 Topic", callback_data="qedit:field:topic"),
+                InlineKeyboardButton("⏱ Timer", callback_data="qedit:field:timer"),
+            ],
+            [
+                InlineKeyboardButton("➖ Negative Marking", callback_data="qedit:field:negative_marking"),
+            ],
+            [
+                InlineKeyboardButton("🔀 Shuffle Q", callback_data="qedit:field:shuffle_q"),
+                InlineKeyboardButton("🔀 Shuffle Opt", callback_data="qedit:field:shuffle_opt"),
+            ],
+            [
+                InlineKeyboardButton("⬅️ Back to Quiz Dashboard", callback_data="qedit:done"),
+            ],
+        ]
+    )
+    return text, keyboard
+
+
+@authorized_only
+async def cmd_editquiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Command entrypoint: /editquiz <QUIZ_ID> (Main Owner & Authorized Operators)."""
+    msg = update.effective_message
+    if msg is None:
+        return ConversationHandler.END
+
+    if not context.args:
+        await msg.reply_text("Usage: <code>/editquiz &lt;QUIZ_ID&gt;</code>", parse_mode=ParseMode.HTML)
+        return ConversationHandler.END
+
+    qid = context.args[0].strip().upper()
+    quiz = await db.get_quiz(qid)
+    if not quiz:
+        await msg.reply_text(f"❌ Quiz <code>{_h(qid)}</code> not found.", parse_mode=ParseMode.HTML)
+        return ConversationHandler.END
+
+    context.user_data["edit_quiz_ctx"] = {"quiz_id": qid}
+    text, markup = _render_edit_quiz_panel(quiz)
+    await msg.reply_text(text=text, reply_markup=markup, parse_mode=ParseMode.HTML)
+    return STATE_EDIT_MENU
+
+
+@authorized_only
+async def cb_editquiz_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Callback entrypoint from Post-Creation Dashboard: ✏️ Edit Quiz."""
+    query = update.callback_query
+    if query is None or not query.data:
+        return ConversationHandler.END
+
+    qid = query.data.split(":", 2)[2].strip().upper()
+    quiz = await db.get_quiz(qid)
+    if not quiz:
+        await query.answer("Quiz not found.", show_alert=True)
+        return ConversationHandler.END
+
+    await query.answer()
+    context.user_data["edit_quiz_ctx"] = {"quiz_id": qid}
+    text, markup = _render_edit_quiz_panel(quiz)
+    await _safe_edit_or_reply(update, text, reply_markup=markup)
+    return STATE_EDIT_MENU
+
+
+@authorized_only
+async def cb_editquiz_select_field(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    if query is None or not query.data:
+        return STATE_EDIT_MENU
+    await query.answer()
+
+    edit_ctx = context.user_data.get("edit_quiz_ctx")
+    if not edit_ctx:
+        await _safe_edit_or_reply(update, "⚠️ Edit session expired. Open /myquizzes to edit again.")
+        return ConversationHandler.END
+
+    field_key = query.data.split(":", 2)[2]
+    if field_key not in EDITABLE_QUIZ_FIELDS:
+        return STATE_EDIT_MENU
+
+    edit_ctx["field"] = field_key
+    label = EDITABLE_QUIZ_FIELDS[field_key]
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if field_key == "subject":
+        for i in range(0, len(PRESET_SUBJECTS), 2):
+            rows.append([InlineKeyboardButton(s, callback_data=f"qedit:set:{s}") for s in PRESET_SUBJECTS[i : i + 2]])
+    elif field_key == "timer":
+        rows.append([InlineKeyboardButton(f"{t}s", callback_data=f"qedit:set:{t}") for t in PRESET_TIMERS])
+    elif field_key == "negative_marking":
+        rows.append(
+            [
+                InlineKeyboardButton(f"{n:g}" if n > 0 else "0 (None)", callback_data=f"qedit:set:{n}")
+                for n in PRESET_NEGATIVES
+            ]
+        )
+    elif field_key in {"shuffle_q", "shuffle_opt"}:
+        rows.append(
+            [
+                InlineKeyboardButton("✅ Yes", callback_data="qedit:set:1"),
+                InlineKeyboardButton("❌ No", callback_data="qedit:set:0"),
+            ]
+        )
+
+    rows.append([InlineKeyboardButton("⬅️ Back to Edit Menu", callback_data="qedit:back")])
+    await _safe_edit_or_reply(
+        update,
+        f"✏️ <b>Edit {_h(label)}</b>\n\n"
+        "Tap a quick preset button (if shown) <b>OR type your new custom value</b>:\n"
+        "<i>⚡ Typed text always takes priority!</i>",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+    return STATE_EDIT_VALUE
+
+
+@authorized_only
+async def handle_editquiz_apply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    edit_ctx = context.user_data.get("edit_quiz_ctx")
+    user = update.effective_user
+    if not edit_ctx or user is None:
+        return ConversationHandler.END
+
+    qid = edit_ctx["quiz_id"]
+    field_key = edit_ctx.get("field")
+    if not field_key or field_key not in EDITABLE_QUIZ_FIELDS:
+        return STATE_EDIT_MENU
+
+    typed_raw = _typed_text(update)
+    new_val: Any = None
+
+    if typed_raw is not None:
+        if field_key == "timer":
+            parsed = _parse_timer_text(typed_raw)
+            if parsed is None:
+                await update.effective_message.reply_text("⚠️ Enter a valid timer between 5 and 600 seconds.")
+                return STATE_EDIT_VALUE
+            new_val = parsed
+        elif field_key == "negative_marking":
+            parsed = _parse_negative_text(typed_raw)
+            if parsed is None:
+                await update.effective_message.reply_text("⚠️ Enter a valid negative marking value (0 to 5, e.g. 0.25 or 1/3).")
+                return STATE_EDIT_VALUE
+            new_val = parsed
+        elif field_key in {"shuffle_q", "shuffle_opt"}:
+            parsed = _parse_yes_no_text(typed_raw)
+            if parsed is None:
+                await update.effective_message.reply_text("⚠️ Please type <b>Yes</b> or <b>No</b>.", parse_mode=ParseMode.HTML)
+                return STATE_EDIT_VALUE
+            new_val = parsed
+        else:
+            new_val = typed_raw
+    elif update.callback_query and update.callback_query.data:
+        await update.callback_query.answer()
+        val_str = update.callback_query.data.split(":", 2)[2]
+        if field_key == "timer":
+            new_val = int(val_str)
+        elif field_key == "negative_marking":
+            new_val = float(val_str)
+        elif field_key in {"shuffle_q", "shuffle_opt"}:
+            new_val = val_str == "1"
+        else:
+            new_val = val_str
+    else:
+        return STATE_EDIT_VALUE
+
+    # Operators authorized via is_authorized_operator can edit any quiz (requester_id=None);
+    # legacy non-operator creators remain scoped to their own creator_id.
+    requester_scope = None if await is_authorized_operator(user.id) else user.id
+    updated_quiz = await db.update_quiz(qid, {field_key: new_val}, requester_id=requester_scope)
+    edit_ctx.pop("field", None)
+
+    if not updated_quiz:
+        await _safe_edit_or_reply(update, f"❌ Unable to update quiz <code>{_h(qid)}</code>.")
+        context.user_data.pop("edit_quiz_ctx", None)
+        return ConversationHandler.END
+
+    text, markup = _render_edit_quiz_panel(
+        updated_quiz,
+        notice=f"Updated {EDITABLE_QUIZ_FIELDS[field_key]}!",
+    )
+    await _safe_edit_or_reply(update, text, reply_markup=markup)
+    return STATE_EDIT_MENU
+
+
+@authorized_only
+async def cb_editquiz_back_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    if query:
+        await query.answer()
+    edit_ctx = context.user_data.get("edit_quiz_ctx")
+    if not edit_ctx:
+        return ConversationHandler.END
+    edit_ctx.pop("field", None)
+    quiz = await db.get_quiz(edit_ctx["quiz_id"])
+    if not quiz:
+        return ConversationHandler.END
+    text, markup = _render_edit_quiz_panel(quiz)
+    await _safe_edit_or_reply(update, text, reply_markup=markup)
+    return STATE_EDIT_MENU
+
+
+@authorized_only
+async def cb_editquiz_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    if query:
+        await query.answer()
+    edit_ctx = context.user_data.pop("edit_quiz_ctx", None)
+    if edit_ctx:
+        quiz = await db.get_quiz(edit_ctx["quiz_id"])
+        if quiz:
+            await send_post_creation_dashboard(update, context, quiz, edit_existing=True)
+            return ConversationHandler.END
+    await _safe_edit_or_reply(update, "✅ Quiz editor closed.")
+    return ConversationHandler.END
+
+
+# =============================================================================
+# 7. LIVE QUIZ SCHEDULER FLOW (WIRED TO APSCHEDULER 5M / 1M / 3-2-1 ALERTS)
 # =============================================================================
 
 @authorized_only
@@ -1668,7 +2070,7 @@ async def sched_confirm_datetime(update: Update, context: ContextTypes.DEFAULT_T
 
 
 # =============================================================================
-# 7. HANDLER REGISTRATION FACTORY
+# 8. HANDLER REGISTRATION FACTORY
 # =============================================================================
 
 def get_quiz_creator_handlers() -> list[BaseHandler[Any, Any]]:
@@ -1751,6 +2153,36 @@ def get_quiz_creator_handlers() -> list[BaseHandler[Any, Any]]:
         name="quiz_creator_conv",
     )
 
+    edit_quiz_conv = ConversationHandler(
+        entry_points=[
+            CommandHandler("editquiz", cmd_editquiz),
+            CallbackQueryHandler(cb_editquiz_open, pattern=r"^qedit:open:.+$"),
+        ],
+        states={
+            STATE_EDIT_MENU: [
+                CallbackQueryHandler(
+                    cb_editquiz_select_field,
+                    pattern=r"^qedit:field:(?:title|subject|topic|timer|negative_marking|shuffle_q|shuffle_opt)$",
+                ),
+                CallbackQueryHandler(cb_editquiz_done, pattern=r"^qedit:done$"),
+            ],
+            STATE_EDIT_VALUE: [
+                CallbackQueryHandler(cb_editquiz_back_menu, pattern=r"^qedit:back$"),
+                CallbackQueryHandler(handle_editquiz_apply, pattern=r"^qedit:set:.+$"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_editquiz_apply),
+            ],
+        },
+        fallbacks=[
+            CommandHandler("cancel", cancel_conversation),
+            CallbackQueryHandler(cancel_conversation, pattern=r"^qc:cancel$"),
+        ],
+        per_message=False,
+        per_chat=True,
+        per_user=True,
+        allow_reentry=True,
+        name="quiz_editor_conv",
+    )
+
     scheduler_conv = ConversationHandler(
         entry_points=[
             CallbackQueryHandler(sched_open, pattern=r"^sched:open:.+$"),
@@ -1777,17 +2209,19 @@ def get_quiz_creator_handlers() -> list[BaseHandler[Any, Any]]:
     )
 
     return [
-        # Owner-Only Administration
+        # Main Owner-Only Administration (strictly is_owner(user_id))
         CommandHandler("adduser", cmd_adduser),
         CommandHandler("removeuser", cmd_removeuser),
         CommandHandler("users", cmd_list_users),
         CommandHandler("protect", cmd_protect_toggle),
         CommandHandler("models", cmd_models),
         CallbackQueryHandler(cb_models_action, pattern=r"^mdl:.+$"),
-        # Quiz Catalog & Dashboard
+        # Quiz Catalog, Branded Export & Dashboard (Main Owner & Authorized Operators)
         CommandHandler("myquizzes", cmd_myquizzes),
-        CallbackQueryHandler(cb_dashboard_misc, pattern=r"^dash:(?:open|webapp_missing):.+$"),
-        # Core Conversations (PDF Studio cleanly unified in utils/pdf_maker.py)
+        CommandHandler("exportpdf", cmd_exportpdf),
+        CallbackQueryHandler(cb_dashboard_misc, pattern=r"^dash:(?:open|export_pdf|webapp_missing):.+$"),
+        # Core Conversations (Global Brand/PDF Preset Studio strictly in utils/pdf_maker.py)
         quiz_conv,
+        edit_quiz_conv,
         scheduler_conv,
     ]
